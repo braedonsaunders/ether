@@ -188,9 +188,15 @@ func TestFMP4ChunkStartIsKeyframePresentation(t *testing.T) {
 		{"rewritten offset", 1328, 30000, 0, 1328, 1875 * time.Millisecond},
 	} {
 		cr := &chunkRun{container: ContainerFMP4, initPath: write(tc.name+"-init.mp4", openGOPInit(tc.edit))}
-		got, err := cr.chunkStart(write(tc.name+".m4s", openGOPChunk(tc.tfdt, tc.version, tc.cto)))
+		// A new run can reuse a segment number. Its own video clock must
+		// win over the prior run, even when the audio track comes first.
+		path := write("00002.m4s", openGOPChunk(tc.tfdt, tc.version, tc.cto))
+		got, err := cr.chunkStart(path)
 		if err != nil || got != tc.want {
 			t.Errorf("%s: start %v %v, want %v", tc.name, got, err, tc.want)
+		}
+		if repeat, err := cr.chunkStart(path); err != nil || repeat != got {
+			t.Fatalf("%s: unchanged segment moved from %v to %v: %v", tc.name, got, repeat, err)
 		}
 		if cr.vTrack != 1 || cr.vScale != 16000 || cr.vShift != int64(tc.edit) {
 			t.Errorf("%s: video track %d/%d/%d", tc.name, cr.vTrack, cr.vScale, cr.vShift)

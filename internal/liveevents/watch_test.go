@@ -325,6 +325,80 @@ func TestWatchMatcherIntegrationWithLiveTVService(t *testing.T) {
 	}
 }
 
+// The guide gives a game two hours and it goes into extra time. It keeps its channel for as
+// long as it is running, whatever the guide has next there, unless that is another game.
+func TestAGameInExtraTimeKeepsItsChannel(t *testing.T) {
+	now := time.Date(2026, 12, 27, 21, 5, 0, 0, time.UTC)
+	hour := func(h int) time.Time { return time.Date(2026, 12, 27, h, 0, 0, 0, time.UTC) }
+	const game, other = "Metro Sharks vs Harbor Seals", "City Owls vs Valley Foxes"
+	for _, tc := range []struct {
+		name  string
+		state string
+		want  bool
+		airs  []livetv.Programme
+	}{
+		{"it ended five minutes ago", core.LiveEventStateIn, true, []livetv.Programme{
+			{Start: hour(19), End: hour(21), Item: livetv.Item{Title: game}}}},
+		{"the news is next", core.LiveEventStateIn, true, []livetv.Programme{
+			{Start: hour(19), End: hour(21), Item: livetv.Item{Title: game}},
+			{Start: hour(21), End: hour(22), Item: livetv.Item{Title: "Late News", Genres: []string{"News"}}}}},
+		{"another game is next", core.LiveEventStateIn, false, []livetv.Programme{
+			{Start: hour(19), End: hour(21), Item: livetv.Item{Title: game}},
+			{Start: hour(21), End: hour(23), Item: livetv.Item{Title: other}}}},
+		{"only a repeat later", core.LiveEventStateIn, false, []livetv.Programme{
+			{Start: hour(22), End: hour(23), Item: livetv.Item{Title: game}}}},
+		{"over before the game began", core.LiveEventStateIn, false, []livetv.Programme{
+			{Start: hour(17), End: hour(19), Item: livetv.Item{Title: game}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db := store.OpenTest(t)
+			ch := livetv.Channel{ID: "ch", Number: "40", Name: "Channel Forty", Kind: "iptv", Enabled: true, SourceID: "s1", GuideID: "g", StreamURL: "https://example.invalid/40.m3u8"}
+			raw, _ := json.Marshal(ch)
+			if _, err := db.ExecContext(ctx, `INSERT INTO livetv_channels(id, data) VALUES(?, ?)`, ch.ID, string(raw)); err != nil {
+				t.Fatal(err)
+			}
+			for i, p := range tc.airs {
+				p.ID, p.ChannelID = fmt.Sprint("p", i), "g"
+				if p.Item.Genres == nil {
+					p.Item.Genres = []string{"Sports"}
+				}
+				raw, _ := json.Marshal(p)
+				if _, err := livetvtest.InsertAiring(ctx, db, "s1", "g", p.Start.UnixMilli(), p.End.UnixMilli(), string(raw)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ltv, err := livetv.New(livetv.Options{DB: db, Now: func() time.Time { return now }, WorkAllowed: func() bool { return false }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ltv.Close()
+			ev := core.LiveEvent{ID: "demo:feed:m1", Feed: "feed", Start: hour(19).Format(time.RFC3339),
+				Status:      core.LiveEventStatus{State: tc.state},
+				Competitors: []core.LiveEventCompetitor{{ID: "a", Name: "Metro Sharks", Abbr: "MSH"}, {ID: "b", Name: "Harbor Seals", Abbr: "HSE"}}}
+			m := NewWatchMatcher(WatchMatcherOptions{Guide: NewLiveTVGuideSource(ltv), Now: func() time.Time { return now }})
+			got, err := m.WatchTargets(ctx, ev, &core.User{ID: 5})
+			if err != nil || (len(got) == 1 && got[0].ChannelID == "ch" && got[0].Live) != tc.want || !tc.want && len(got) != 0 {
+				t.Errorf("WatchTargets = (%+v, %v), want the channel: %t", got, err, tc.want)
+			}
+			batch, err := m.WatchTargetsBatch(ctx, []core.LiveEvent{ev}, &core.User{ID: 6})
+			if err != nil || len(batch[ev.ID]) != len(got) {
+				t.Errorf("in a list = (%+v, %v), want %+v", batch, err, got)
+			}
+		})
+	}
+	// A channel that has the game in its guide now stands before one that had it.
+	ev := core.LiveEvent{ID: "e", Start: hour(19).Format(time.RFC3339), Status: core.LiveEventStatus{State: core.LiveEventStateIn},
+		Competitors: []core.LiveEventCompetitor{{Name: "Metro Sharks"}, {Name: "Harbor Seals"}}}
+	got := matchEventToCandidatesAt(ev, []GuideCandidate{
+		{ChannelID: "had", ChannelName: "Alpha", Favorite: true, Title: game, Genres: []string{"Sports"}, Start: hour(19), End: hour(21)},
+		{ChannelID: "has", ChannelName: "Beta", Title: game, Genres: []string{"Sports"}, Start: hour(19), End: hour(22), Live: true},
+	}, now)
+	if len(got) != 2 || got[0].ChannelID != "has" {
+		t.Errorf("order = %+v, want the channel that has it now first", got)
+	}
+}
+
 type countingWatchGuide struct {
 	GuideSource
 	queries int
@@ -1666,5 +1740,200 @@ func TestWatchMatcherHealthRevisionInvalidationAndCacheBound(t *testing.T) {
 	matcher.mu.Unlock()
 	if cacheLen > 2 {
 		t.Fatalf("watchCache grew to %d, want <= 2", cacheLen)
+	}
+}
+
+func TestWatchTargetBroadcastPriorityAndRegionRanking(t *testing.T) {
+	start := time.Date(2026, 12, 26, 12, 30, 0, 0, time.UTC)
+	ev := core.LiveEvent{
+		ID:    "sports:epl:401878737",
+		Feed:  "sports",
+		Start: start.Format(time.RFC3339),
+		League: core.LiveEventLeague{
+			ID: "epl", Name: "Premier League", Abbr: "EPL",
+		},
+		Status: core.LiveEventStatus{State: core.LiveEventStatePre},
+		Competitors: []core.LiveEventCompetitor{
+			{Name: "Leeds United", Short: "Leeds", Abbr: "LEE"},
+			{Name: "Aston Villa", Short: "Aston Villa", Abbr: "AVL"},
+		},
+		Broadcasts: []core.LiveEventBroadcast{
+			{Name: "Universo", Kind: "stream", Region: "us"},
+			{Name: "USA Network", Kind: "tv", Region: "us"},
+		},
+	}
+
+	// Primary tv broadcast (USA Network) beats secondary stream (Universo HD East)
+	// even though Universo carries an "HD" tag.
+	cands := []GuideCandidate{
+		{ChannelID: "ch-163", ChannelName: "US: Universo HD East", ChannelNumber: "163", Title: "Leeds United vs Aston Villa", Start: start, End: start.Add(2 * time.Hour)},
+		{ChannelID: "ch-300", ChannelName: "US: USA Network", ChannelNumber: "300", Title: "Leeds United vs Aston Villa", Start: start, End: start.Add(2 * time.Hour)},
+		{ChannelID: "ch-841", ChannelName: "UK: Sky Sport Premier League FHD", ChannelNumber: "841", Title: "Leeds United vs Aston Villa", Start: start, End: start.Add(2 * time.Hour)},
+	}
+	got := matchEventToCandidatesAt(ev, cands, start.Add(-30*time.Minute))
+	if len(got) != 3 {
+		t.Fatalf("got %d targets, want 3: %+v", len(got), got)
+	}
+	if got[0].ChannelID != "ch-300" || got[1].ChannelID != "ch-163" || got[2].ChannelID != "ch-841" {
+		t.Fatalf("unexpected order: %s, %s, %s (want ch-300, ch-163, ch-841)", got[0].ChannelID, got[1].ChannelID, got[2].ChannelID)
+	}
+
+	// Same network still prefers higher feedQuality (FHD over untagged).
+	sameNet := []GuideCandidate{
+		{ChannelID: "ch-300", ChannelName: "US: USA Network", ChannelNumber: "300", Title: "Leeds United vs Aston Villa", Start: start, End: start.Add(2 * time.Hour)},
+		{ChannelID: "ch-301", ChannelName: "US: USA Network FHD", ChannelNumber: "301", Title: "Leeds United vs Aston Villa", Start: start, End: start.Add(2 * time.Hour)},
+	}
+	gotSame := matchEventToCandidatesAt(ev, sameNet, start.Add(-30*time.Minute))
+	if len(gotSame) != 1 || gotSame[0].ChannelID != "ch-301" {
+		t.Fatalf("expected FHD feed ch-301 to win for same network, got %+v", gotSame)
+	}
+
+	// Matching country prefix (US:) beats foreign feeds (AU:, BRA:) and
+	// "USA Network" without a "US:" prefix is not misclassified as a country tag.
+	espnEv := core.LiveEvent{
+		ID:     "sports:nba:1",
+		Feed:   "sports",
+		Start:  start.Format(time.RFC3339),
+		Status: core.LiveEventStatus{State: core.LiveEventStatePre},
+		Competitors: []core.LiveEventCompetitor{
+			{Name: "Denver Nuggets", Short: "Nuggets", Abbr: "DEN"},
+			{Name: "Golden State Warriors", Short: "Warriors", Abbr: "GSW"},
+		},
+		Broadcasts: []core.LiveEventBroadcast{
+			{Name: "ESPN", Kind: "tv", Region: "us"},
+		},
+	}
+	regionCands := []GuideCandidate{
+		{ChannelID: "ch-au", ChannelName: "AU: ESPN 1 FHD", Title: "Denver Nuggets vs Golden State Warriors", Start: start, End: start.Add(2 * time.Hour)},
+		{ChannelID: "ch-bra", ChannelName: "BRA: ESPN 2 FHD", Title: "Denver Nuggets vs Golden State Warriors", Start: start, End: start.Add(2 * time.Hour)},
+		{ChannelID: "ch-us", ChannelName: "US: ESPN", Title: "Denver Nuggets vs Golden State Warriors", Start: start, End: start.Add(2 * time.Hour)},
+	}
+	gotReg := matchEventToCandidatesAt(espnEv, regionCands, start.Add(-30*time.Minute))
+	if len(gotReg) == 0 || gotReg[0].ChannelID != "ch-us" {
+		t.Fatalf("expected US: ESPN to rank first over foreign FHD feeds, got %+v", gotReg)
+	}
+	if reg := channelRegionCode("USA Network", ""); reg != "" {
+		t.Fatalf("channelRegionCode(USA Network) = %q, want empty", reg)
+	}
+	if reg := channelRegionCode("US: USA Network", ""); reg != "us" {
+		t.Fatalf("channelRegionCode(US: USA Network) = %q, want us", reg)
+	}
+
+	// UK server (GB) with US-only broadcast feed: unlisted UK channel beats
+	// listed US FHD feed, which beats foreign channel.
+	ukOnlyUSFeed := core.LiveEvent{
+		ID:    "sports:epl:uk-us-only",
+		Feed:  "sports",
+		Start: start.Format(time.RFC3339),
+		League: core.LiveEventLeague{
+			ID: "epl", Name: "Premier League", Abbr: "EPL",
+		},
+		Status: core.LiveEventStatus{State: core.LiveEventStatePre},
+		Competitors: []core.LiveEventCompetitor{
+			{Name: "Leeds United", Short: "Leeds", Abbr: "LEE"},
+			{Name: "Aston Villa", Short: "Aston Villa", Abbr: "AVL"},
+		},
+		Broadcasts: []core.LiveEventBroadcast{
+			{Name: "USA Network", Kind: "tv", Region: "us"},
+		},
+	}
+	ukCands := []GuideCandidate{
+		{ChannelID: "ch-us-usa", ChannelName: "US: USA Network FHD - Leeds United vs Aston Villa", ChannelOnly: true},
+		{ChannelID: "ch-uk-sky", ChannelName: "UK: Sky Sports - Leeds United vs Aston Villa", ChannelOnly: true},
+		{ChannelID: "ch-fr-canal", ChannelName: "FR: Canal+ Foot - Leeds United vs Aston Villa", ChannelOnly: true},
+	}
+	gotUK := matchEventToCandidatesAtWithRegion(ukOnlyUSFeed, ukCands, start.Add(-30*time.Minute), "GB")
+	if len(gotUK) != 3 || gotUK[0].ChannelID != "ch-uk-sky" || gotUK[1].ChannelID != "ch-us-usa" || gotUK[2].ChannelID != "ch-fr-canal" {
+		t.Fatalf("UK server US-only feed order = %+v, want ch-uk-sky, ch-us-usa, ch-fr-canal", gotUK)
+	}
+
+	// UK server (GB) full 3-tier order: listed UK -> unlisted UK -> listed US
+	// (event region) -> foreign.
+	ukThreeTier := ukOnlyUSFeed
+	ukThreeTier.Broadcasts = []core.LiveEventBroadcast{
+		{Name: "USA Network", Kind: "tv", Region: "us"},
+		{Name: "TNT Sports 1", Kind: "tv", Region: "gb"},
+	}
+	tierCands := []GuideCandidate{
+		{ChannelID: "ch-fr-canal", ChannelName: "FR: Canal+ Foot FHD - Leeds United vs Aston Villa", ChannelOnly: true},
+		{ChannelID: "ch-us-usa", ChannelName: "US: USA Network FHD - Leeds United vs Aston Villa", ChannelOnly: true},
+		{ChannelID: "ch-uk-sky", ChannelName: "UK: Sky Sports FHD - Leeds United vs Aston Villa", ChannelOnly: true},
+		{ChannelID: "ch-uk-tnt", ChannelName: "UK: TNT Sports 1 - Leeds United vs Aston Villa", ChannelOnly: true},
+	}
+	gotTier := matchEventToCandidatesAtWithRegion(ukThreeTier, tierCands, start.Add(-30*time.Minute), "GB")
+	if len(gotTier) != 4 ||
+		gotTier[0].ChannelID != "ch-uk-tnt" ||
+		gotTier[1].ChannelID != "ch-uk-sky" ||
+		gotTier[2].ChannelID != "ch-us-usa" ||
+		gotTier[3].ChannelID != "ch-fr-canal" {
+		t.Fatalf("UK server 3-tier order = %+v, want ch-uk-tnt, ch-uk-sky, ch-us-usa, ch-fr-canal", gotTier)
+	}
+
+	// Changing WatchMatcher.ServerRegion invalidates the cache key and re-ranks.
+	serverReg := "US"
+	guide := &fakeGuideSource{
+		rev:        "g-reg-1",
+		candidates: ukCands,
+	}
+	matcher := NewWatchMatcher(WatchMatcherOptions{
+		Guide:        guide,
+		Now:          func() time.Time { return start.Add(-30 * time.Minute) },
+		ServerRegion: func() string { return serverReg },
+	})
+	viewer := &core.User{ID: 7}
+	usRes, err := matcher.WatchTargets(context.Background(), ukOnlyUSFeed, viewer)
+	if err != nil || len(usRes) < 2 || usRes[0].ChannelID != "ch-us-usa" {
+		t.Fatalf("US ServerRegion WatchTargets = (%+v, %v), want ch-us-usa first", usRes, err)
+	}
+	serverReg = "GB"
+	gbRes, err := matcher.WatchTargets(context.Background(), ukOnlyUSFeed, viewer)
+	if err != nil || len(gbRes) < 2 || gbRes[0].ChannelID != "ch-uk-sky" {
+		t.Fatalf("GB ServerRegion WatchTargets = (%+v, %v), want ch-uk-sky first", gbRes, err)
+	}
+	if calls := guide.queryCalls.Load(); calls != 2 {
+		t.Fatalf("expected 2 guide calls after ServerRegion change, got %d", calls)
+	}
+	if _, err := matcher.WatchTargets(context.Background(), ukOnlyUSFeed, viewer); err != nil {
+		t.Fatalf("cached GB WatchTargets error: %v", err)
+	}
+	if calls := guide.queryCalls.Load(); calls != 2 {
+		t.Fatalf("expected cache hit on repeated GB ServerRegion (2 calls), got %d", calls)
+	}
+
+	// Trailing country codes (when no leading code is present): on a GB server
+	// with a US-only feed, "Sky Sports Main Event UK" beats "US: USA Network FHD".
+	trailingUKCands := []GuideCandidate{
+		{ChannelID: "ch-us-usa", ChannelName: "US: USA Network FHD", TvgName: "Leeds United vs Aston Villa", ChannelOnly: true},
+		{ChannelID: "ch-uk-sky-suffix", ChannelName: "Sky Sports Main Event UK", TvgName: "Leeds United vs Aston Villa", ChannelOnly: true},
+	}
+	gotTrailing := matchEventToCandidatesAtWithRegion(ukOnlyUSFeed, trailingUKCands, start.Add(-30*time.Minute), "GB")
+	if len(gotTrailing) != 2 || gotTrailing[0].ChannelID != "ch-uk-sky-suffix" || gotTrailing[1].ChannelID != "ch-us-usa" {
+		t.Fatalf("GB server trailing UK code order = %+v, want ch-uk-sky-suffix, ch-us-usa", gotTrailing)
+	}
+
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{"Sky Sports Main Event UK", "gb"},
+		{"beIN SPORTS 1 USA", "us"},
+		{"Sky Sports Main Event UK FHD", "gb"},
+		{"Sky Sports Main Event (uk)", "gb"},
+		{"Sky Sports Main Event [uk]", "gb"},
+		{"Sky Sports Main Event | uk", "gb"},
+		{"Sky Sports IT", "it"},
+		{"Talk To Us", ""},
+		{"TALK TO US", ""},
+		{"Watch It", ""},
+		{"WATCH IT", ""},
+		{"SKY SPORTS (UK)", "gb"},
+		{"ESPN | UK", "gb"},
+		{"All About It HD", ""},
+		{"USA HD", ""},
+		{"UK: Sky Sports US", "gb"},
+	} {
+		if got := channelRegionCode(tc.name, ""); got != tc.want {
+			t.Fatalf("channelRegionCode(%q) = %q, want %q", tc.name, got, tc.want)
+		}
 	}
 }

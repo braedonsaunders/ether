@@ -274,7 +274,9 @@ func (p *torBox) classify(status int, env tbEnvelope) error {
 	switch {
 	case code == "DUPLICATE_ITEM" || strings.Contains(strings.ToLower(msg), "already queued"):
 		return errDuplicateTorrent
-	case strings.Contains(code, "AUTH") || strings.Contains(code, "TOKEN") || strings.Contains(code, "PLAN") || code == "NO_AUTH":
+	case strings.Contains(code, "PLAN") || status == http.StatusForbidden && strings.Contains(strings.ToLower(msg), "not available on your plan"):
+		return fmt.Errorf("torbox: %s: %w", msg, errPlan)
+	case strings.Contains(code, "AUTH") || strings.Contains(code, "TOKEN"):
 		return fmt.Errorf("torbox: %s: %w", msg, ErrAuth)
 	case strings.Contains(code, "NOT_CACHED") || strings.Contains(strings.ToLower(msg), "not cached"):
 		return fmt.Errorf("torbox: %s: %w", msg, core.ErrNotCached)
@@ -663,15 +665,16 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 					tid, qid = "", "" // another torrent's
 				}
 			}
-			switch {
-			case (tid == "") == (qid == ""):
+			if (tid == "") == (qid == "") {
 				att.ack(claimAnswer{})
 				return nil, fmt.Errorf("torbox: create answer did not identify one item: %w", ErrTransport)
-			case tid != "":
+			}
+			p.api.notePlanAccess()
+			if tid != "" {
 				id, added = tid, true
 				// The add of a held hash can answer with its existing id.
 				att.ack(claimAnswer{itemID: id, itemKind: itemTorrent})
-			default:
+			} else {
 				// A queued id in this add's own answer is taken as this add's
 				// entry, provisionally: that is not measured.
 				att.ack(claimAnswer{itemKind: itemQueued, altID: qid, origin: originUnknown, proof: proofPartial,
@@ -814,6 +817,7 @@ func (p *torBox) directLink(link string, size int64) (DirectLink, error) {
 	if err := guardProviderURL(p.key, dl.URL, true); err != nil {
 		return DirectLink{}, err
 	}
+	p.api.notePlanAccess()
 	return dl, nil
 }
 

@@ -135,6 +135,42 @@ func TestCheckBodyPartCatchesTakedownBehindStat223(t *testing.T) {
 	}
 }
 
+// What the health hub is told rests on answers given to this check alone. Ether's own
+// proof that a copy is gone also counts what the same accounts answered a moment ago,
+// but never an account that was not asked.
+func TestAMissFromMemoryIsNotReported(t *testing.T) {
+	first, second := nntptest.Start(t, nntptest.Options{}), nntptest.Start(t, nntptest.Options{})
+	for _, sameStore := range []bool{false, true} {
+		accounts := []config.UsenetProvider{first.Provider("a", 1), second.Provider("b", 1)}
+		if sameStore {
+			accounts[0].Backbone, accounts[1].Backbone = "one", "one"
+		}
+		f := newFetcher(t, accounts, Options{})
+		check := func(when string, ctx context.Context, reported, proof bool) {
+			t.Helper()
+			err := f.CheckBodyPart(ctx, "gone@x", nil, core.PriorityLive, core.ArticlePart{Part: 1, Total: 1})
+			if !errors.Is(err, core.ErrArticleMissing) {
+				t.Fatalf("%s: %v", when, err)
+			}
+			if got := len(core.ConfirmedArticleAbsence(err)) > 0; got != reported {
+				t.Errorf("same store %v, %s: reported %v, want %v", sameStore, when, got, reported)
+			}
+			if got := core.EveryAccountDenied(err); got != proof {
+				t.Errorf("same store %v, %s: proof %v, want %v", sameStore, when, got, proof)
+			}
+		}
+		check("without evidence", t.Context(), false, !sameStore)
+		remembered, evidence := core.WithReleaseEvidence(t.Context())
+		check("from memory", remembered, false, !sameStore)
+		if evidence.HasConfirmedAbsence("gone@x") {
+			t.Error("the memory counts as an answer to this check")
+		}
+		f.ForgetMissing()
+		asked, _ := core.WithReleaseEvidence(t.Context())
+		check("asked", asked, !sameStore, !sameStore)
+	}
+}
+
 // An unterminated giant first line must fail the probe instead of being
 // buffered whole.
 func TestCheckBodyPartBoundedLines(t *testing.T) {

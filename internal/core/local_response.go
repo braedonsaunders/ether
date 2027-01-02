@@ -30,6 +30,21 @@ func ClientRead(ctx context.Context) bool {
 	return read
 }
 
+type countBehindPageKey struct{}
+
+// WithCountBehindPage marks a count that its page may leave behind. While
+// waiting reports true somebody waits for it. After that it stands back for
+// everybody who waits for a page.
+func WithCountBehindPage(ctx context.Context, waiting func() bool) context.Context {
+	return context.WithValue(ctx, countBehindPageKey{}, waiting)
+}
+
+// CountBehindPage returns that condition, or nil for any other read.
+func CountBehindPage(ctx context.Context) func() bool {
+	waiting, _ := ctx.Value(countBehindPageKey{}).(func() bool)
+	return waiting
+}
+
 // WithLocalResponse requests an immediate answer from local snapshots and
 // caches. Optional enrichment may refresh behind the response.
 func WithLocalResponse(ctx context.Context) context.Context {
@@ -99,6 +114,21 @@ func WithColdDetail(ctx context.Context, key RatingKey) context.Context {
 	return context.WithValue(ctx, coldDetailKey{}, key)
 }
 
+type coldDetailUntilKey struct{}
+
+// WithColdDetailUntil gives all that a page's first opening waits for one end.
+func WithColdDetailUntil(ctx context.Context, until time.Time) context.Context {
+	return context.WithValue(ctx, coldDetailUntilKey{}, until)
+}
+
+// ColdDetailWait is how much of wait is left for a part of that page.
+func ColdDetailWait(ctx context.Context, wait time.Duration) time.Duration {
+	if until, ok := ctx.Value(coldDetailUntilKey{}).(time.Time); ok {
+		return min(wait, time.Until(until))
+	}
+	return wait
+}
+
 type coldDetailKey struct{}
 type coldPublicationWaitKey struct{}
 
@@ -140,6 +170,49 @@ func DuringPublicationWait(ctx context.Context, wait func() error) error {
 		return scope(wait)
 	}
 	return wait()
+}
+
+type placeBackKey struct{}
+
+// WithPlaceBack tells how the request of ctx gives its place at the server back for good.
+// Only a wait that others may use the place for asks for it (DuringListCount): after
+// most waits a page still has much to do, and the places keep that apart.
+func WithPlaceBack(ctx context.Context, back func()) context.Context {
+	return context.WithValue(ctx, placeBackKey{}, back)
+}
+
+// DuringListCount runs wait, in which a page waits for the number of its list. It gives
+// everything back that others may be waiting for, and comes back to the viewer's own.
+func DuringListCount(ctx context.Context, wait func() error) error {
+	if back, ok := ctx.Value(placeBackKey{}).(func()); ok {
+		back()
+	}
+	return DuringPublicationWait(ctx, wait)
+}
+
+type waitingCountKey struct{}
+
+// WithWaitingCount tells how the request of ctx leaves a count of those who wait for a page,
+// and how it comes back to it. A request can stand in several.
+func WithWaitingCount(ctx context.Context, leave func() (back func())) context.Context {
+	if outer, ok := ctx.Value(waitingCountKey{}).(func() func()); ok {
+		inner := leave
+		leave = func() func() {
+			backOut, backIn := outer(), inner()
+			return func() { backIn(); backOut() }
+		}
+	}
+	return context.WithValue(ctx, waitingCountKey{}, leave)
+}
+
+// DuringLateRows runs wait, in which a page does nothing but wait for rows that are made
+// behind it. Work that stands back while somebody waits for a page may be just what makes
+// them, so for this time nobody waits here. Whoever else waits still counts.
+func DuringLateRows(ctx context.Context, wait func()) {
+	if leave, ok := ctx.Value(waitingCountKey{}).(func() func()); ok {
+		defer leave()()
+	}
+	wait()
 }
 
 // ColdDetail reports whether key is the exact page allowed a cold fill.
@@ -231,6 +304,20 @@ func WithCompleteEpisodeList(ctx context.Context, show RatingKey) context.Contex
 
 func CompleteEpisodeList(ctx context.Context, show RatingKey) bool {
 	requested, ok := ctx.Value(completeEpisodeListKey{}).(RatingKey)
+	return ok && requested == show
+}
+
+type unlistedEpisodesKey struct{}
+
+// WithUnlistedEpisodes adds the stored episodes of seasons the series no longer lists to
+// all its episodes. A mark on the whole series is for them, too: they stay in the library
+// and go on as the next one.
+func WithUnlistedEpisodes(ctx context.Context, show RatingKey) context.Context {
+	return context.WithValue(ctx, unlistedEpisodesKey{}, show)
+}
+
+func UnlistedEpisodes(ctx context.Context, show RatingKey) bool {
+	requested, ok := ctx.Value(unlistedEpisodesKey{}).(RatingKey)
 	return ok && requested == show
 }
 

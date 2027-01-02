@@ -36,7 +36,7 @@ func TestApplyViewerListPositionsKeepsProjectionGroups(t *testing.T) {
 			{HubID: "home.recent", ProjectionID: "home.recent@1", RowID: "rB", Slot: 2},
 			{HubID: "home.recent", ProjectionID: "home.recent@2", RowID: "rB", Slot: 2},
 		}
-		got := applyViewerListPositions(rows, &core.PageVariant{
+		got := applyViewerListPositions(core.PageHome, rows, &core.PageVariant{
 			Viewer: 1,
 			Rows:   []core.RowOverride{{Row: "rB", Placement: pin(1)}},
 		})
@@ -57,7 +57,7 @@ func TestApplyViewerListPositionsKeepsProjectionGroups(t *testing.T) {
 			{HubID: "home.trending", RowID: "r2", Slot: 2},
 			{HubID: "home.popular", RowID: "r3", Slot: 3},
 		}
-		got := applyViewerListPositions(rows, &core.PageVariant{
+		got := applyViewerListPositions(core.PageHome, rows, &core.PageVariant{
 			Viewer: 1,
 			Rows:   []core.RowOverride{{Row: "r3", Placement: pin(2)}},
 		})
@@ -77,7 +77,7 @@ func TestApplyViewerListPositionsKeepsProjectionGroups(t *testing.T) {
 			{HubID: "home.recent", ProjectionID: "home.recent@1", RowID: "rB", Slot: 2},
 			{HubID: "home.recent", ProjectionID: "home.recent@2", RowID: "rB", Slot: 2},
 		}
-		got := applyViewerListPositions(rows, &core.PageVariant{
+		got := applyViewerListPositions(core.PageHome, rows, &core.PageVariant{
 			Viewer: 1,
 			Rows:   []core.RowOverride{{Hub: "home.recent", Placement: pin(1)}},
 		})

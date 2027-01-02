@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -73,6 +74,12 @@ func (s *Service) withBroadcastEpisodes(ctx context.Context, req core.SearchRequ
 				break
 			}
 		}
+	}
+	if req.BroadcastTitles == nil && s.broadcastTitles != nil && req.ArrTitleKey != 0 && req.CanSearchByAirDate() && slices.ContainsFunc(rels, func(rel core.Release) bool {
+		date, dated := releaseparse.ReleaseBroadcastDate(rel, req)
+		return dated && releaseparse.DailyEpisodeDateMatches(date, req.Released) && len(releaseparse.BroadcastWords(rel.Name)) > 0
+	}) {
+		req.BroadcastTitles = s.broadcastTitles(ctx, req)
 	}
 	return req
 }

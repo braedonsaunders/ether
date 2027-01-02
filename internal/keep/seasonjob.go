@@ -7,8 +7,6 @@ import (
 	"errors"
 	"slices"
 	"time"
-
-	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // A season's job (JobSeason) gets one release for the missing episodes of a
@@ -43,12 +41,6 @@ const (
 	// account by now, a job for that one finds it there and sends nothing.
 	EndEpisode SeasonEnd = "episode"
 )
-
-// seasonJobStep changes no table. It is the version by which a server says that
-// it knows the kind; one that does not closes such a job, which is EndNothing.
-const seasonJobStep = 39
-
-func init() { store.Register("keep", seasonJobStep, "") }
 
 // carries reports whether the job has what its kind needs.
 func (j Job) carries() bool {
@@ -86,7 +78,7 @@ func (s *Store) permitted(ctx context.Context, j Job) (bool, error) {
 		}
 		return s.takesFed(ctx, j.KeepID)
 	}
-	if ok, err := s.applied(ctx, "keep", showPassStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return false, err
 	}
 	reasons, err := s.Reasons(ctx, j.KeepID)

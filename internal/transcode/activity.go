@@ -6,6 +6,16 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
+// OwnsPlexExecution follows the ID claim through preflight and playback.
+// A start waiting for the MKV index already owns its input, even though
+// there is no published session yet. A sealed claim is only draining.
+func (m *Manager) OwnsPlexExecution(id, playID string) bool {
+	m.mu.Lock()
+	life := m.encoderIDs[id]
+	m.mu.Unlock()
+	return life != nil && playID != "" && life.sourceID == playID && !life.isSealed()
+}
+
 // ActiveMediaSessions snapshots local encoders with recent client media demand.
 // Playlist polls and encoder creation do not update the media clock.
 func (m *Manager) ActiveMediaSessions() []*core.PlaySession {

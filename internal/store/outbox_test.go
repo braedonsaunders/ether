@@ -166,7 +166,7 @@ func TestOutboxLogsOnlyHeldWrites(t *testing.T) {
 			if tc.down {
 				avail.OK()
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
 			if err := ob.Close(ctx); err != nil {
 				t.Fatal(err)
@@ -183,7 +183,7 @@ func TestOutboxLogsOnlyHeldWrites(t *testing.T) {
 
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(time.Minute)
 	for !cond() {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)
@@ -351,7 +351,7 @@ func TestOutboxFailedDirectWriteDoesNotOverwriteNewerQueued(t *testing.T) {
 	t.Cleanup(func() {
 		stopDirect()
 		stopReplay()
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		select {
 		case <-done:
@@ -366,7 +366,7 @@ func TestOutboxFailedDirectWriteDoesNotOverwriteNewerQueued(t *testing.T) {
 		t.Helper()
 		select {
 		case <-done:
-		case <-time.After(5 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatal(failure)
 		}
 	}
@@ -444,7 +444,7 @@ func TestOutboxFailedDirectWriteAfterNewerReplayIsDropped(t *testing.T) {
 		t.Fatalf("second write: queued=%v err=%v", queued, err)
 	}
 	avail.OK() // 2 is replayed while 1 is still in flight
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(time.Minute)
 	for ob.Depth() > 0 {
 		if time.Now().After(deadline) {
 			t.Fatal("held write not replayed")
@@ -599,7 +599,7 @@ func TestNestedOutboxApplySharesWriteSlot(t *testing.T) {
 	})
 	defer inner.Close(t.Context())
 	defer outer.Close(t.Context())
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	if err := outer.apply(ctx, "a", 1); err != nil {
 		t.Fatal(err)

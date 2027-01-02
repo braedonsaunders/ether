@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/rowset"
 )
 
 // A PostgreSQL restore builds a table's secondary indexes after its rows,
@@ -55,19 +57,9 @@ func secondaryIndexes(ctx context.Context, tx *sql.Tx, tables []string) ([]defer
 		  AND NOT EXISTS (SELECT 1 FROM pg_inherits p WHERE p.inhrelid=x.oid)
 		  AND t.relname IN (`+Placeholders(len(tables))+`)
 		ORDER BY t.relname, x.relname`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []deferredIndex
-	for rows.Next() {
-		var ix deferredIndex
-		if err := rows.Scan(&ix.table, &ix.name, &ix.definition); err != nil {
-			return nil, err
-		}
-		out = append(out, ix)
-	}
-	return out, rows.Err()
+	return rowset.Collect(rows, err, func(ix *deferredIndex) error {
+		return rows.Scan(&ix.table, &ix.name, &ix.definition)
+	})
 }
 
 // setAsideIndexes drops the table's secondary indexes and records them in

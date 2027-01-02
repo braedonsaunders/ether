@@ -37,3 +37,13 @@ func (s *controlledSession) RetireEncoderContext(ctx context.Context) error {
 	s.r.stop(ctx, s.ID())
 	return s.EncoderErr()
 }
+
+// Observe samples the worker that encodes this session. After a recovery onto
+// this node there is no worker: a session looked up since then has no remote
+// one, and a session handed out before still holds the lost one.
+func (s *controlledSession) Observe(ctx context.Context) (*remotetranscode.ObservedSession, error) {
+	if s.Session == nil || s.localFallbackSession() != nil {
+		return nil, ErrPending
+	}
+	return s.Session.Observe(ctx)
+}

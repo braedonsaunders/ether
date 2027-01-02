@@ -7,48 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
-
-func TestAdoptionMigration(t *testing.T) {
-	checkIndexAfterListening(t, 8, "keep_jobs_adopting")
-	for _, name := range []string{"fresh", "upgrade"} {
-		t.Run(name, func(t *testing.T) {
-			ctx := t.Context()
-			db := store.OpenTest(t)
-			if name == "upgrade" {
-				db = must(openOlder(ctx, 6))
-			}
-			defer db.Close()
-			// Seed a running job using only columns available at keep/6.
-			s := fixedStore(db)
-			k := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(1)}, owner))
-			var id int64
-			check(t, db.QueryRowContext(ctx, `INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,kind,status,owner_node,lease_until,created_at,updated_at)
- VALUES(?,?,1,1,'add','running','a',?,?,?) RETURNING id`, k.ID, k.TitleKey, ms(testEpoch.Add(90*time.Second)), ms(testEpoch), ms(testEpoch)).Scan(&id))
-			check(t, store.Migrate(ctx, db))
-			j := must(s.Job(ctx, id))
-			if j.Status != JobRunning || !j.FlagAt.IsZero() || j.WaitAccountFP != "" || j.SelectionStop != "" {
-				t.Fatal(j)
-			}
-			var hash string
-			check(t, db.QueryRowContext(ctx, "SELECT adopting_hash FROM keep_jobs WHERE id=?", j.ID).Scan(&hash))
-			if hash != "" {
-				t.Errorf("initial hash %q", hash)
-			}
-			query := "SELECT sql FROM sqlite_master WHERE name='keep_jobs_adopting'"
-			if store.DialectOf(db) == store.Postgres {
-				query = "SELECT indexdef FROM pg_indexes WHERE schemaname=current_schema() AND indexname='keep_jobs_adopting'"
-			}
-			var index string
-			check(t, db.QueryRowContext(ctx, query).Scan(&index))
-			if !strings.Contains(index, "(adopting_hash)") || !strings.Contains(index, "WHERE") || !strings.Contains(index, "'running'") {
-				t.Errorf("index: %s", index)
-			}
-		})
-	}
-}
 
 func noRemoval(context.Context, string, string, string) (bool, error) { return false, nil }
 

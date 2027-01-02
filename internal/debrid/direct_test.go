@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -131,6 +132,13 @@ func newDirectRig(t *testing.T, cfg config.Debrid) *directRig {
 		case "/" + addonKey + "/html":
 			w.Header().Set("Content-Type", "text/html")
 			fmt.Fprint(w, "<html>not cached</html>")
+		case "/" + addonKey + "/overlong":
+			// The range is right; the length is the whole file's.
+			w.Header().Set("Content-Type", "video/x-matroska")
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-0/%d", directSize))
+			w.Header().Set("Content-Length", strconv.Itoa(directSize))
+			w.WriteHeader(http.StatusPartialContent)
+			fmt.Fprint(w, "x")
 		case "/" + addonKey + "/norange":
 			w.Header().Set("Content-Type", "video/mp4")
 			w.Header().Set("Content-Length", "100")
@@ -203,6 +211,18 @@ func TestDirectPayloadProbesTheAddonLink(t *testing.T) {
 	}
 	if len(r.cdnHeaders) != 1 || r.cdnHeaders[0] != "" {
 		t.Fatalf("addon header followed the redirect to another origin: %v", r.cdnHeaders)
+	}
+}
+
+func TestDirectPayloadTakesARangeWithTheWholeFilesLength(t *testing.T) {
+	r := newDirectRig(t, config.Debrid{CachedOnly: true})
+	raw, err := r.svc.DirectPayload(context.Background(), r.release("overlong"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := DecodePayload(raw)
+	if err != nil || p.Size != directSize {
+		t.Fatalf("payload %+v, %v", p, err)
 	}
 }
 

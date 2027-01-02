@@ -95,12 +95,25 @@ func (m *Manager) MediaRedirect(ctx context.Context, id string, remote, preview 
 		return core.DirectSourceLink{}, false
 	}
 
-	auto := cfg.Server.MediaDelivery == config.DeliveryAuto
+	mode, chosen := cfg.Server.MediaDeliveryFor(link.DebridKind)
+	auto := mode == config.DeliveryAuto
 	relayReason := ""
-	if remote && (cfg.Transcode.RemoteUploadBudgetKbps > 0 || cfg.Transcode.RemoteMaxBitrateKbps > 0) {
+	switch {
+	case !config.SendsDirect(mode) && chosen:
+		relayReason = link.Provider + " is set to relay"
+	case !config.SendsDirect(mode):
+		relayReason = "all apps are set to relay"
+	case link.DebridKind == config.DebridTorBox && (!chosen || mode != config.DeliveryRedirect):
+		// TorBox files leave Ether only where Redirect is chosen for them.
+		relayReason = link.Provider + " is not set to Redirect"
+	case !chosen && link.DebridKind != "" && link.DebridKind != config.DebridDebridge:
+		// The server's setting covers add-ons and Debridge only.
+		relayReason = link.Provider + " is not set to Auto or Redirect"
+	case remote && (cfg.Transcode.RemoteUploadBudgetKbps > 0 || cfg.Transcode.RemoteMaxBitrateKbps > 0):
 		relayReason = "configured bandwidth limits"
-	} else {
-		relayReason = m.deliveryRelayReason(s, g, link)
+	default:
+		// Redirect chosen for a service counts over an outbound proxy rule.
+		relayReason = m.deliveryRelayReason(s, g, link, chosen && mode == config.DeliveryRedirect)
 	}
 	if relayReason != "" {
 		m.noteMediaDelivery(s, "Relay: "+relayReason)
@@ -229,7 +242,7 @@ func (m *Manager) noteMediaDelivery(s *session, reason string) bool {
 	return changed
 }
 
-func (m *Manager) deliveryRelayReason(s *session, g *generation, link core.DirectSourceLink) string {
+func (m *Manager) deliveryRelayReason(s *session, g *generation, link core.DirectSourceLink, pastProxy bool) string {
 	s.mu.Lock()
 	capped := (s.caps.MaxBitrateKbps > 0 && !s.caps.DefaultRemoteBitrate) ||
 		s.caps.UploadBudgetCapKbps > 0 || s.caps.QualityRuleMaxBitrateKbps > 0
@@ -244,6 +257,9 @@ func (m *Manager) deliveryRelayReason(s *session, g *generation, link core.Direc
 		if multiple {
 			return "viewers are sharing the source read"
 		}
+	}
+	if pastProxy {
+		return ""
 	}
 	capability := egress.CapDebrid
 	if link.Addon {

@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -19,11 +18,6 @@ const corruptDecodeFallback = "hardware decode produced corrupt frames; retrying
 const stalledDecodeFallback = "hardware decode stalled; retrying with software decode"
 
 func (m *Manager) guardDecode(spec *runSpec, release string) {
-	if release != "" {
-		if _, rejected := m.softwareDecodeReleases.Load(release); rejected {
-			spec.SoftwareDecode = true
-		}
-	}
 	if spec.Decision.VideoCopy {
 		return
 	}
@@ -31,31 +25,22 @@ func (m *Manager) guardDecode(spec *runSpec, release string) {
 	if v == nil {
 		return
 	}
-	// On a keyframe-aligned TS tune, FFmpeg's VAAPI path parses the
-	// headers and skips bad SEI before submitting pictures. The strict
-	// SPS check used for client copy is more conservative. Let VAAPI
-	// start here and retain the decode watchdog for real picture errors.
-	if spec.LiveInput && v.MalformedHEVC && !spec.vaapiLiveOpening() {
-		spec.SoftwareDecode = true
-	}
-	if spec.SoftwareDecode || spec.Accel.Name != AccelVAAPI {
+	if spec.SoftwareDecode || spec.Accel.Name != AccelVAAPI || !spec.Features.drmGraphics(spec.Accel).main10Unsafe() {
 		return
 	}
-	// The VCN 3 decoder can hang on a UHD Main10 VOD opening even at
-	// offset zero. Pick software decode before FFmpeg submits frames.
-	// The process watchdog cannot recover a wedged GPU.
-	if !spec.LiveInput && isUHDMain10HEVC(v) && spec.Features.drmGraphics(spec.Accel).main10Unsafe() {
+	// What follows is what one chip can't do. The VCN 3 decoder can hang on a
+	// UHD Main10 VOD opening even at offset zero, and takes the machine along.
+	// No fallback recovers from that, so software decodes from the start.
+	if !spec.LiveInput && isUHDMain10HEVC(v) {
 		spec.SoftwareDecode = true
 		return
 	}
 	if spec.Start <= 0 || (NormalizeCodec(v.Codec) != "hevc" && v.Codec != "h264") {
 		return
 	}
-	// A VAAPI restart inside a transport-stream GOP hands VCN frames with
-	// missing references, which hung an AMD APU. FFmpeg's skip_frame=nokey
-	// would discard inter frames for the whole run, so decode these restarts
-	// in software. Indexed containers and other accelerators rely on the
-	// corruption and stall watchdog instead, so resumes keep hardware decode.
+	// A restart inside a transport-stream GOP hands it frames with missing
+	// references, which hung it too. FFmpeg's skip_frame=nokey would discard
+	// inter frames for the whole run.
 	switch NormalizeContainer(strings.ToLower(spec.Info.Container)) {
 	case "mpegts", "m2ts", "ts", "mpeg", "hevc", "h264", "hls":
 		spec.SoftwareDecode = true
@@ -67,58 +52,42 @@ func (s runSpec) vaapiLiveOpening() bool {
 		(s.LiveKeyframeInput || s.LiveKeyframeOpening && s.Info.Container == "mpegts")
 }
 
-// rememberUnsupportedSource records a hardware decoder's refusal of a source.
-// For a source whose chroma was only assumed to be 4:2:0 (its stored facts
-// carry codec and bit depth but no pixel format), the refusal most likely
-// means 4:2:2 or 4:4:4. It must not withdraw the format verdict that ordinary
-// 4:2:0 sources share, so the release alone starts in software from then on.
-func (m *Manager) rememberUnsupportedSource(spec runSpec, release string) {
-	v := spec.Info.Video()
-	if !sourceChromaAssumed(spec.Accel, v) {
-		spec.Features.rememberUnsupportedDecode(spec.Accel, v)
-		return
-	}
-	if release != "" {
-		m.softwareDecodeReleases.Store(release, struct{}{})
-	}
-}
-
 func (m *Manager) recordDecodeFallback(log *slog.Logger, spec runSpec, session, release, reason, line string) {
-	if release != "" {
-		m.softwareDecodeReleases.Store(release, struct{}{})
-	}
 	log.Info("switching to software decode", "session", session, "release", release, "reason", reason, "line", line)
 	m.emitTranscodeFallback(session, spec.Accel.Name, "software_decode", reason)
 }
 
-// A pipe writer can run before Start returns and must never wait for the
-// process or take a session lock. Closing ready hands off the first match.
+// decodeCorruption keeps FFmpeg's last complaint about the decoder. It switches
+// nothing: a damaged picture passes, and the card goes on. Only when the run ends
+// with an error, or brings no picture any more, does it say which step failed.
+// A pipe writer can run before Start returns and must never wait for the process
+// or take a session lock.
 type decodeCorruption struct {
-	once  sync.Once
-	ready chan struct{}
-	line  string
+	last atomic.Pointer[decodeComplaint]
 }
 
-func newDecodeCorruption() *decodeCorruption {
-	return &decodeCorruption{ready: make(chan struct{})}
+type decodeComplaint struct {
+	at   time.Time
+	line string
 }
+
+// complaintCounts is how long before a run's end the decoder can have complained
+// for that to be the reason.
+const complaintCounts = 10 * time.Second
+
+func newDecodeCorruption() *decodeCorruption { return &decodeCorruption{} }
 
 func (d *decodeCorruption) observe(line string) {
 	if corruptHardwareDecodeLine(line) {
-		d.once.Do(func() {
-			d.line = line
-			close(d.ready)
-		})
+		d.last.Store(&decodeComplaint{at: time.Now(), line: line})
 	}
 }
 
 func (d *decodeCorruption) trigger() string {
-	select {
-	case <-d.ready:
-		return d.line
-	default:
-		return ""
+	if last := d.last.Load(); last != nil && time.Since(last.at) < complaintCounts {
+		return last.line
 	}
+	return ""
 }
 
 func corruptHardwareDecodeLine(line string) bool {
@@ -253,7 +222,7 @@ func (r *decodePipeReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func watchHTTPDecode(proc Process, reader *decodePipeReader, corruption *decodeCorruption, input decodeInput, timeout time.Duration, stderr *tailBuffer) <-chan string {
+func watchHTTPDecode(proc Process, reader *decodePipeReader, corruption *decodeCorruption, input decodeInput, lease any, timeout time.Duration) <-chan string {
 	done := make(chan string, 1)
 	var tick <-chan time.Time
 	var ticker *time.Ticker
@@ -265,31 +234,24 @@ func watchHTTPDecode(proc Process, reader *decodePipeReader, corruption *decodeC
 		if ticker != nil {
 			defer ticker.Stop()
 		}
+		clock := inputClock{lease: lease}
 		for {
 			select {
 			case <-proc.Done():
 				reason := ""
-				if corruption.trigger() != "" {
+				if proc.Err() != nil && corruption.trigger() != "" {
 					reason = corruptDecodeFallback
 				}
 				done <- reason
 				return
-			case <-corruption.ready:
-				_ = reader.CloseWithError(errors.New(corruptDecodeFallback))
-				proc.Stop()
-				done <- corruptDecodeFallback
-				return
 			case now := <-tick:
 				since := reader.waitSince.Load()
-				if since == 0 || now.Sub(time.Unix(0, since)) < timeout {
+				if clock.since(now) < timeout || since == 0 || now.Sub(time.Unix(0, since)) < timeout {
 					continue
 				}
 				flowing := input.flowing(now, timeout)
 				if !flowing && reader.started.Load() {
 					continue
-				}
-				if !unsupportedHardwareDecode(stderr.String()) {
-					coolDownHardwareProcess(proc)
 				}
 				_ = reader.CloseWithError(errors.New("transcode: HTTP encoder stalled"))
 				proc.Stop()

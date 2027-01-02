@@ -43,6 +43,7 @@ func (r playSnapshot) historyPlay() Play {
 	}
 	row := Play{
 		ID: p.ID, UserID: p.UserID, Key: int64(p.Key), Username: p.Username, Title: p.TitleName,
+		PluginItem: p.Key.IsPluginKey(), MediaClass: p.MediaClass, PluginName: p.PluginName,
 		Platform: p.Client.Platform, Device: cmp.Or(p.Client.DeviceName, p.Client.Device),
 		Decision: string(p.Decision), ClientProtocol: p.Client.Protocol, DeliveryKind: sessionDeliveryKind(p), TranscodeNodeID: p.TranscodeNodeID, Started: start.Unix(), Updated: r.at.Unix(),
 		Bytes: p.BytesServed, DurationMS: p.Info.Duration.Milliseconds(), Completed: r.completed,
@@ -137,6 +138,8 @@ func mergeHistory(rows, pending []Play, limit int) []Play {
 			row.Completed = row.Completed || old.Completed
 			row.ReleaseID = cmp.Or(row.ReleaseID, old.ReleaseID)
 			row.ReleaseName = cmp.Or(row.ReleaseName, old.ReleaseName)
+			row.MediaClass = cmp.Or(row.MediaClass, old.MediaClass)
+			row.PluginName = cmp.Or(row.PluginName, old.PluginName)
 			if !row.sourceKindKnown {
 				row.SourceKind = old.SourceKind
 			}
@@ -208,7 +211,7 @@ func (s *Service) PendingPlaybackDevices() []PlaybackDeviceObservation {
 	out := make([]PlaybackDeviceObservation, 0, len(pending))
 	for _, r := range pending {
 		p := r.p
-		id := cmp.Or(p.Client.ClientID, p.ClientID)
+		id := cmp.Or(p.Client.App, p.Client.ClientID, p.ClientID)
 		if id == "" || p.Experience != nil && p.Experience.AttemptMS != nil {
 			continue
 		}

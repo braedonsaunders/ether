@@ -2,6 +2,7 @@ package langtag
 
 import (
 	"cmp"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode"
@@ -276,6 +277,27 @@ func isTokenDelim(r rune) bool {
 	return unicode.IsSpace(r)
 }
 
+// tokenLanguage returns the language that one word of a title names, or "".
+func tokenLanguage(tok string) string {
+	rawTok := strings.Trim(tok, "._\"'")
+	lower := strings.ToLower(rawTok)
+	if lower == "" || audioJunkTokens[lower] {
+		return ""
+	}
+	canonical := canonicalPrimary(lower)
+	switch {
+	case displayLanguageAliases[lower] != "":
+		return displayLanguageAliases[lower]
+	case len(lower) == 3 && len(canonical) == 2:
+		return canonical
+	case lower == "pob":
+		return "pt-BR"
+	case len(rawTok) == 2 && rawTok == strings.ToUpper(rawTok) && validTwoLetterTokens[lower]:
+		return lower
+	}
+	return ""
+}
+
 // ParseLanguages extracts the languages advertised in a stream title such as
 // "English / French", "AC3 5.1 English+French+Spanish", "Español Latino 5.1",
 // or "Português (Brasil)". Codec, channel, and role tokens are filtered out,
@@ -316,26 +338,7 @@ func ParseLanguages(title string) []string {
 	remaining := string(origBuf)
 	start := -1
 	flushToken := func(tokStart, tokEnd int) {
-		rawTok := strings.Trim(remaining[tokStart:tokEnd], "._\"'")
-		if rawTok == "" {
-			return
-		}
-		lower := strings.ToLower(rawTok)
-		if audioJunkTokens[lower] {
-			return
-		}
-		canonical := canonicalPrimary(lower)
-		var code string
-		switch {
-		case displayLanguageAliases[lower] != "":
-			code = displayLanguageAliases[lower]
-		case len(lower) == 3 && len(canonical) == 2:
-			code = canonical
-		case lower == "pob":
-			code = "pt-BR"
-		case len(rawTok) == 2 && rawTok == strings.ToUpper(rawTok) && validTwoLetterTokens[lower]:
-			code = lower
-		}
+		code := tokenLanguage(remaining[tokStart:tokEnd])
 		if code == "" {
 			return
 		}
@@ -382,6 +385,64 @@ func ParseLanguages(title string) []string {
 		out = append(out, canon)
 	}
 	return out
+}
+
+var (
+	// audioTitleBreaks end one part of a track title. A bracket group is a part of its own.
+	audioTitleBreaks = regexp.MustCompile(`[(\[{](?:[^()\[\]{}]|[(\[{][^()\[\]{}]*[)\]}])*[)\]}]|[/\\|,;+&]|\s[-\x{2013}\x{2014}]\s|\s(?i:with)\s`)
+	subtitleWord     = regexp.MustCompile(`(?i)^(?:hard|soft)?sub(?:s|title|titles)?$`)
+	subAndDub        = regexp.MustCompile(`(?i)sub\pL*[^\pL\pN]*(?:(?:and|or)[^\pL\pN]+)?dub|dub\pL*[^\pL\pN]*(?:(?:and|or)[^\pL\pN]+)?sub`)
+)
+
+// AudioTitle returns an audio track's title without the parts that only say which
+// subtitles there are: "Japanese [English subtitles]" is Japanese audio. A title that
+// would name no language without them stays whole. Not for titles of subtitle tracks.
+func AudioTitle(title string) string {
+	lower, marked := strings.ToLower(title), []byte(title)
+	if len(title) > 256 || !strings.Contains(lower, "sub") || len(lower) != len(title) || subAndDub.MatchString(title) {
+		return title
+	}
+	// A phrase such as "Spanish (Latin America)" becomes one word of zero bytes.
+	for _, p := range titlePhrasePatterns {
+		for start, end, ok := findPhraseBoundary(lower, p.phrase); ok; start, end, ok = findPhraseBoundary(lower, p.phrase) {
+			clear(marked[start:end])
+			lower = lower[:start] + string(marked[start:end]) + lower[end:]
+		}
+	}
+	var out strings.Builder
+	at := 0
+	for _, brk := range append(audioTitleBreaks.FindAllIndex(marked, -1), []int{len(title), len(title)}) {
+		for _, part := range [][2]int{{at, brk[0]}, {brk[0], brk[1]}} {
+			if !subtitlesOnly(string(marked[part[0]:part[1]])) {
+				out.WriteString(title[part[0]:part[1]])
+			}
+			out.WriteByte(' ')
+		}
+		at = brk[1]
+	}
+	if len(ParseLanguages(out.String())) == 0 {
+		return title
+	}
+	return out.String()
+}
+
+// subtitlesOnly reports whether part has nothing but languages beside its one word for
+// subtitles. "No subtitles" says there are none ("NO" is also Norwegian), and before a
+// colon only that word can stand.
+func subtitlesOnly(part string) bool {
+	if before, _, ok := strings.Cut(part, ":"); ok && !subtitleWord.MatchString(strings.Trim(before, "([{ ")) {
+		return false
+	}
+	subtitles := 0
+	for _, word := range strings.FieldsFunc(part, isTokenDelim) {
+		switch {
+		case subtitleWord.MatchString(word):
+			subtitles++
+		case strings.EqualFold(word, "no"), word[0] != 0 && tokenLanguage(word) == "" && !strings.EqualFold(word, "with"):
+			return false
+		}
+	}
+	return subtitles == 1
 }
 
 // EffectiveLanguages returns the effective BCP-47 language tag(s) for a stream

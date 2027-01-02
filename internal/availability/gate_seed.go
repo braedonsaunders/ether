@@ -8,6 +8,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -157,22 +158,9 @@ func (s *Service) seedGatePolicy(ctx context.Context, input discoverySnapshot) (
 }
 
 func (s *Service) gateSeedKeys(ctx context.Context, input discoverySnapshot, cursor core.RatingKey) ([]core.RatingKey, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT rating_key FROM availability_releases
+	return rowset.Values[core.RatingKey](s.db.QueryContext(ctx, `SELECT DISTINCT rating_key FROM availability_releases
  WHERE rating_key>? AND last_seen>=? AND (state='verified' OR (check_result='verified' AND check_at>?))
- ORDER BY rating_key LIMIT ?`, int64(cursor), input.retentionCutoff().Unix(), input.now.Add(-positiveCheckAge).Unix(), gateSeedBatch)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var keys []core.RatingKey
-	for rows.Next() {
-		var key core.RatingKey
-		if err := rows.Scan(&key); err != nil {
-			return nil, err
-		}
-		keys = append(keys, key)
-	}
-	return keys, rows.Err()
+ ORDER BY rating_key LIMIT ?`, int64(cursor), input.retentionCutoff().Unix(), input.now.Add(-positiveCheckAge).Unix(), gateSeedBatch))
 }
 
 func (s *Service) gateSeedTitles(ctx context.Context, keys []core.RatingKey, now time.Time) (map[core.RatingKey]*core.Title, error) {

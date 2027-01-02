@@ -204,8 +204,14 @@ func (e *Engine) SpeedTest(ctx context.Context, id string, playback bool, expect
 		}
 	case resp.StatusCode == http.StatusPartialContent && checkContentRange(resp.Header.Get("Content-Range"), from, to, size) == nil:
 		want := to - from + 1
-		if resp.ContentLength < 0 || resp.ContentLength == want {
-			bytes, err = io.Copy(io.Discard, io.LimitReader(resp.Body, want+1))
+		// One byte more shows a body that runs past its range. Under a
+		// Content-Length that claims more, only what was asked is read.
+		limit := want + 1
+		if resp.ContentLength > want {
+			limit = want
+		}
+		if resp.ContentLength < 0 || resp.ContentLength >= want {
+			bytes, err = io.Copy(io.Discard, io.LimitReader(resp.Body, limit))
 			if (err == nil && bytes == want) ||
 				(bytes <= want && speedtest.ReachedDeadline(test, deadline, err)) {
 				r.Status = "ok"

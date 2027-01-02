@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -176,19 +177,9 @@ func rebuildWithoutRowid(ctx context.Context, tx *sql.Tx, table string, drop map
 	type object struct{ name, sql string }
 	objects := func(kind string) ([]object, error) {
 		rows, err := tx.QueryContext(ctx, `SELECT name, sql FROM sqlite_schema WHERE type=? AND tbl_name=? AND sql IS NOT NULL ORDER BY rowid`, kind, table)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-		var out []object
-		for rows.Next() {
-			var o object
-			if err := rows.Scan(&o.name, &o.sql); err != nil {
-				return nil, err
-			}
-			out = append(out, o)
-		}
-		return out, rows.Err()
+		return rowset.Collect(rows, err, func(o *object) error {
+			return rows.Scan(&o.name, &o.sql)
+		})
 	}
 	indexes, err := objects("index")
 	if err != nil {

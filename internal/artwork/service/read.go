@@ -109,14 +109,15 @@ func (a Source) Read(ctx context.Context, req frontend.ArtworkRequest, img front
 		return a.transform(ctx, img.Path, data, ct, transform)
 	}
 	if strings.HasPrefix(img.Path, frontend.PluginImagePrefix) {
-		if a.PluginImage == nil || a.URLImages == nil {
+		if a.PluginImage == nil || a.PluginItemArtwork == nil {
 			return nil, "", core.ErrNotAvailable
 		}
 		rawURL, err := a.PluginImage(ctx, req.Viewer, img.Subject, img.Path)
 		if err != nil {
 			return nil, "", err
 		}
-		data, ct, err := a.URLImages.GetUntrustedURL(ctx, rawURL)
+		// Apply the plugin's network policy to the request and each redirect.
+		data, ct, err := a.PluginItemArtwork(ctx, img.Subject, rawURL)
 		if err != nil {
 			return nil, "", err
 		}
@@ -538,9 +539,10 @@ func (a Source) readEntry(ctx context.Context, req frontend.ArtworkRequest, entr
 	}
 }
 func (a Source) transform(ctx context.Context, reference string, data []byte, contentType string, transform frontend.ArtworkTransform) ([]byte, string, error) {
+	// Source variants may round up. A final fit must keep the client's bounds.
 	if cache, ok := a.Images.(interface {
 		BucketForRole(context.Context, int) int
-	}); ok && !strings.HasPrefix(reference, frontend.ViewerAvatarPrefix) && !transform.Cover && !transform.Upscale {
+	}); ok && !transform.Fit && !strings.HasPrefix(reference, frontend.ViewerAvatarPrefix) && !transform.Cover && !transform.Upscale {
 		transform.Width = cache.BucketForRole(ctx, transform.Width)
 		transform.Height = cache.BucketForRole(ctx, transform.Height)
 	}

@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"math"
 	"slices"
 	"sort"
@@ -10,6 +11,8 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/rowset"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // SnapshotWhere is SnapshotAt for the browsable titles that also satisfy
@@ -136,6 +139,107 @@ func (m *Mirror) KeysWhere(ctx context.Context, predicate string, args []any, by
 	return m.snapshotCandidateKeys(ctx, query, args...)
 }
 
+// facetWalk is how many titles are looked at to find the most popular ones with a common
+// genre or studio. Of a rarer one all titles are sorted.
+const facetWalk = 2000
+
+// FacetAsk is a genre, a studio or a network of a type. Table holds them by key, and Where is
+// the condition on it as f.
+type FacetAsk struct {
+	Type  string
+	Table string
+	Where string
+	Args  []any
+}
+
+// FacetFirst is what MostPopularOfFacets found of one. Known is false when that can't be
+// told without the others; Whole says that there are no more than these.
+type FacetFirst struct {
+	Keys         []core.RatingKey
+	Known, Whole bool
+}
+
+// facetAsks is how many are asked for in one statement.
+const facetAsks = 50
+
+// MostPopularOfFacets reads for each of them the first n keys that KeysWhere has, by
+// popularity, and leaves the others where they are: a common genre is a third of the
+// catalogue, and a page has dozens of networks.
+func (m *Mirror) MostPopularOfFacets(ctx context.Context, asks []FacetAsk, n int) ([]FacetFirst, error) {
+	out := make([]FacetFirst, len(asks))
+	for from := 0; from < len(asks); from += facetAsks {
+		to := min(from+facetAsks, len(asks))
+		if err := m.mostPopularOfFacets(ctx, asks[from:to], out[from:to], n); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func (m *Mirror) mostPopularOfFacets(ctx context.Context, asks []FacetAsk, out []FacetFirst, n int) error {
+	var parts []string
+	var args []any
+	for i, ask := range asks {
+		parts = append(parts, fmt.Sprintf(`SELECT %d AS ask,(SELECT COUNT(*) FROM (SELECT 1 FROM %s f WHERE %s LIMIT ?) counted) AS n`, i, ask.Table, ask.Where))
+		args = append(append(args, ask.Args...), facetWalk+1)
+	}
+	common := make([]bool, len(asks))
+	err := m.eachPair(ctx, strings.Join(parts, " UNION ALL "), args, func(ask int, count int64) { common[ask] = count > facetWalk })
+	if err != nil {
+		return ctx.Err()
+	}
+	// SQLite would walk by popularity through the whole catalogue for a rare one, and sort
+	// all titles, or start at the genre, for a common one. PostgreSQL would do the first, too.
+	hint, join, fence := " INDEXED BY "+titlePopularIndex, "CROSS JOIN", ""
+	if store.DialectOf(m.db) == store.Postgres {
+		hint, join, fence = "", "JOIN", " OFFSET 0"
+	}
+	parts, args = parts[:0], args[:0]
+	for i, ask := range asks {
+		if common[i] {
+			// The titles in their order, each asked for its genre, until n are found.
+			parts = append(parts, fmt.Sprintf(`SELECT %d AS ask,found.key,found.popularity FROM (SELECT x.key,x.popularity FROM (
+ SELECT t.key,t.popularity FROM catalog_titles t%s WHERE %s AND t.type=? ORDER BY t.popularity DESC,t.key LIMIT ?) x
+WHERE EXISTS (SELECT 1 FROM %s f WHERE f.key=x.key AND %s) ORDER BY x.popularity DESC,x.key LIMIT ?) found`, i, hint, mirrorBrowsableWhere, ask.Table, ask.Where))
+			args = append(append(append(args, ask.Type, facetWalk), ask.Args...), n)
+			continue
+		}
+		parts = append(parts, fmt.Sprintf(`SELECT %d AS ask,found.key,found.popularity FROM (SELECT x.key,x.popularity FROM (
+ SELECT t.key,t.popularity FROM (SELECT DISTINCT f.key FROM %s f WHERE %s) w %s catalog_titles t ON t.key=w.key WHERE %s AND t.type=?%s) x
+ORDER BY x.popularity DESC,x.key LIMIT ?) found`, i, ask.Table, ask.Where, join, mirrorBrowsableWhere, fence))
+		args = append(append(args, ask.Args...), ask.Type, n)
+	}
+	found := make([][]core.RatingKey, len(asks))
+	err = m.eachPair(ctx, `SELECT ask,key FROM (`+strings.Join(parts, " UNION ALL ")+`) firsts ORDER BY ask,popularity DESC,key`, args, func(ask int, key int64) {
+		found[ask] = append(found[ask], core.RatingKey(key))
+	})
+	if err != nil {
+		// Without the index, which an update may still build, they are read whole.
+		return ctx.Err()
+	}
+	for i, keys := range found {
+		out[i] = FacetFirst{Keys: keys, Known: len(keys) == n || !common[i], Whole: len(keys) < n && !common[i]}
+	}
+	return nil
+}
+
+func (m *Mirror) eachPair(ctx context.Context, query string, args []any, each func(int, int64)) error {
+	rows, err := m.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var i int
+		var v int64
+		if err := rows.Scan(&i, &v); err != nil {
+			return err
+		}
+		each(i, v)
+	}
+	return rows.Err()
+}
+
 // CountWhere counts the browsable titles that satisfy predicate.
 func (m *Mirror) CountWhere(ctx context.Context, predicate string, args []any) (int, error) {
 	var n int
@@ -192,18 +296,5 @@ func (m *Mirror) PopularitySample(ctx context.Context, n int) ([]float64, error)
 			args = append(args, lo, hi)
 		}
 	}
-	rows, err := m.db.QueryContext(ctx, `SELECT p FROM (`+strings.Join(parts, ` UNION ALL `)+`) probes WHERE p IS NOT NULL`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []float64
-	for rows.Next() {
-		var p float64
-		if err := rows.Scan(&p); err != nil {
-			return nil, err
-		}
-		out = append(out, p)
-	}
-	return out, rows.Err()
+	return rowset.Values[float64](m.db.QueryContext(ctx, `SELECT p FROM (`+strings.Join(parts, ` UNION ALL `)+`) probes WHERE p IS NOT NULL`, args...))
 }

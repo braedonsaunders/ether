@@ -81,8 +81,11 @@ func TestMixedTitleFactsHydration(t *testing.T) {
 					t.Fatalf("copy %d credit IDs = %v, want %v", i, cast, tc.cast)
 				}
 				imdb, personID := "nm0000030", "actor"
-				if tc.set&factRowCredits != 0 {
+				switch {
+				case tc.set&factRowCredits != 0:
 					imdb, personID = "", ""
+				case tc.set&factListCredits != 0:
+					imdb = "" // a list names nobody's number, so it is not looked up
 				}
 				if got.Cast[0].IMDB != imdb || got.Cast[0].ID != personID {
 					t.Fatalf("copy %d lead credit = %+v, want IMDb %q and provider ID %q", i, got.Cast[0], imdb, personID)

@@ -157,7 +157,6 @@ func generate(ctx context.Context, db *sql.DB, s Scale, now time.Time, live, pos
 	restore, reindex := func() error { return nil }, func() error { return nil }
 	if !live {
 		g.seenEmbyFacets = make(map[string]bool)
-		g.recordSearchWrites = true
 		var err error
 		if restore, err = suspendSelectedTriggers(ctx, db, "tbl_name", fixtureTriggerTables, keepFixtureTrigger); err != nil {
 			return err
@@ -190,10 +189,6 @@ func generate(ctx context.Context, db *sql.DB, s Scale, now time.Time, live, pos
 		if err := restore(); err != nil {
 			return err
 		}
-		if err := catalog.BackfillSQLiteStoredSearch(ctx, db, g.searchWrites); err != nil {
-			return fmt.Errorf("stored search index: %w", err)
-		}
-		g.recordSearchWrites, g.searchWrites = false, nil
 	}
 	if err := g.hiddenShows(); err != nil {
 		return fmt.Errorf("hidden shows: %w", err)
@@ -237,15 +232,6 @@ func rebuildDerived(ctx context.Context, db *sql.DB, now time.Time, embyFacetRef
 		return err
 	}
 	personSearchTerms := `UPDATE catalog_person_names SET search_terms=` + namematch.SQLiteIndexExpression("name")
-	// The credit and title triggers also maintain the ranked person/title
-	// pairs used to establish visibility in people search.
-	personRank := []string{
-		`DELETE FROM catalog_person_title_rank`,
-		`INSERT INTO catalog_person_title_rank(person_tmdb,key,type,popularity)
-		SELECT DISTINCT cr.person_tmdb,t.key,t.type,t.popularity
-		FROM catalog_credits cr JOIN catalog_titles t ON t.key=cr.key
-		WHERE cr.person_tmdb>0 AND t.adult=0`,
-	}
 	for _, q := range []string{
 		// Per-series episode counts.
 		`DELETE FROM catalog_show_episodes`,
@@ -259,8 +245,6 @@ func rebuildDerived(ctx context.Context, db *sql.DB, now time.Time, embyFacetRef
 		`INSERT INTO catalog_person_names(person_tmdb,name,credits) SELECT person_tmdb, MAX(name), COUNT(*) FROM catalog_credits WHERE person_tmdb>0 GROUP BY person_tmdb`,
 		personSearchTerms,
 		`INSERT INTO catalog_person_names_fts(catalog_person_names_fts) VALUES('rebuild')`,
-		personRank[0],
-		personRank[1],
 		`INSERT INTO catalog_alt_titles_fts(catalog_alt_titles_fts) VALUES('rebuild')`,
 		// The studio vocabulary and its search index.
 		`DELETE FROM catalog_studio_names`,
@@ -286,12 +270,6 @@ func rebuildDerived(ctx context.Context, db *sql.DB, now time.Time, embyFacetRef
 		if postgresStaging && q == personSearchTerms {
 			continue
 		}
-		// A SQLite library rebuilds the ranked pairs with its counts below
-		// (RebuildLibraryCounts). Only the staging copy, whose counts leave
-		// them out, builds them here; doing both built them twice.
-		if !postgresStaging && slices.Contains(personRank, q) {
-			continue
-		}
 		if _, err := db.ExecContext(ctx, q); err != nil {
 			return fmt.Errorf("%.60s: %w", q, err)
 		}
@@ -312,9 +290,6 @@ func rebuildDerived(ctx context.Context, db *sql.DB, now time.Time, embyFacetRef
 		return fmt.Errorf("rebuild Emby facet IDs: %w", err)
 	}
 	// The library totals, the dashboard tally and the per-series ratings.
-	if postgresStaging {
-		return catalog.RebuildPostgresStagingCounts(ctx, db, now)
-	}
 	return catalog.RebuildLibraryCounts(ctx, db, now)
 }
 
@@ -440,9 +415,6 @@ type generator struct {
 
 	seenEmbyFacets map[string]bool // set only when the catalogue triggers are suspended
 	embyFacetRefs  []string
-	// Set while the search triggers are suspended.
-	recordSearchWrites bool
-	searchWrites       []catalog.StoredSearchWrite
 
 	creditRNG     *rand.Rand
 	sharedCredits int
@@ -531,9 +503,6 @@ func (g *generator) write(b *pendingInsert) error {
 	if g.seenEmbyFacets != nil {
 		g.recordEmbyFacets(b)
 	}
-	if g.recordSearchWrites {
-		g.recordSearchWrite(b)
-	}
 	b.args, b.rows = b.args[:0], 0
 	return nil
 }
@@ -568,25 +537,6 @@ func (g *generator) recordEmbyFacets(b *pendingInsert) {
 			g.seenEmbyFacets[ref] = true
 			g.embyFacetRefs = append(g.embyFacetRefs, ref)
 		}
-	}
-}
-
-// The live search triggers number a title's names as its rows are
-// written; record that order for the bulk backfill.
-func (g *generator) recordSearchWrite(b *pendingInsert) {
-	alternate := b.table == "catalog_alt_titles"
-	if b.table != "catalog_titles" && !alternate {
-		return
-	}
-	cols := strings.Split(b.cols, ",")
-	keyCol, titleCol := slices.Index(cols, "key"), slices.Index(cols, "title")
-	for row := 0; row < b.rows; row++ {
-		vals := b.args[row*b.width : (row+1)*b.width]
-		w := catalog.StoredSearchWrite{Key: core.RatingKey(vals[keyCol].(int64)), Alternate: alternate}
-		if alternate {
-			w.Title = vals[titleCol].(string)
-		}
-		g.searchWrites = append(g.searchWrites, w)
 	}
 }
 

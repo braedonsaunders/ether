@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/egress"
@@ -134,6 +135,7 @@ func (s *Service) ResolveArrCatalogueBatch(ctx context.Context, a config.ArrInte
 }
 
 func (s *Service) ResolveArrItems(ctx context.Context, a config.ArrIntegration, items []ArrItem) (CatalogueSync, error) {
+	ctx = catalog.Keeping(ctx)
 	refs := make([]ExternalRef, 0, len(items))
 	for _, item := range items {
 		ref := ExternalRef{TMDB: item.TMDB, Type: a.MediaType()}

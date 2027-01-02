@@ -219,6 +219,98 @@ func TestPreFrameStarvation(t *testing.T) {
 	}
 }
 
+// A picked copy that opens and then stays silent gives way after a few seconds to one that
+// delivers, a larger file too. With none it has all of its time, and one that delivers
+// late keeps playing.
+func TestASilentPickGivesWayBeforeThePicture(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		other    bool
+		delivers bool
+		plays    string
+	}{
+		{"another copy delivers", true, false, "next"},
+		{"there is no other copy", false, false, ""},
+		{"it delivers after all", true, true, "primary"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			primary, next := mkv("primary", 12<<20, time.Minute), mkv("next", 64<<20, time.Minute)
+			next.Codec = "hevc"
+			ids := []string{primary.ID}
+			if tc.other {
+				ids = append(ids, next.ID)
+			}
+			var e *startupStallEngine
+			var lookup *synchronizedHLSLookup
+			h := newHarness(t, []*fakeRelease{primary, next}, ids, func(h *harness, o *Options) {
+				o.SpeedCheckInterval = time.Hour
+				e = &startupStallEngine{Engine: h.engine, entered: make(chan struct{}), resume: make(chan struct{})}
+				h.testEngine = e
+				lookup = &synchronizedHLSLookup{Transcoder: h.tr}
+				h.testTranscode = lookup
+			})
+			ps, err := h.m.PrepareSurface(t.Context(), owner, movieKey, defaultCaps("silent-pick"), primary.ID, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.m.BindSource(ps.ID, core.SourceBindingExplicit)
+			s := h.m.lookup(ps.ID)
+			g := s.current()
+			out := &startupOutput{fakeHLS: h.tr.addHLS(ps.ID)}
+			lookup.set(out)
+			h.m.SetDecision(ps.ID, core.Decision{Kind: core.DecisionTranscode})
+			events := make(chan Event, 12)
+			defer h.m.Subscribe(func(ev Event) {
+				if ev.Kind == "failover" || ev.Kind == "stop" {
+					events <- ev
+				}
+			})()
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			go func() { done <- readStartupRange(ctx, h.m.urlFor(g)) }()
+			defer func() { cancel(); <-done }()
+			<-e.entered
+			start := h.clock.Now()
+			h.clock.Advance(pickSilentTime - time.Millisecond)
+			h.m.checkSpeeds()
+			if s.pickSearched || s.current() != g {
+				t.Fatal("it had to give way too early")
+			}
+			if tc.delivers {
+				close(e.resume)
+				out.ready.Store(true)
+				h.clock.Advance(startupStallDeadline)
+			} else {
+				h.clock.Advance(time.Millisecond)
+			}
+			h.m.checkSpeeds()
+			switch tc.plays {
+			case "next":
+				if ev := <-events; ev.Kind != "failover" || !ev.At.Equal(start.Add(pickSilentTime)) {
+					t.Fatalf("handoff event = %+v", ev)
+				}
+			case "":
+				if err := lock(t.Context(), s.failSem); err != nil {
+					t.Fatal(err)
+				}
+				unlock(s.failSem)
+				if h.m.lookup(ps.ID) == nil {
+					t.Fatal("it ended before its time")
+				}
+				h.clock.Advance(startupStallDeadline)
+				h.m.checkSpeeds()
+				if ev := <-events; ev.Kind != "stop" {
+					t.Fatalf("event = %+v", ev)
+				}
+				return
+			}
+			if got := s.current().releaseID(); got != tc.plays || h.m.lookup(ps.ID) == nil {
+				t.Fatalf("plays %s, want %s", got, tc.plays)
+			}
+		})
+	}
+}
+
 func TestDownFailoverMeasuredZeroIsNotAnUnmeasuredBudget(t *testing.T) {
 	primary := mkv("primary", 64<<20, time.Minute)
 	next := mkv("next", 12<<20, time.Minute)

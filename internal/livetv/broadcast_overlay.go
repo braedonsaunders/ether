@@ -30,7 +30,7 @@ type programmeOverlays struct {
 // prepareProgrammeOverlays resolves assets and rasterizes once in the decoder's
 // background prepare. The clock only blends the compact non-transparent bounds.
 func (p *scheduleBroadcastPlanner) prepareProgrammeOverlays(ctx context.Context, programme Programme, chapters []core.Chapter) *programmeOverlays {
-	c := p.channel
+	c := p.air()
 	// Overlays is the owner's explicit on/off switch for the corner logo and
 	// lower-third ("" is Off, the default); nothing below ever checks it, so
 	// a Look with a Bug/lower-third configured renders them unconditionally

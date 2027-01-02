@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
-import SignInMethods from "../pages/me/SignInMethods";
+import SignInMethods, { ConnectedSignIns, useSignIn } from "../pages/me/SignInMethods";
 
 it("shows identities and revokes only the selected device", async () => {
   const fetchMock = vi.fn(async (url: string) => {
@@ -17,7 +17,7 @@ it("shows identities and revokes only the selected device", async () => {
     return new Response(JSON.stringify({ ok: true }));
   });
   vi.stubGlobal("fetch", fetchMock);
-  render(<SignInMethods base="/me" token="viewer" />);
+  render(<SignInMethods base="/users/2" token="owner" />);
   expect(await screen.findByText("alice")).toBeInTheDocument();
   expect(screen.getAllByText("Plex").length).toBeGreaterThan(0);
   expect(screen.queryByRole("button", { name: "Revoke" })).not.toBeInTheDocument();
@@ -28,6 +28,10 @@ it("shows identities and revokes only the selected device", async () => {
     expect(fetchMock.mock.calls.some(([url]) => url.endsWith("/devices/revoke"))).toBe(true),
   );
 });
+
+function ViewerLinks() {
+  return <ConnectedSignIns signIn={useSignIn("/me", "viewer")} />;
+}
 
 it("links Plex using the portal credential", async () => {
   const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
@@ -48,8 +52,8 @@ it("links Plex using the portal credential", async () => {
   });
   vi.stubGlobal("fetch", fetchMock);
   vi.spyOn(window, "open").mockReturnValue(null);
-  render(<SignInMethods base="/me" token="viewer" />);
-  fireEvent.click(screen.getByRole("button", { name: "Link Plex account" }));
+  render(<ViewerLinks />);
+  fireEvent.click(await screen.findByRole("button", { name: "Connect Plex" }));
   expect(await screen.findByRole("link", { name: "Open Plex sign-in" })).toHaveAttribute(
     "href",
     "https://plex.tv/auth",

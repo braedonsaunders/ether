@@ -376,6 +376,14 @@ func TestXtreamPlaybackUsesBrokerAndPreservesRange(t *testing.T) {
 	if w.Code != 307 || w.Header().Get("Location") != "http://ether.test/xtream/sessions/lazy/opaque/live/index.m3u8" || strings.Contains(w.Header().Get("Location"), "eg1_") {
 		t.Fatal(w.Code, w.Header())
 	}
+	// As one stream and in pieces it is two streams: one doesn't end the other.
+	inPieces := lazy.got.Device.ID
+	request(h, fmt.Sprintf("/live/%s/eg1_test/%d.ts", frontend.XtreamUsername("eg1_test"), id))
+	inOne := lazy.got.Device.ID
+	request(h, fmt.Sprintf("/live/%s/eg1_test/%d.m3u8", frontend.XtreamUsername("eg1_test"), id))
+	if inPieces == inOne || lazy.got.Device.ID != inPieces {
+		t.Errorf("in pieces it is %q and then %q, as one stream %q", inPieces, lazy.got.Device.ID, inOne)
+	}
 }
 func TestXtreamSeriesSeasonsAndEpisodeIdentity(t *testing.T) {
 	host, _ := testHost(t)
@@ -478,7 +486,13 @@ func TestXtreamAdmissionFailureStatus(t *testing.T) {
 	for _, tc := range []struct {
 		err    error
 		status int
-	}{{frontend.ErrStreamLimit, 429}, {frontend.ErrUnauthorized, 401}, {fmt.Errorf("storage unavailable"), 503}} {
+		body   string
+	}{
+		{&core.ViewerStreamLimitError{Viewer: "Fixture Viewer", Limit: 1, InUse: 1}, 429, "Too many streams are playing right now. Stop one to watch this."},
+		{frontend.ErrStreamLimit, 429, "Playback unavailable"},
+		{frontend.ErrUnauthorized, 401, "Playback unavailable"},
+		{fmt.Errorf("storage unavailable"), 503, "Playback unavailable"},
+	} {
 		host, _ := testHost(t)
 		host.Experience = frontendtest.Experience{ItemFunc: func(_ context.Context, r frontend.ItemRequest) (frontend.ItemDetail, error) {
 			return frontend.ItemDetail{Title: frontend.Title{Key: r.Key, Type: "movie"}}, nil
@@ -487,8 +501,8 @@ func TestXtreamAdmissionFailureStatus(t *testing.T) {
 		host.LazyStreams = &unavailableAdmission{err: tc.err}
 		id, _ := host.IDs.Compact(context.Background(), "xtream", "item", fmt.Sprint(core.MovieKey(1)))
 		w := request(mount(t, host), fmt.Sprintf("/movie/%s/eg1_test/%d.mkv", frontend.XtreamUsername("eg1_test"), id))
-		if w.Code != tc.status {
-			t.Fatalf("%v: %d want %d", tc.err, w.Code, tc.status)
+		if w.Code != tc.status || strings.TrimSpace(w.Body.String()) != tc.body {
+			t.Errorf("%v: %d %q, want %d %q", tc.err, w.Code, w.Body.String(), tc.status, tc.body)
 		}
 	}
 
@@ -608,6 +622,7 @@ func TestArchiveReExport(t *testing.T) {
 			}
 			return []frontend.LiveProgramme{
 				{ID: "expired", ChannelID: "archived", Start: now.Add(-49 * time.Hour), End: now.Add(-47 * time.Hour)},
+				{ID: "gap", GuideGap: true, ChannelID: "archived", Start: now.Add(-4 * time.Hour), End: now.Add(-2 * time.Hour)},
 				{ID: "past", ChannelID: "archived", Start: now.Add(-48 * time.Hour), End: now.Add(-47 * time.Hour)},
 				{ID: "airing", ChannelID: "archived", Start: now.Add(-time.Hour), End: now.Add(time.Hour)},
 			}, nil
@@ -632,8 +647,8 @@ func TestArchiveReExport(t *testing.T) {
 			HasArchive int    `json:"has_archive"`
 		} `json:"epg_listings"`
 	}
-	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &response) != nil || len(response.Listings) != 3 {
-		t.Fatal("expected three guide rows")
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &response) != nil || len(response.Listings) != 4 {
+		t.Fatal("expected four guide rows")
 	}
 	for _, row := range response.Listings {
 		want := 0

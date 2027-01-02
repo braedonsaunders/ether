@@ -170,7 +170,7 @@ func TestSearchesAskWhoMayServe(t *testing.T) {
 			_, _ = h.Resolve(core.WithExplicitPlay(core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback)), core.ResolveRequest{Title: matrixTitle(), Client: webCaps()})
 		}},
 		{"preparing the next episode", true, func(ctx context.Context, h *sourceHouse) {
-			h.SearchNextEpisode(nextEpisodeSearchContext(ctx), core.ResolveRequest{Title: lanternEpisode(1, 2), Client: webCaps()})
+			h.SearchAhead(searchAheadContext(ctx), core.ResolveRequest{Title: lanternEpisode(1, 2), Client: webCaps()})
 		}},
 		{"the title page's copy", true, func(ctx context.Context, h *sourceHouse) {
 			h.TitlePageCopies(ctx, core.ResolveRequest{Title: matrixTitle(), Client: webCaps()}, true)

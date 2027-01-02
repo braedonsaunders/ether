@@ -202,7 +202,7 @@ func (s *Store) attachShared(ctx context.Context, b SharedBackend, o SharedOptio
 		// Settle the stored document itself, preserving newer fields.
 		for _, upgrade := range []func(map[string]any) bool{
 			upgradeClientIdentity, upgradeFrontendPublishedAddresses,
-			migrateExtrasDefaultOn, migrateMediaDelivery, migrateUsenetMetered, resetPreStandardQuality,
+			migrateExtrasDefaultOn, migrateMediaDelivery, migrateUsenetMetered, restoreBuiltInAI, resetPreStandardQuality,
 		} {
 			if upgrade(stored) {
 				dropped = true
@@ -428,6 +428,17 @@ func (s *Store) updateClustered(fn func(*Config) error) error {
 	ver, published, err := s.transformShared(ctx, b, func(plain []byte) ([]byte, error) {
 		if plain == nil {
 			return nil, ErrSharedMissing
+		}
+		// Another server that has not been updated can have stored it since the start, and
+		// a change is written onto what is stored.
+		stored, err := decodeSharedObject(plain)
+		if err != nil {
+			return nil, err
+		}
+		if restoreBuiltInAI(stored) {
+			if plain, err = json.Marshal(stored); err != nil {
+				return nil, err
+			}
 		}
 		base, _, err := mergeShared(start, plain)
 		if err != nil {

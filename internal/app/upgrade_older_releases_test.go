@@ -22,6 +22,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/pluginitems"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -190,7 +191,6 @@ func TestUpgradeFromOlderReleasesStoppedAnywhereMatchesOffline(t *testing.T) {
 		// The oldest and the newest: their upgrades have every step between.
 		{name: "v0.2.48", release: "v0.2.48", step: 5},
 		{name: "v0.4.1", release: "v0.4.1", step: 3},
-		{name: "search begun by an earlier beta", release: "v0.4.1", step: 5, left: searchBegunByBeta},
 		{name: "tier migration paused while it copies", release: "v0.4.1", step: 11, left: func(t *testing.T, dir string, _ *sql.DB) { pauseTierMigration(t, dir, false) }},
 		{name: "tier migration paused after the exchange", release: "v0.4.1", step: 11, left: func(t *testing.T, dir string, _ *sql.DB) { pauseTierMigration(t, dir, true) }},
 		{name: "table rebuild given up by an earlier beta", release: "v0.4.1", step: 11, left: abandonTableSwap},
@@ -268,44 +268,6 @@ func TestUpgradeFromOlderReleasesStoppedAnywhereMatchesOffline(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-// searchBegunByBeta leaves the database in dir as a beta did that was stopped
-// after the first batch of its own fill of stored search: with 256 titles
-// stored, both cursors at the last of them, and the rest owed. One of the 256
-// is the title saveDuringUpgrade adds: a fill that starts over comes to the
-// very same cursor.
-func searchBegunByBeta(t *testing.T, dir string, _ *sql.DB) {
-	t.Helper()
-	ctx := t.Context()
-	db := openAsServer(t, dir)
-	defer db.Close()
-	// This fixture represents work after the server finishes its safety copy.
-	// Without a reflink, that copy also keeps checkpoints fenced until done.
-	if err := store.FinishUpgradeSnapshot(ctx, db); err != nil {
-		t.Fatal(err)
-	}
-	if err := catalog.BackfillSQLiteStoredSearch(ctx, db, nil); err != nil {
-		t.Fatal(err)
-	}
-	const last = `(SELECT MAX(key) FROM (SELECT key FROM catalog_titles ORDER BY key LIMIT 255))`
-	for _, statement := range []string{
-		`DELETE FROM catalog_search_postings WHERE key>` + last,
-		`DELETE FROM catalog_search_lexemes WHERE key>` + last,
-		`UPDATE catalog_search_lexicon_progress SET last_key=` + last + `,pending=1`,
-		`UPDATE schema_migration_progress SET cursor=CAST(` + last + ` AS TEXT) WHERE component='catalog_stored_search_lexicon' AND version=1`,
-	} {
-		res, err := db.ExecContext(ctx, statement)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			t.Fatalf("%q changed nothing", statement)
-		}
-	}
-	if err := store.CheckpointFull(ctx, db); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -505,68 +467,166 @@ func killedDatabase(t *testing.T, dir string) string {
 	return to
 }
 
-// A server that stops in the middle of the search fill, which has the database
-// open through a file of its own, lets go of both, so that a restore or an
-// installer can replace the files.
-func TestServerStoppedDuringTheSearchFillClosesTheDatabase(t *testing.T) {
-	var release olderRelease
-	for _, r := range olderReleases() {
-		if r.name == "v0.4.1" {
-			release = r
+// after041 returns a database of 0.4.1 opened as a server does, with the work of the
+// update still to do, and its directory.
+func after041(t *testing.T) (*sql.DB, string) {
+	t.Helper()
+	for _, release := range olderReleases() {
+		if release.name != "v0.4.1" {
+			continue
+		}
+		dir := release.sqlite(t)
+		db := openAsServer(t, dir)
+		if !store.OnlineUpgrade(t.Context(), db).Pending() {
+			t.Fatal("the update left nothing for after listening")
+		}
+		return db, dir
+	}
+	t.Fatal("no database of 0.4.1")
+	return nil, ""
+}
+
+// Whoever searches while the rest of an update still runs, for hours on a slow disk,
+// finds what they find after it: the same titles in the same order and number, with
+// limits and without.
+func TestSearchDuringTheUpdateFindsWhatItFindsAfterIt(t *testing.T) {
+	ctx := t.Context()
+	db, dir := after041(t)
+	defer db.Close()
+	c, err := catalog.New(db, nil, config.Catalog{}, quietLog(), catalog.WithSearchFile(dir, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.OpenSearchFile()
+	if ready, err := c.StoredSearchReady(ctx); err != nil || !ready {
+		t.Fatalf("the search does not answer during the update: %v", err)
+	}
+	words := map[string]bool{}
+	rows, err := db.QueryContext(ctx, `SELECT title FROM catalog_titles WHERE title<>'' ORDER BY key LIMIT 300`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var title string
+		if err := rows.Scan(&title); err != nil {
+			t.Fatal(err)
+		}
+		words[title] = true
+		for _, word := range strings.Fields(title) {
+			words[word] = true
 		}
 	}
-	dir := release.sqlite(t)
-	sideFiles := func() []string {
+	rows.Close()
+	types := []core.MediaType{core.TypeMovie, core.TypeShow, core.TypeSeason, core.TypeEpisode}
+	found := func(limit string, query string) string {
 		t.Helper()
-		files, err := filepath.Glob(filepath.Join(dir, "ether.db.side-*"))
+		var filters []core.Filter
+		for _, typ := range types {
+			filters = append(filters, core.Filter{Type: typ, MaxContentRating: limit})
+		}
+		viewer := core.WithSearchLocalOnly(core.WithCatalogViewer(ctx, &core.User{ID: 7, MaxContentRating: limit}))
+		for {
+			page, handled, err := c.StoredRootSearchPage(viewer, query, types, filters, core.SearchPageOrder{TotalWait: time.Hour}, 0, 50, nil, nil, nil, nil)
+			if err != nil || !handled {
+				t.Fatalf("%q: %v", query, err)
+			}
+			if page.NoTotal {
+				time.Sleep(time.Millisecond) // the file is still being made
+				continue
+			}
+			out := fmt.Sprint(page.Total)
+			for _, title := range page.Items {
+				out += fmt.Sprint(" ", title.Key)
+			}
+			return out
+		}
+	}
+	during := map[string]string{}
+	some := 0
+	for _, limit := range []string{"", "PG-13"} {
+		for word := range words {
+			during[limit+"/"+word] = found(limit, word)
+			if !strings.HasPrefix(during[limit+"/"+word], "0") {
+				some++
+			}
+		}
+	}
+	if some == 0 {
+		t.Fatal("nothing is found at all")
+	}
+	if !store.OnlineUpgrade(ctx, db).Pending() {
+		t.Fatal("the update is through already")
+	}
+	if err := store.FinishOnlineUpgrade(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	next, err := catalog.New(db, nil, config.Catalog{}, quietLog(), catalog.WithSearchFile(t.TempDir(), "after"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.Close()
+	c = next
+	if ready, err := c.StoredSearchReady(ctx); err != nil || !ready {
+		t.Fatal(err)
+	}
+	for _, limit := range []string{"", "PG-13"} {
+		for word := range words {
+			if after := found(limit, word); after != during[limit+"/"+word] {
+				t.Errorf("%q with limit %q: during the update %s, after it %s", word, limit, during[limit+"/"+word], after)
+			}
+		}
+	}
+}
+
+// A server that is stopped while the file of names is made lets go of it and of the
+// database, so that a restore or an installer can replace the files, and the next start
+// makes it again.
+func TestServerStoppedWhileTheSearchFileIsMade(t *testing.T) {
+	db, dir := after041(t)
+	// The copy from before the update keeps the file open until it is written.
+	if err := store.FinishUpgradeSnapshot(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		c, err := catalog.New(db, nil, config.Catalog{}, quietLog(), catalog.WithSearchFile(dir, ""))
 		if err != nil {
 			t.Fatal(err)
 		}
-		return files
-	}
-	// Stopped by its context as at a shutdown; the next start then ends it.
-	for _, how := range []string{"served", "drained"} {
-		db := openAsServer(t, dir)
-		ctx, stop := context.WithCancel(t.Context())
-		var err error
-		if how == "served" {
-			// Without a filesystem clone the server's other upgrade worker
-			// finishes the safety copy before the search fill can start.
-			if err := store.FinishUpgradeSnapshot(ctx, db); err != nil {
-				stop()
-				db.Close()
-				t.Fatal(err)
-			}
-			done := make(chan struct{})
-			go func() { defer close(done); store.ServeOnlineWork(ctx, db, nil) }()
-			for len(sideFiles()) == 0 {
-				if !store.OnlineUpgrade(ctx, db).Pending() {
-					t.Fatal("the upgrade ended before its fill was seen")
-				}
-				time.Sleep(time.Millisecond)
-			}
-			stop()
-			<-done
-		} else {
-			err = store.FinishOnlineUpgrade(ctx, db)
-			stop()
-		}
-		if err := errors.Join(err, db.Close()); err != nil {
-			t.Fatalf("%s: %v", how, err)
-		}
-		if left := sideFiles(); len(left) != 0 {
-			t.Errorf("%s: scratch files left: %v", how, left)
-		}
-		if open := openFilesIn(t, dir); len(open) != 0 {
-			t.Errorf("%s: still open: %v", how, open)
-		}
-		// Windows moves no file that is open.
-		if err := os.Rename(filepath.Join(dir, "ether.db"), filepath.Join(dir, "moved.db")); err != nil {
-			t.Fatalf("%s: %v", how, err)
-		}
-		if err := os.Rename(filepath.Join(dir, "moved.db"), filepath.Join(dir, "ether.db")); err != nil {
+		c.OpenSearchFile()
+		c.Close()
+		if err := db.Close(); err != nil {
 			t.Fatal(err)
 		}
+		// A read that was broken off gives its connection back a moment after Close.
+		for from := time.Now(); ; time.Sleep(time.Millisecond) {
+			open := openFilesIn(t, dir)
+			if len(open) == 0 {
+				break
+			}
+			if time.Since(from) > time.Minute {
+				t.Fatalf("still open: %v", open)
+			}
+		}
+		// Windows moves no file that is open.
+		for _, name := range []string{"ether.db", "search.db"} {
+			if _, err := os.Stat(filepath.Join(dir, name)); os.IsNotExist(err) {
+				continue
+			}
+			if err := errors.Join(os.Rename(filepath.Join(dir, name), filepath.Join(dir, "moved")), os.Rename(filepath.Join(dir, "moved"), filepath.Join(dir, name))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		db = openAsServer(t, dir)
+	}
+	defer db.Close()
+	c, err := catalog.New(db, nil, config.Catalog{}, quietLog(), catalog.WithSearchFile(dir, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if ready, err := c.StoredSearchReady(t.Context()); err != nil || !ready {
+		t.Fatalf("the next start has no search: %v", err)
 	}
 }
 
@@ -645,7 +705,11 @@ func olderReleasesMatchOffline(t *testing.T, swapped bool) {
 			if cursors := queryLines(t, online, `SELECT component||'/'||version FROM schema_migration_progress ORDER BY component,version`); cursors != "" {
 				t.Errorf("the finished online upgrade left cursors behind:\n%s", cursors)
 			}
-			assertSameSchema(t, upgradedSchema(t, online), upgradedSchema(t, offline))
+			onlineSchema, offlineSchema := upgradedSchema(t, online), upgradedSchema(t, offline)
+			if swapped {
+				forgetGoneWithTheirTable(onlineSchema, offlineSchema)
+			}
+			assertSameSchema(t, onlineSchema, offlineSchema)
 			assertSameBackfilledRows(t, online, offline)
 			if swapped {
 				assertRepairBuildsBySwap(t, online)
@@ -662,8 +726,14 @@ func olderReleasesMatchOffline(t *testing.T, swapped bool) {
 func assertRepairBuildsBySwap(t *testing.T, db *sql.DB) {
 	t.Helper()
 	ctx := context.Background()
+	plain := ""
 	// queryLines ends each value with "|".
-	plain := strings.TrimSuffix(strings.TrimSpace(queryLines(t, db, `SELECT name FROM sqlite_schema WHERE type='index' AND tbl_name='catalog_titles' AND sql IS NOT NULL AND sql NOT LIKE 'CREATE UNIQUE%' ORDER BY name LIMIT 1`)), "|")
+	for _, name := range strings.Fields(queryLines(t, db, `SELECT name FROM sqlite_schema WHERE type='index' AND tbl_name='catalog_titles' AND sql IS NOT NULL AND sql NOT LIKE 'CREATE UNIQUE%' ORDER BY name`)) {
+		// Nothing builds one that only stays for the way back.
+		if plain = strings.TrimSuffix(name, "|"); !store.IndexRetired(store.SQLite, plain) {
+			break
+		}
+	}
 	if plain == "" {
 		t.Fatal("catalog_titles has no index to drop")
 	}
@@ -756,6 +826,13 @@ func TestOnlineUpgradeFromOlderReleasesMatchesOfflinePostgres(t *testing.T) {
 				}
 				if cursors := queryLines(t, db, `SELECT component||'/'||version FROM schema_migration_progress ORDER BY component,version`); cursors != "" {
 					t.Errorf("a finished upgrade left cursors behind:\n%s", cursors)
+				}
+			}
+			// Whatever step wrote a trigger last, it finds what belongs to a
+			// plugin's title by index.
+			for name, db := range map[string]*sql.DB{"online": online, "offline": offline, "resumed": resumed} {
+				if functions, places, err := pluginitems.TriggersWithoutCollation(ctx, db); err != nil || len(functions) != 0 || places < 30 {
+					t.Errorf("%s: %d places, without the right collation: %v (%v)", name, places, functions, err)
 				}
 			}
 			assertSameSchema(t, postgresUpgradedSchema(t, online), postgresUpgradedSchema(t, offline))
@@ -854,22 +931,18 @@ func assertSameBackfilledRows(t *testing.T, online, offline *sql.DB) {
 	t.Helper()
 	onlineRows, offlineRows := tableContents(t, online), tableContents(t, offline)
 	tables := map[string]bool{
-		"catalog_genres":                   true,
-		"catalog_studios":                  true,
-		"catalog_countries":                true,
-		"catalog_keywords":                 true,
-		"catalog_credits":                  true,
-		"catalog_genre_pairs":              true,
-		"catalog_person_names":             true,
-		"catalog_studio_names":             false,
-		"catalog_search_postings":          true,
-		"catalog_search_frequency":         true,
-		"catalog_search_spellings":         false,
-		"catalog_search_franchise_members": false,
-		"catalog_facet_ids":                false,
-		"catalog_browse_tally":             false,
-		"catalog_facet_tally":              false,
-		"catalog_stats_tally":              false,
+		"catalog_genres":       true,
+		"catalog_studios":      true,
+		"catalog_countries":    true,
+		"catalog_keywords":     true,
+		"catalog_credits":      true,
+		"catalog_genre_pairs":  true,
+		"catalog_person_names": true,
+		"catalog_studio_names": false,
+		"catalog_facet_ids":    false,
+		"catalog_browse_tally": false,
+		"catalog_facet_tally":  false,
+		"catalog_stats_tally":  false,
 	}
 	for _, table := range sortedKeys(tables) {
 		if tables[table] && offlineRows[table] == "" {

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -42,6 +43,18 @@ func (l *linkedAccount) WatchlistAccount(context.Context, int64) (string, bool, 
 	return l.name, l.name != "", nil
 }
 
+func keepSwitchedOn(t *testing.T) *config.Store {
+	t.Helper()
+	cfg, err := config.Open(t.TempDir())
+	if err == nil {
+		err = cfg.Update(func(c *config.Config) error { c.Keep.Enabled = true; return nil })
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
 // What Keep is told of a list, and that every way a list changes has it read.
 func TestKeptLists(t *testing.T) {
 	ctx, db := t.Context(), store.OpenTest(t)
@@ -63,7 +76,7 @@ func TestKeptLists(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := &App{db: db, catalog: cat, users: users, log: quietLog()}
+	a := &App{db: db, catalog: cat, users: users, cfg: keepSwitchedOn(t), log: quietLog()}
 	t.Cleanup(a.background.Close)
 	a.keepRunner.Store = keep.NewStore(db, nil)
 	if a.collections, err = collections.New(db, cat, quietLog(), collections.WithOnRebuilt(a.onCollectionRebuilt), collections.WithReader(a.keptListMayChange, func(_ context.Context, id int64) {
@@ -82,6 +95,11 @@ func TestKeptLists(t *testing.T) {
 	if err := a.watchlist.SaveSettings(ctx, watchlist.Settings{Enabled: true, Trakt: true, CheckHours: 6}); err != nil {
 		t.Fatal(err)
 	}
+	// What follows a change is done by a worker of the node.
+	after, stop := context.WithCancel(ctx)
+	var worker sync.WaitGroup
+	worker.Go(func() { a.watchlist.RunAddedChecks(after) })
+	t.Cleanup(func() { stop(); worker.Wait() })
 	made, err := a.collections.CreateSpec(ctx, core.CollectionSpec{Name: "Picked", MediaType: "movie", Match: "all", Sort: "source", Refresh: "daily",
 		Sources: []core.CollectionSource{{Kind: "titles", Keys: []string{film.String(), other.String()}}}})
 	if err != nil {
@@ -369,7 +387,7 @@ func TestListNeeds(t *testing.T) {
 	node := func(live bool, step int) cluster.Node {
 		return cluster.Node{Live: live, Migrations: map[string]int{"keep": step}}
 	}
-	ready := []cluster.Node{node(true, keep.ShowStep), node(false, 1)}
+	ready := []cluster.Node{node(true, keep.SchemaStep), node(false, 1)}
 	for _, tc := range []struct {
 		name    string
 		nodes   []cluster.Node
@@ -380,7 +398,7 @@ func TestListNeeds(t *testing.T) {
 		want    []keep.ListNeed
 	}{
 		{"nothing", ready, true, true, 1, true, nil},
-		{"an older server", append(slices.Clone(ready), node(true, keep.ShowStep-1)), true, true, 1, true, []keep.ListNeed{keep.ListNeedServers}},
+		{"an older server", append(slices.Clone(ready), node(true, keep.SchemaStep-1)), true, true, 1, true, []keep.ListNeed{keep.ListNeedServers}},
 		{"no server", nil, true, true, 1, true, []keep.ListNeed{keep.ListNeedServers}},
 		{"feeds not watched", ready, true, false, 1, true, []keep.ListNeed{keep.ListNeedMonitor}},
 		{"no feed", ready, true, true, 0, true, []keep.ListNeed{keep.ListNeedFeed}},
@@ -520,7 +538,7 @@ func TestListNeedsAFeedThatIsRead(t *testing.T) {
 			t.Fatal(err)
 		}
 		a := &App{db: db, cfg: cfg, log: quietLog(), indexers: fleet, availability: watch,
-			cluster: someNodes{nodes: []cluster.Node{{Live: true, Migrations: map[string]int{"keep": keep.ShowStep}}}}}
+			cluster: someNodes{nodes: []cluster.Node{{Live: true, Migrations: map[string]int{"keep": keep.SchemaStep}}}}}
 		got, err := a.keptListNeeds(t.Context())
 		if err != nil || slices.Contains(got, keep.ListNeedFeed) == tc.feed || slices.Contains(got, keep.ListNeedMonitor) || slices.Contains(got, keep.ListNeedServers) {
 			t.Errorf("%s: %v, %v", tc.name, got, err)
@@ -554,7 +572,7 @@ func TestKeptListRefusesPicks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := &App{db: db, catalog: cat, collections: cols, log: quietLog()}
+	a := &App{db: db, catalog: cat, collections: cols, cfg: keepSwitchedOn(t), log: quietLog()}
 	lib := core.Library{Source: core.LibraryCollection, CollectionID: id, MediaType: core.TypeMovie}
 	for what, err := range map[string]error{"add": a.addLibraryPicks(ctx, lib, []core.RatingKey{film}), "remove": a.removeLibraryPick(ctx, lib, film)} {
 		if got := libErrStatus(err); got != http.StatusConflict || keptListText(err, "Could not") != (errKeptList{}).Error() {
@@ -576,6 +594,31 @@ func TestKeptWatchlistName(t *testing.T) {
 			if got := keptWatchlistName(&u); got != want {
 				t.Errorf("%+v: %q", u, got)
 			}
+		}
+	}
+}
+
+// Two readings of the same moment are two readings: a clock that has not moved on
+// between them (Windows moves it in steps) does not make them one.
+func TestMarkOfNowIsNeverTheLastOne(t *testing.T) {
+	const each, readers = 5000, 4
+	var got [readers][]string
+	var wg sync.WaitGroup
+	for r := range readers {
+		wg.Go(func() {
+			for range each {
+				got[r] = append(got[r], markOfNow())
+			}
+		})
+	}
+	wg.Wait()
+	seen := map[string]bool{}
+	for _, marks := range got {
+		for _, mark := range marks {
+			if seen[mark] {
+				t.Fatalf("%s was given twice", mark)
+			}
+			seen[mark] = true
 		}
 	}
 }

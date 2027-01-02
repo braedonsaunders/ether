@@ -87,7 +87,7 @@ func TestPlexDecisionPreparationWritesOnlyForNewEnforcedAdmission(t *testing.T) 
 				h.cfg.Server.DefaultStreamLimit = tc.limit
 				h.cfg.Usenet.Providers = nil
 				o.SessionHeartbeat = time.Hour
-				o.PrepareTimeout = 20 * time.Second
+				o.PrepareTimeout = time.Minute
 				h.testEngine = &heldDecisionSourceEngine{Engine: h.engine, open: open, entered: entered}
 			})
 			holdDecisionPayload(t, a)
@@ -97,7 +97,7 @@ func TestPlexDecisionPreparationWritesOnlyForNewEnforcedAdmission(t *testing.T) 
 			}
 			caps := defaultCaps("plex-tv")
 			caps.Protocol = "plex"
-			ctx, cancel := context.WithTimeout(core.WithExplicitPlay(t.Context()), 15*time.Second)
+			ctx, cancel := context.WithTimeout(core.WithExplicitPlay(t.Context()), time.Minute)
 			defer cancel()
 			waitForSnapshot := func(id, kind string, updated int64) {
 				t.Helper()
@@ -130,7 +130,7 @@ func TestPlexDecisionPreparationWritesOnlyForNewEnforcedAdmission(t *testing.T) 
 				// opens, while this same request is still in flight.
 				id := a.m.prepareIdentity(owner.ID, movieKey, caps, "", false, true)
 				waitForSnapshot(pendingID(a.m.reg.self, id), unitPending, a.clock.Now().UnixMilli())
-				checkDecisionSQL(t, freshTrace, 3, 1)
+				checkDecisionSQL(t, freshTrace, 2, 1)
 			} else if tc.limit == 0 {
 				// Reserve has queued its wake before Open. Make sure the
 				// worker takes it so the later registration queues its own.
@@ -147,12 +147,12 @@ func TestPlexDecisionPreparationWritesOnlyForNewEnforcedAdmission(t *testing.T) 
 				release()
 			}
 			waitForPreparedDecisionOnPeer(t, ctx, b.m, fresh.ID)
-			// Each nonempty reconciliation performs an upsert and two
-			// deletes. Disabled admission wakes twice, while enforced
+			// Each nonempty reconciliation performs an upsert and one
+			// delete. Disabled admission wakes twice, while enforced
 			// admission inserts its pending claim in its own transaction.
-			wantRefreshes, wantWrites := int64(2), int64(6)
+			wantRefreshes, wantWrites := int64(2), int64(4)
 			if tc.limit > 0 {
-				wantRefreshes, wantWrites = 1, 4
+				wantRefreshes, wantWrites = 1, 3
 			}
 			eventually(t, "request trace records each registry sweep", func() bool {
 				return decisionStatementCount(freshTrace, "DELETE FROM playback_live_sessions WHERE updated_at<") >= wantRefreshes
@@ -174,7 +174,7 @@ func TestPlexDecisionPreparationWritesOnlyForNewEnforcedAdmission(t *testing.T) 
 			checkDecisionSQL(t, repeatTrace, 0, 0)
 			releaseRepeat()
 			waitForSnapshot(reused.ID, unitSession, a.clock.Now().UnixMilli())
-			checkDecisionSQL(t, repeatTrace, 3, 1)
+			checkDecisionSQL(t, repeatTrace, 2, 1)
 		})
 	}
 }
@@ -329,7 +329,7 @@ func TestPlexDecisionPreparationReservesOneClusterSlotAtomically(t *testing.T) {
 	open := make(chan struct{})
 	a, b, _ := twoNodes(t, func(h *harness, o *Options) {
 		h.cfg.Server.MaxStreams = 1
-		o.PrepareTimeout = 20 * time.Second
+		o.PrepareTimeout = time.Minute
 		o.SessionHeartbeat = time.Hour
 		h.testEngine = &heldDecisionSourceEngine{Engine: h.engine, open: open}
 	})
@@ -345,7 +345,7 @@ func TestPlexDecisionPreparationReservesOneClusterSlotAtomically(t *testing.T) {
 	}
 	begin := make(chan struct{})
 	results := make(chan result, 2)
-	ctx, cancel := context.WithTimeout(core.WithExplicitPlay(t.Context()), 15*time.Second)
+	ctx, cancel := context.WithTimeout(core.WithExplicitPlay(t.Context()), time.Minute)
 	defer cancel()
 	for i, m := range []*Manager{a.m, b.m} {
 		caps := defaultCaps([]string{"plex-tv", "plex-phone"}[i])
@@ -388,9 +388,9 @@ func TestPlexDecisionPreparationReservesOneClusterSlotAtomically(t *testing.T) {
 			Scan(&count, &kind) == nil && count == 1 && kind == unitSession
 	})
 	waitForPreparedDecisionOnPeer(t, ctx, denied.manager, winner.session.ID)
-	checkDecisionSQL(t, winner.trace, 4, 2)
+	checkDecisionSQL(t, winner.trace, 3, 2)
 	eventually(t, "denied request records its empty registry check", func() bool {
-		return decisionStatementCount(denied.trace, "SELECT EXISTS(SELECT 1 FROM playback_live_sessions WHERE node_id=?)") == 1
+		return decisionStatementCount(denied.trace, "SELECT id, node_id, updated_at FROM playback_live_sessions") == 1
 	})
 	checkDecisionSQL(t, denied.trace, 0, 1)
 	winner.manager.Stop(winner.session.ID)

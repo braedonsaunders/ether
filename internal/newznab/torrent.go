@@ -551,10 +551,10 @@ func (c *Client) resolveTorrentCached(ctx context.Context, r core.Release) (out 
 	if err := ctx.Err(); err != nil {
 		return r, false, err
 	}
-	if core.WarmingUsesKnownSources(ctx) && !core.NextEpisodeDownload(ctx) {
+	if core.WarmingUsesKnownSources(ctx) && !core.PreparationDownload(ctx) {
 		return r, false, core.ErrForegroundOnly
 	}
-	settle, err := takeNextEpisodeDownload(ctx)
+	settle, err := takePreparationDownload(ctx)
 	if err != nil {
 		return r, false, err
 	}
@@ -571,14 +571,14 @@ func (c *Client) resolveTorrentCached(ctx context.Context, r core.Release) (out 
 func (c *Client) resolveTorrent(ctx context.Context, r core.Release) (core.Release, bool, error) {
 	ctx = withPaceGrab(ctx)
 	if cfg := c.Config(); cfg.UsesBackend() {
+		hctx := c.withCooldownAccount(ctx)
 		b, err := c.backend()
 		if err != nil {
 			return r, false, err
 		}
-		hctx := ctx
 		if cfg.IsStremio() {
 			var releaseHost func()
-			hctx, releaseHost, err = c.acquireHost(ctx, cfg.URL)
+			hctx, releaseHost, err = c.acquireHost(hctx, cfg.URL)
 			if err != nil {
 				return r, false, err
 			}
@@ -593,6 +593,7 @@ func (c *Client) resolveTorrent(ctx context.Context, r core.Release) (core.Relea
 			fetchRel.NZBURL = authURL
 		}
 		reserved := false
+		began := c.now()
 		out, err := b.ResolveTorrent(hctx, fetchRel, func(rctx context.Context, kind string) error {
 			if err := c.reserve(rctx, kind); err != nil {
 				return err
@@ -600,6 +601,11 @@ func (c *Client) resolveTorrent(ctx context.Context, r core.Release) (core.Relea
 			reserved = true
 			return nil
 		})
+		if err != nil {
+			c.noteBackendRefused(withAPIFunction(hctx, functionDownload), err)
+		} else if reserved {
+			c.noteAccountAccepted(functionDownload, began)
+		}
 		if err == nil && r.NZBURL != fetchRel.NZBURL && out.NZBURL == fetchRel.NZBURL {
 			out.NZBURL = r.NZBURL
 		}
@@ -612,6 +618,7 @@ func (c *Client) resolveTorrent(ctx context.Context, r core.Release) (core.Relea
 	if err != nil {
 		return r, false, err
 	}
+	ctx = withAPIFunction(ctx, functionDownload)
 	hctx, releaseHost, err := c.acquireHost(ctx, rawURL)
 	if err != nil {
 		return r, false, err
@@ -717,6 +724,9 @@ func (c *Client) resolveTorrent(ctx context.Context, r core.Release) (core.Relea
 		return r, true, fmt.Errorf("newznab: torrent %q: %w", r.Name, err)
 	}
 	applyHint()
+	if c.ownAddress(rawURL) {
+		c.noteAccountAccepted(functionDownload, began)
+	}
 	r.InfoHash = meta.InfoHash
 	r.Private = r.Private || meta.Private
 	r.TorrentFiles = meta.Files

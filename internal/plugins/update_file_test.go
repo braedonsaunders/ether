@@ -9,13 +9,14 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-func buildTestEtherPkg(t *testing.T, id, version string, network []string) []byte {
+func buildTestEtherPkg(t *testing.T, id, version string, network []string, sources ...string) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
@@ -39,6 +40,12 @@ func buildTestEtherPkg(t *testing.T, id, version string, network []string) []byt
 				},
 			},
 		},
+	}
+	if len(sources) > 0 {
+		man["ether"].(map[string]any)["permissions"].(map[string]any)["sources"] = sources[0]
+		man["ether"].(map[string]any)["kind"] = "source"
+		man["ether"].(map[string]any)["contributes"] = map[string]any{"source": map[string]any{"class": "direct"}}
+		man["ether"].(map[string]any)["capabilities"] = []string{"stream_source"}
 	}
 	manBytes, err := json.Marshal(man)
 	if err != nil {
@@ -255,5 +262,33 @@ func TestFileUpdateKeepsCatalogueVerification(t *testing.T) {
 	r, err := m.UpdateFromPackage(ctx, id, v2, InstallOptions{})
 	if err != nil || !r.Verified || r.SourceKind != "catalogue" || r.Version != "1.1.0" {
 		t.Fatalf("signed update metadata: %+v, %v", r, err)
+	}
+}
+
+// A file update that asks to search sources shows the copy line, so accepting
+// it answers the question; the rest of the grants stay as they were.
+func TestFileUpdateThatAddsSourcesAllowsCopyingReleases(t *testing.T) {
+	ctx := t.Context()
+	env := newTestEnv(t)
+	const id = "org.example.file-sources"
+	prev, err := env.m.PreviewInstall(ctx, Source{Kind: "pkg", Pkg: buildTestEtherPkg(t, id, "1.0.0", []string{"example.com"})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.m.Install(ctx, prev, InstallOptions{Grants: Grants{Viewers: []int64{42}}}); err != nil {
+		t.Fatal(err)
+	}
+	next := buildTestEtherPkg(t, id, "1.1.0", []string{"example.com"}, "search")
+	_, err = env.m.UpdateFromPackage(ctx, id, next, InstallOptions{})
+	var asks *PermissionIncreaseError
+	if !errors.As(err, &asks) || !slices.Contains(asks.Added, ReleaseCopyPermissionLine) {
+		t.Fatalf("update without acceptance: %v", err)
+	}
+	if _, err := env.m.UpdateFromPackage(ctx, id, next, InstallOptions{AcceptAddedPermissions: true, permissionConfirmation: asks.confirmation}); err != nil {
+		t.Fatal(err)
+	}
+	g, err := env.m.GrantsOf(ctx, id)
+	if err != nil || g.CopyReleases != CopyReleasesAllowed || len(g.Viewers) != 1 {
+		t.Fatalf("grants after the update = %+v (%v)", g, err)
 	}
 }

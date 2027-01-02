@@ -18,12 +18,7 @@ import (
 )
 
 func testStreamRuntime(bus clusterbus.Bus) *consoleStreamRuntime {
-	return &consoleStreamRuntime{
-		hub:    admin.NewStreamHub(),
-		log:    slog.Default(),
-		origin: clusterbus.NewOrigin(),
-		bus:    bus,
-	}
+	return newConsoleStream(bus, slog.Default())
 }
 
 func subscribeConsoleTest(t *testing.T, rt *consoleStreamRuntime) <-chan admin.StreamEvent {
@@ -83,37 +78,131 @@ func TestConsoleStreamClusterFanOut(t *testing.T) {
 	}
 }
 
+// A burst of changes is one snapshot and a second one at its end, a second later.
 func TestConsoleStreamDashboardThrottle(t *testing.T) {
-	rt := testStreamRuntime(nil)
-	ch := subscribeConsoleTest(t, rt)
-	var builds atomic.Int64
-	rt.SetDashboard(func(context.Context) map[string]any {
-		builds.Add(1)
-		return map[string]any{"n": builds.Load()}
+	synctest.Test(t, func(t *testing.T) {
+		rt := testStreamRuntime(nil)
+		defer rt.closeDashboard()
+		ch := subscribeConsoleTest(t, rt)
+		var builds atomic.Int64
+		rt.SetDashboard(func(context.Context) map[string]any { return map[string]any{"n": builds.Add(1)} })
+		for range 3 {
+			rt.PublishDashboard()
+		}
+		synctest.Wait()
+		for want := range int64(2) {
+			if ev := receiveOne(t, ch); ev.Type != admin.StreamDashboard {
+				t.Fatalf("event type %q, want dashboard", ev.Type)
+			}
+			if got := builds.Load(); got != want+1 {
+				t.Fatalf("%d snapshots, want %d", got, want+1)
+			}
+		}
+		time.Sleep(5 * time.Second)
+		if got := builds.Load(); got != 2 {
+			t.Fatalf("%d snapshots of one burst, want 2", got)
+		}
 	})
-	for i := 0; i < 3; i++ {
-		rt.PublishDashboard(context.Background())
+}
+
+// Whoever changes something, often a player that tells its position, never waits for a
+// snapshot or for the other servers, however long the database takes. A console here
+// gets the change when it answers again.
+func TestAChangeWaitsForNoDashboard(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		bus := &busyBus{free: make(chan struct{})}
+		rt := testStreamRuntime(bus)
+		ch := subscribeConsoleTest(t, rt)
+		free := make(chan struct{})
+		rt.SetDashboard(func(ctx context.Context) map[string]any {
+			select {
+			case <-ctx.Done():
+			case <-free:
+			}
+			return map[string]any{}
+		})
+		// Each of these comes back while both still hang.
+		rt.PublishSessions([]*core.PlaySession{{ID: "a"}})
+		rt.PublishDashboard()
+		if ev := receiveOne(t, ch); ev.Type != admin.StreamSessions {
+			t.Fatalf("event %+v", ev)
+		}
+		synctest.Wait()
+		rt.PublishSessions([]*core.PlaySession{{ID: "b"}})
+		rt.PublishDashboard()
+		if ev := receiveOne(t, ch); ev.Type != admin.StreamSessions {
+			t.Fatalf("event %+v", ev)
+		}
+		// One that was cut off is not shown, and is tried again.
+		time.Sleep(dashboardLimit + time.Second)
+		select {
+		case ev := <-ch:
+			t.Fatalf("a snapshot that was cut off was shown: %+v", ev)
+		default:
+		}
+		close(free)
+		close(bus.free)
+		if ev := receiveOne(t, ch); ev.Type != admin.StreamDashboard {
+			t.Fatalf("event %+v", ev)
+		}
+		// The server closes although nothing answers.
+		rt.SetDashboard(func(ctx context.Context) map[string]any { <-ctx.Done(); return nil })
+		time.Sleep(2 * time.Second)
+		rt.PublishDashboard()
+		synctest.Wait()
+		rt.closeDashboard()
+	})
+}
+
+// busyBus keeps whoever publishes waiting until the database is free or it gives up.
+type busyBus struct{ free chan struct{} }
+
+func (b *busyBus) Publish(ctx context.Context, _ string, _ []byte) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-b.free:
+		return nil
 	}
-	if got := builds.Load(); got != 1 {
-		t.Fatalf("builds after burst: %d, want 1", got)
-	}
-	ev := receiveOne(t, ch)
-	if ev.Type != admin.StreamDashboard {
-		t.Fatalf("event type %q, want dashboard", ev.Type)
-	}
-	// The burst coalesces into one trailing push, at most a second later.
-	deadline := time.Now().Add(3 * time.Second)
-	for builds.Load() != 2 && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
-	}
-	if got := builds.Load(); got != 2 {
-		t.Fatalf("builds after trailing push: %d, want 2", got)
-	}
+}
+
+func (*busyBus) Subscribe(string, func([]byte)) func() { return func() {} }
+
+// Nothing is built while no console is open. The first one that connects gets what has
+// changed since, also when it goes on where it was.
+func TestNobodyListensNothingIsBuilt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rt := testStreamRuntime(nil)
+		defer rt.closeDashboard()
+		var builds atomic.Int64
+		rt.SetDashboard(func(context.Context) map[string]any { return map[string]any{"n": builds.Add(1)} })
+		for range 5 {
+			rt.PublishDashboard()
+			time.Sleep(2 * time.Second)
+		}
+		if n := builds.Load(); n != 0 {
+			t.Fatalf("%d snapshots for nobody", n)
+		}
+		for connected := range int64(2) {
+			ch, cancel := rt.hub.Subscribe(0)
+			if connected == 0 {
+				if ev := receiveOne(t, ch); ev.Type != admin.StreamDashboard {
+					t.Fatalf("event %+v", ev)
+				}
+			}
+			time.Sleep(3 * time.Second)
+			cancel()
+			if n := builds.Load(); n != 1 {
+				t.Fatalf("%d snapshots of one change", n)
+			}
+		}
+	})
 }
 
 func TestCloseDrainsDashboardSnapshots(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		rt := testStreamRuntime(nil)
+		subscribeConsoleTest(t, rt)
 		started := make(chan struct{})
 		release := make(chan struct{})
 		var builds int
@@ -127,6 +216,7 @@ func TestCloseDrainsDashboardSnapshots(t *testing.T) {
 		})
 		a := &App{streamRT: rt}
 		a.publishDashboard()
+		synctest.Wait()
 		a.publishDashboard()
 		<-started
 		a.publishDashboard() // Queue another trailing snapshot before closing.
@@ -163,7 +253,7 @@ func TestConsoleStreamDashboardRebuildsPerNode(t *testing.T) {
 
 	chA := subscribeConsoleTest(t, rtA)
 	chB := subscribeConsoleTest(t, rtB)
-	rtA.PublishDashboard(context.Background())
+	rtA.PublishDashboard()
 	evA := receiveOne(t, chA)
 	var bodyA map[string]any
 	if err := json.Unmarshal(evA.Data, &bodyA); err != nil || bodyA["pad"] != local {
@@ -173,6 +263,34 @@ func TestConsoleStreamDashboardRebuildsPerNode(t *testing.T) {
 	var bodyB map[string]any
 	if err := json.Unmarshal(evB.Data, &bodyB); err != nil || bodyB["pad"] != "rebuilt" {
 		t.Fatalf("node B dashboard not rebuilt locally: %v", evB.Data)
+	}
+}
+
+// A film runs on one server while the console is open on another one: it is shown there,
+// and the first builds nothing.
+func TestConsoleOnAnotherServerShowsTheChange(t *testing.T) {
+	hub := clusterbus.NewHub()
+	nodeA, nodeB := hub.Node("a"), hub.Node("b")
+	rtA, rtB := testStreamRuntime(nodeA), testStreamRuntime(nodeB)
+	t.Cleanup(rtA.closeDashboard)
+	t.Cleanup(rtB.closeDashboard)
+	nodeA.Subscribe(consoleStreamTopic, rtA.onClusterEvent)
+	nodeB.Subscribe(consoleStreamTopic, rtB.onClusterEvent)
+	rtA.SetDashboard(func(context.Context) map[string]any {
+		t.Error("a snapshot for nobody")
+		return nil
+	})
+	rtB.SetDashboard(func(context.Context) map[string]any { return map[string]any{"server": "b"} })
+	ch := subscribeConsoleTest(t, rtB)
+	if rtA.PublishSessions([]*core.PlaySession{{ID: "film"}}) {
+		rtA.PublishDashboard()
+	}
+	got := map[string]bool{}
+	for range 2 {
+		got[receiveOne(t, ch).Type] = true
+	}
+	if !got[admin.StreamSessions] || !got[admin.StreamDashboard] {
+		t.Fatalf("the console on the other server got %v", got)
 	}
 }
 
@@ -262,12 +380,11 @@ func TestConsoleStreamAnnouncesSessionChanges(t *testing.T) {
 func TestConsoleStreamPublishSessionsTransitions(t *testing.T) {
 	rt := testStreamRuntime(nil)
 	rt.sessionsPrimed = true
-	ctx := context.Background()
 
 	ch, unsubscribe := rt.hub.Subscribe(0)
 	defer unsubscribe()
 
-	if !rt.PublishSessions(ctx, []*core.PlaySession{{ID: "s1", TitleName: "Movie"}}) {
+	if !rt.PublishSessions([]*core.PlaySession{{ID: "s1", TitleName: "Movie"}}) {
 		t.Fatal("expected PublishSessions to report session start")
 	}
 	ev := <-ch
@@ -276,7 +393,7 @@ func TestConsoleStreamPublishSessionsTransitions(t *testing.T) {
 	}
 
 	// Decision transition (Starting -> Direct play) emits sessions.changed.
-	if !rt.PublishSessions(ctx, []*core.PlaySession{{ID: "s1", TitleName: "Movie", Decision: core.DecisionDirectPlay}}) {
+	if !rt.PublishSessions([]*core.PlaySession{{ID: "s1", TitleName: "Movie", Decision: core.DecisionDirectPlay}}) {
 		t.Fatal("expected PublishSessions to report decision change")
 	}
 	if ev = <-ch; ev.Type != admin.StreamSessions {
@@ -285,14 +402,14 @@ func TestConsoleStreamPublishSessionsTransitions(t *testing.T) {
 
 	// First playhead arrival emits sessions.changed; steady-state progress ticks do not.
 	off1 := int64(1000)
-	if !rt.PublishSessions(ctx, []*core.PlaySession{{ID: "s1", TitleName: "Movie", Decision: core.DecisionDirectPlay, ViewerState: "playing", ViewOffset: &off1}}) {
+	if !rt.PublishSessions([]*core.PlaySession{{ID: "s1", TitleName: "Movie", Decision: core.DecisionDirectPlay, ViewerState: "playing", ViewOffset: &off1}}) {
 		t.Fatal("expected PublishSessions to report first playhead")
 	}
 	if ev = <-ch; ev.Type != admin.StreamSessions {
 		t.Fatalf("first offset event %+v", ev)
 	}
 	off2 := int64(5000)
-	if rt.PublishSessions(ctx, []*core.PlaySession{{ID: "s1", TitleName: "Movie", Decision: core.DecisionDirectPlay, ViewerState: "playing", ViewOffset: &off2}}) {
+	if rt.PublishSessions([]*core.PlaySession{{ID: "s1", TitleName: "Movie", Decision: core.DecisionDirectPlay, ViewerState: "playing", ViewOffset: &off2}}) {
 		t.Fatal("steady-state progress tick should not emit sessions.changed")
 	}
 	select {

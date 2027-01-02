@@ -1,5 +1,45 @@
 package core
 
+import (
+	"maps"
+	"slices"
+)
+
+// MaxTargetEpisodeTitles bounds the sibling episode-title names carried on a
+// release target.
+const MaxTargetEpisodeTitles = 512
+
+// OtherEpisodeTitles lists stored names of the series' other episodes,
+// without names shared with the wanted episode (its title and its own stored
+// aliases), for open-time file checks. Nil when the catalogue has no stored
+// titles or the list cannot fit the bound, so the strict check stays.
+func OtherEpisodeTitles(f EpisodeIdentity, key RatingKey, wanted string) []string {
+	if f.StoredTitles == nil {
+		return nil
+	}
+	own := f.StoredTitles[key]
+	out := []string{}
+	add := func(title string) {
+		if title != "" && len(out) <= MaxTargetEpisodeTitles && title != wanted && !slices.Contains(own, title) && !slices.Contains(out, title) {
+			out = append(out, title)
+		}
+	}
+	for _, n := range slices.Sorted(maps.Keys(f.Episodes)) {
+		add(f.Episodes[n])
+	}
+	for _, k := range slices.Sorted(maps.Keys(f.StoredTitles)) {
+		if k != key {
+			for _, title := range f.StoredTitles[k] {
+				add(title)
+			}
+		}
+	}
+	if len(out) > MaxTargetEpisodeTitles {
+		return nil
+	}
+	return out
+}
+
 // EpisodeIdentity contains only locally mirrored metadata. A missing entry is
 // unknown, never evidence that a release belongs to the requested show.
 type EpisodeIdentity struct {

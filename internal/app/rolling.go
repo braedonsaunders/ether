@@ -242,10 +242,6 @@ func (a *App) runDeferredPostgresIndexes(ctx context.Context) {
 	if a.availability != nil && ctx.Err() == nil {
 		a.availability.WakeSeasonRevisits()
 	}
-	if a.catalog != nil {
-		a.catalog.RunPostgresPersonTitleRank(ctx)
-		a.catalog.RunPostgresStoredLexicon(ctx)
-	}
 	if ctx.Err() == nil {
 		// The console drops its progress line now rather than at its next poll.
 		a.publishDashboard()

@@ -148,7 +148,7 @@ func (m *Manager) ParityProbeNow(ctx context.Context, user *core.User, key core.
 		return nil
 	}
 	profile := m.selectProfile(caps, user, key)
-	res := m.resumeResolution(ctx, user.ID, key, profile, caps, strings.TrimSpace(title.Language))
+	res := m.resumeResolution(ctx, user, key, profile, caps, strings.TrimSpace(title.Language))
 	if res == nil || !m.releaseMatchesTitle(ctx, res.Release, title) {
 		if m.deps.Resolver == nil {
 			return nil

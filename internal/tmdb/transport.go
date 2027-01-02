@@ -19,6 +19,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/braedonsaunders/ether/internal/egress"
+	"github.com/braedonsaunders/ether/internal/keypause"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/retryafter"
 	"github.com/braedonsaunders/ether/internal/textclip"
@@ -466,6 +467,9 @@ func (c *Client) doWithRetry(ctx context.Context, path, full, etag string, cfg c
 }
 
 func (c *Client) requestWithRetry(ctx context.Context, path, full, etag string, cfg clientSettings) (body []byte, newETag string, notModified bool, err error) {
+	if err := c.pauses.Check(ctx, keypause.For(cfg.key)); err != nil {
+		return nil, "", false, err
+	}
 	// Keep observes a viewer outage but only updates its own failure state.
 	brk := &c.brk
 	if core.KeepWork(ctx) {
@@ -483,7 +487,7 @@ func (c *Client) requestWithRetry(ctx context.Context, path, full, etag string, 
 		// The caller gave up; that says nothing about TMDB.
 	case err != nil && !errors.Is(err, core.ErrNotFound) && retryableFailure(err):
 		var he *HTTPError
-		if errors.As(err, &he) {
+		if errors.As(err, &he) && !he.keyWait {
 			// Transport failures were counted per attempt; an exhausted
 			// 429/5xx ladder counts once.
 			brk.failure(time.Now())
@@ -508,6 +512,7 @@ func (c *Client) doAttempts(ctx context.Context, path, full, etag string, cfg cl
 	if cfg.operator {
 		ctx = egress.WithOperatorCredential(ctx)
 	}
+	fp := keypause.For(cfg.key)
 	var lastErr error
 	backoff := 500 * time.Millisecond
 	group := endpointGroup(path)
@@ -533,6 +538,9 @@ func (c *Client) doAttempts(ctx context.Context, path, full, etag string, cfg cl
 		if keep && stopped() {
 			return nil, "", false, stop()
 		}
+		if err := c.pauses.Check(ctx, fp); err != nil {
+			return nil, "", false, err
+		}
 		if err := c.lim.wait(ctx); err != nil {
 			return nil, "", false, err
 		}
@@ -552,6 +560,10 @@ func (c *Client) doAttempts(ctx context.Context, path, full, etag string, cfg cl
 			req.Header.Set("If-None-Match", etag)
 		}
 		start := debuggate.Start(ctx, c.log)
+		if err := c.pauses.Check(ctx, fp); err != nil {
+			return nil, "", false, err
+		}
+		sent := time.Now()
 		counter.Add(1)
 		resp, err := c.opts.httpClient.Do(req)
 		if err != nil {
@@ -571,6 +583,7 @@ func (c *Client) doAttempts(ctx context.Context, path, full, etag string, cfg cl
 				c.logAttempt(ctx, start, "tmdb: request read failed", path, attempt+1, resp.StatusCode, 0, rerr)
 			} else if resp.StatusCode == http.StatusNotModified {
 				c.logAttempt(ctx, start, "tmdb: request", path, attempt+1, resp.StatusCode, 0, nil)
+				c.pauses.Accepted(fp, sent)
 				return nil, etag, true, nil
 			} else if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				// Validate before caching: a gateway's malformed 200 response
@@ -581,18 +594,34 @@ func (c *Client) doAttempts(ctx context.Context, path, full, etag string, cfg cl
 					return nil, "", false, err
 				}
 				c.logAttempt(ctx, start, "tmdb: request", path, attempt+1, resp.StatusCode, 0, nil)
+				c.pauses.Accepted(fp, sent)
 				return b, resp.Header.Get("ETag"), false, nil
 			} else {
 				he := parseHTTPError(resp.StatusCode, b)
+				// Only TMDB's invalid or suspended API key codes identify a key refusal.
+				if he.StatusCode == http.StatusUnauthorized && (he.TMDBCode == 7 || he.TMDBCode == 10) {
+					// Only later callers were prevented from checking their title.
+					paused := *he
+					paused.keyWait = true
+					c.pauses.Refused(fp, sent, &paused)
+				}
 				if resp.StatusCode == http.StatusNotFound {
 					c.logAttempt(ctx, start, "tmdb: request", path, attempt+1, resp.StatusCode, 0, he)
+					c.pauses.Accepted(fp, sent)
 					return nil, "", false, fmt.Errorf("%w: %w", core.ErrNotFound, he)
 				}
 				if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 					lastErr = he
 					wait := backoff
-					if ra, _ := retryafter.Parse(resp.Header.Get("Retry-After"), time.Now(), time.Minute); ra > 0 {
-						wait = ra
+					if ra, _ := retryafter.Parse(resp.Header.Get("Retry-After"), time.Now(), time.Hour); ra > 0 {
+						// Keep short waits and gateway failures local to this request.
+						if resp.StatusCode == http.StatusTooManyRequests && ra > time.Minute {
+							he.keyWait = true
+							c.pauses.Wait(fp, ra, he)
+							c.logAttempt(ctx, start, "tmdb: request", path, attempt+1, resp.StatusCode, 0, he)
+							return nil, "", false, he
+						}
+						wait = min(ra, time.Minute)
 					}
 					if attempt < c.opts.maxRetries && !stopped() {
 						c.logAttempt(ctx, start, "tmdb: rate-limit backoff", path, attempt+1, resp.StatusCode, wait, he)

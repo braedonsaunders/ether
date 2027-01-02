@@ -7,10 +7,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/http/httptrace"
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/admin"
@@ -20,8 +23,11 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/livetv/dvr"
+	"github.com/braedonsaunders/ether/internal/mediacheck"
 	"github.com/braedonsaunders/ether/internal/nodewire"
 	"github.com/braedonsaunders/ether/internal/nodewire/outbound"
+	"github.com/braedonsaunders/ether/internal/sessions"
+	"github.com/braedonsaunders/ether/internal/streamgrant"
 )
 
 const liveTVWorkerPath = "/private/live-tv/"
@@ -29,12 +35,25 @@ const liveTVRequestHeader = "Ether-Live-TV-Request"
 const liveTVPublicPathHeader = "Ether-Live-TV-Public-Path"
 const liveTVErrorHeader = "Ether-Live-TV-Error"
 
+// liveReleasedHeader marks the answer of a server that has given Live TV up.
+const liveReleasedHeader = "Ether-Live-TV-Released"
+
 // The serving node authenticates the client before making this call. The
 // worker reloads the viewer by ID and applies the current household policy.
 type liveTVWorkRequest struct {
+	OwnerRemoval bool                 `json:",omitempty"`
+	Retention    *dvr.RetentionPolicy `json:",omitempty"`
 	// The authenticated viewer stays local for failure history.
 	viewer          *core.User
 	recordAdmission bool
+	target          *cluster.Node
+	Continue        livetv.Continuation
+	AdmissionID     string           `json:",omitempty"`
+	WaitForInput    bool             `json:",omitempty"`
+	Generation      string           `json:",omitempty"`
+	RecordingOnly   bool             `json:",omitempty"`
+	ShareOnly       bool             `json:",omitempty"`
+	Choices         *liveTuneOptions `json:",omitempty"`
 	ViewerID        int64
 	Delegated       bool
 	Surface         string
@@ -44,6 +63,7 @@ type liveTVWorkRequest struct {
 	PIN             core.LivePIN
 	PINDevice       string
 	Handover        bool
+	Moved           bool `json:",omitempty"` // a Stop of a play another server has
 	AudioShaping    *core.LiveAudioShapingReport
 	VelaPlayback    *core.VelaLivePlayback `json:",omitempty"`
 	DeferPlaylist   bool
@@ -55,6 +75,10 @@ type liveTVWorkRequest struct {
 	Series          bool
 	Direct          *frontend.DirectLiveTarget
 	Quality         frontend.LiveTVPlaybackQuality
+	// Waiting: somebody waits for this guide.
+	Waiting bool `json:",omitempty"`
+	// Line: the provider account "release-line" is about, if not that of ID.
+	Line string `json:",omitempty"`
 }
 
 func liveTVWorkFor(ctx context.Context, viewer *core.User) liveTVWorkRequest {
@@ -124,28 +148,51 @@ func (a *App) liveTVTransport(ctx context.Context, existing bool) (*url.URL, *ou
 	if guard == nil {
 		return nil, nil, core.ErrNotAvailable
 	}
-	nodes, err := a.cluster.Nodes(ctx)
-	if err != nil {
-		return nil, nil, core.ErrNotAvailable
+	piece := existing && mediacheck.Marked(ctx)
+	if piece {
+		ctx = forRunningLiveTV(ctx)
 	}
 	cfg := a.cfg.Get()
-	node, ok := findLiveTVWorker(nodes, cfg.LiveTV.NodeID, existing)
+	node, ok := findLiveTVWorker(a.membersForLiveTV(ctx).nodes, cfg.LiveTV.NodeID, existing)
 	if !ok {
-		return nil, nil, core.ErrNotAvailable
+		nodes, err := a.cluster.Nodes(ctx)
+		if err != nil {
+			return nil, nil, core.ErrNotAvailable
+		}
+		if node, ok = findLiveTVWorker(nodes, cfg.LiveTV.NodeID, existing); !ok {
+			return nil, nil, core.ErrNotAvailable
+		}
 	}
+	return a.privateTransport(ctx, guard, node, piece)
+}
+
+// privateTransport goes to another server over the private line. For a running channel
+// (forRunningLiveTV) that server may be a member from before an outage.
+func (a *App) privateTransport(ctx context.Context, guard *nodewire.Guard, node cluster.Node, running bool) (*url.URL, *outbound.Transport, error) {
 	endpoint, err := url.Parse(node.InternalAddress)
 	if err != nil {
 		return nil, nil, core.ErrNotAvailable
 	}
-	peer := nodewire.Identity{Cluster: cfg.Server.MachineIdentifier, NodeID: node.ID, Boot: node.Incarnation}
+	peer := nodewire.Identity{Cluster: a.cfg.Get().Server.MachineIdentifier, NodeID: node.ID, Boot: node.Incarnation}
 	hostname := endpoint.Hostname()
 	tc, err := guard.ClientTLS(peer, hostname)
 	if err != nil {
 		return nil, nil, core.ErrNotAvailable
 	}
-	tr, err := outbound.New(node.InternalAddress, tc, 5*time.Second, func(ctx context.Context, state tls.ConnectionState) error {
+	check := func(ctx context.Context, state tls.ConnectionState) error {
+		if running {
+			ctx = forRunningLiveTV(ctx)
+		}
 		return guard.RecheckServer(ctx, state, peer, hostname)
-	})
+	}
+	if running {
+		tc.VerifyConnection = func(state tls.ConnectionState) error { return check(ctx, state) }
+	}
+	timeout := 5 * time.Second
+	if node.Caps.LiveTVRelay && node.Caps.Roles.FullServer() {
+		timeout = peerConnectLimit
+	}
+	tr, err := outbound.New(node.InternalAddress, tc, timeout, check)
 	if err != nil {
 		return nil, nil, core.ErrNotAvailable
 	}
@@ -167,6 +214,7 @@ var liveTVWorkErrors = map[string]error{
 	"pin-required":          core.ErrLivePINRequired,
 	"pin-incorrect":         core.ErrLivePINIncorrect,
 	"catch-up-range":        frontend.ErrInvalidCatchUpRange,
+	"dvr-file-unavailable":  livetv.ErrDVRFileUnavailableHere,
 	"dvr-off":               frontend.ErrLiveRecordingOff,
 	"dvr-denied":            frontend.ErrLiveRecordingNotAllowed,
 	"dvr-busy":              frontend.ErrLiveRecordingBusy,
@@ -182,11 +230,16 @@ type liveTVWorkFailure struct {
 	Retry       time.Duration
 	Archive     *frontend.CatchUpError
 	Message     string
+	Lines       *core.ProviderConnectionCapError // without its cause
 }
 
 func liveTVFailure(err error) *liveTVWorkFailure {
 	if err == nil {
 		return nil
+	}
+	var recording *core.RecordingHoldsError
+	if errors.As(err, &recording) {
+		return &liveTVWorkFailure{Code: "recording-holds", Stage: string(recording.Holds)}
 	}
 	var dash *livetv.VirtualDASHError
 	if errors.As(err, &dash) {
@@ -199,6 +252,12 @@ func liveTVFailure(err error) *liveTVWorkFailure {
 	var tune *livetv.TuneError
 	if errors.As(err, &tune) && (tune.UpstreamStatus != 0 || tune.Code == "no_current_programme" || tune.Code == "programme_could_not_start") {
 		return &liveTVWorkFailure{Code: tune.Code, Stage: tune.Stage, Status: tune.UpstreamStatus, Retry: tune.RetryAfter}
+	}
+	var lines *core.ProviderConnectionCapError
+	if errors.As(err, &lines) {
+		said := *lines
+		said.Cause = nil
+		return &liveTVWorkFailure{Code: "provider-busy", Lines: &said}
 	}
 	for code, sentinel := range liveTVWorkErrors {
 		if errors.Is(err, sentinel) {
@@ -223,9 +282,16 @@ func (f *liveTVWorkFailure) err() error {
 	if f.Archive != nil {
 		return f.Archive
 	}
+	if f.Lines != nil {
+		said := *f.Lines
+		said.Cause = livetv.ErrProviderBusy
+		return &said
+	}
 	switch f.Code {
 	case "live_tv_worker_unavailable":
 		return livetv.WorkerUnavailable()
+	case "recording-holds":
+		return &core.RecordingHoldsError{Holds: core.RecordingPlace(f.Stage), Cause: livetv.ErrProviderBusy}
 	case "virtual-dash":
 		return &livetv.VirtualDASHError{Err: core.ErrNotAvailable, Message: f.Message}
 	case "preparing":
@@ -239,41 +305,86 @@ func (f *liveTVWorkFailure) err() error {
 	return &livetv.TuneError{Code: f.Code, Stage: f.Stage, UpstreamStatus: f.Status, RetryAfter: f.Retry}
 }
 
-func callLiveTVWorker[T any](ctx context.Context, a *App, method string, input liveTVWorkRequest) (out T, err error) {
+func sendLiveTVWorker[T any](ctx context.Context, a *App, method string, input liveTVWorkRequest) (out T, err error) {
 	existing := method != "tune" && method != "tune-direct" && method != "tune-preview" && method != "catch-up" && method != "allowed-channel"
-	unavailable := func() error {
+	unavailable := func(cause error) error {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if method == "owner-stop" || method == "running" {
+			return fmt.Errorf("%w: %w", livetv.WorkerUnavailable(), cause)
 		}
 		return livetv.WorkerUnavailable()
 	}
 	var observed bool
 	defer func() {
-		if err != nil && !observed {
+		if err != nil && !observed && !errors.Is(err, errLiveDeclined) {
 			a.recordPlacedLiveTVFailure(ctx, method, input, err)
 		}
 	}()
-	endpoint, tr, err := a.liveTVTransport(ctx, existing)
+	id := input.ID
+	if method == "allowed-session" {
+		id = input.Session
+	}
+	endpoint, tr, err := a.viewerTransport(ctx, id, input.target, existing)
 	if err != nil {
-		return out, unavailable()
+		if input.target != nil {
+			return out, errLiveDeclined
+		}
+		return out, unavailable(err)
 	}
 	defer tr.CloseIdleConnections()
 	body, err := json.Marshal(input)
 	if err != nil {
-		return out, unavailable()
+		return out, unavailable(err)
 	}
 	endpoint.Path = liveTVWorkerPath + "control/" + method
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), bytes.NewReader(body))
 	if err != nil {
-		return out, unavailable()
+		return out, unavailable(err)
+	}
+	// A failed connection can go elsewhere. After dispatch a lost reply
+	// is ambiguous, so never start a competing provider request.
+	var connected atomic.Bool
+	var admission *time.Timer
+	if input.target != nil {
+		// Include writing the request in the admission budget. A worker can
+		// hang between the TLS handshake and reading the request body.
+		sending, cancel := context.WithCancel(ctx)
+		defer cancel()
+		budget := 2 * time.Second
+		if method == "release-line" || method == "replaced" {
+			budget = time.Second
+		}
+		admission = time.AfterFunc(budget, cancel)
+		if existing {
+			defer admission.Stop()
+		}
+		tr.ResponseHeaderTimeout(time.Second)
+		req = req.WithContext(httptrace.WithClientTrace(sending, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }}))
 	}
 	resp, err := tr.RoundTrip(req)
+	if admission != nil && !existing {
+		admission.Stop()
+	}
 	if err != nil {
-		return out, unavailable()
+		if n := input.target; n != nil && !existing && ctx.Err() == nil {
+			a.deployment.workerPorts.Failed(n.ID, n.Incarnation, n.InternalAddress)
+		}
+		if input.target != nil && !connected.Load() {
+			return out, errLiveDeclined
+		}
+		return out, unavailable(err)
 	}
 	defer resp.Body.Close()
+	if resp.Header.Get(liveReleasedHeader) != "" {
+		return out, errLiveReleased
+	}
+	if input.target != nil && resp.StatusCode == http.StatusServiceUnavailable {
+		return out, errLiveDeclined
+	}
 	if resp.StatusCode != http.StatusOK {
-		return out, unavailable()
+		return out, unavailable(fmt.Errorf("worker returned HTTP %d", resp.StatusCode))
 	}
 	var result struct {
 		Value    T
@@ -281,7 +392,7 @@ func callLiveTVWorker[T any](ctx context.Context, a *App, method string, input l
 		Observed bool
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return out, unavailable()
+		return out, unavailable(err)
 	}
 	observed = result.Observed
 	return result.Value, result.Error.err()
@@ -319,8 +430,15 @@ func (a *App) receiveLiveTVWorker(w http.ResponseWriter, r *http.Request, peer n
 		http.Error(w, "Access denied", http.StatusForbidden)
 		return
 	}
+	// What asks about something this server ran is told that it has ended.
+	if a.liveTVReleased.Load() && (strings.HasPrefix(path, "media/") || path == "control/running") {
+		w.Header().Set(liveReleasedHeader, "1")
+		http.Error(w, "Live TV is unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	wanted, dedicated := a.liveTVWanted()
-	if !wanted || !dedicated || !a.liveTVWorkAllowed() || a.livetv == nil {
+	if !wanted || !a.liveTVWorkAllowed() || a.livetv == nil ||
+		!dedicated && (!a.autoLiveRelay() || !viewerOperation(path) || !member.Caps.Roles.FullServer()) {
 		http.Error(w, "Live TV is unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -351,6 +469,23 @@ func (a *App) receiveLiveTVWorker(w http.ResponseWriter, r *http.Request, peer n
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10)).Decode(&input); err != nil {
 			http.Error(w, "Invalid Live TV request", http.StatusBadRequest)
 			return
+		}
+		if tag := livetv.SessionRoute(input.ID); !dedicated && path == "control/owner-stop" && (tag == "" && input.ViewerID <= 0 || tag != "" && tag != liveRoute(a.cluster.Self())) {
+			http.Error(w, "Invalid Live TV session", http.StatusBadRequest)
+			return
+		}
+		if !dedicated && (path == "control/tune" || path == "control/tune-direct") {
+			if !a.admitCardTune(r.Context(), input) {
+				http.Error(w, "Live TV is unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			// Acknowledge admission before opening any input. Only the
+			// headers are on the short deadline. The provider keeps its own.
+			w.Header().Set("Content-Type", "application/json")
+			if err := http.NewResponseController(w).Flush(); err != nil {
+				return
+			}
+			r = r.WithContext(livetv.WithViewerRoute(r.Context(), liveRoute(a.cluster.Self()), true, a.endPreviousLive))
 		}
 		ctx, observed := livetv.WithPlaybackFailureObservation(r.Context())
 		value, err := a.liveTVControl(ctx, strings.TrimPrefix(path, "control/"), input)
@@ -407,23 +542,10 @@ func (a *App) liveTVViewer(ctx context.Context, id int64, delegated bool) (*core
 }
 
 func (a *App) liveTVControl(ctx context.Context, method string, in liveTVWorkRequest) (any, error) {
-	l := sessionLive{service: a.livetv, app: a, cached: a.catalog.CachedGet}
+	l := sessionLive{worker: true, service: a.livetv, app: a, cached: a.catalog.CachedGet}
 	h := a.livetv.Frontend()
-	ctx = core.WithLiveApp(ctx, in.Surface)
-	if in.AudioShaping != nil {
-		ctx = core.WithLiveAudioShaping(ctx, in.AudioShaping)
-	}
-	if in.VelaPlayback != nil {
-		ctx = core.WithVelaLivePlayback(ctx, *in.VelaPlayback)
-	}
-	in.PIN.Device = in.PINDevice
-	ctx = core.WithLivePIN(ctx, in.PIN)
-	if in.Handover {
-		ctx = core.WithLiveHandover(ctx)
-	}
-	if in.Local {
-		ctx = frontend.WithLocalPlayback(ctx)
-	}
+	ctx = in.tuneContext(ctx)
+	in.Caps.LiveAdmissionID = in.AdmissionID
 	switch method {
 	case "plugin-import":
 		if a.pluginsRT == nil || a.pluginsRT.mgr == nil {
@@ -444,6 +566,9 @@ func (a *App) liveTVControl(ctx context.Context, method string, in liveTVWorkReq
 	case "prune":
 		return a.livetv.Prune(ctx)
 	case "guide":
+		if !in.Waiting {
+			ctx = livetv.ForBackgroundGuide(ctx)
+		}
 		return a.livetv.PlacedGuide(ctx, in.ID)
 	case "viewing":
 		return h.ViewingSessions(), nil
@@ -451,7 +576,16 @@ func (a *App) liveTVControl(ctx context.Context, method string, in liveTVWorkReq
 		return l.LiveWindow(ctx, in.ID)
 	case "encoded":
 		return l.LiveVideoEncoded(in.ID)
+	case "running":
+		return l.Running(in.ID), nil
+	case "remove-recording":
+		return true, a.livetv.RemoveHeldRecording(ctx, in.ID, in.OwnerRemoval, in.Retention)
+	case "stop-recording":
+		return a.livetv.StopHeldRecording(in.ID, in.Generation), nil
 	case "owner-stop":
+		if in.ViewerID > 0 && livetv.SessionRoute(in.ID) == "" {
+			return nil, a.stopLocalRegistered(ctx, in.ID, in.ViewerID)
+		}
 		return nil, h.Stop(ctx, in.ID, &core.User{IsOwner: true})
 	case "activity":
 		h.NoteClientActivity()
@@ -467,13 +601,27 @@ func (a *App) liveTVControl(ctx context.Context, method string, in liveTVWorkReq
 	case "allowed-session":
 		return nil, l.AllowedSession(ctx, u, in.ID, in.Session)
 	case "tune":
+		// Admission has already been acknowledged. Waiting for the
+		// recorder belongs to startup, outside the private port deadline.
+		if in.WaitForInput {
+			if err := a.livetv.WaitForRecording(ctx, in.ID); err != nil {
+				return nil, err
+			}
+		}
 		in.Caps.DeferLivePlaylist = in.DeferPlaylist
 		return h.TuneWithSession(ctx, u, in.ID, in.Caps, in.Session)
 	case "tune-preview":
 		return a.tuneLibraryLivePreview(ctx, u, in.Direct, in.Caps, in.Session)
 	case "tune-direct":
-		id, info, err := l.TuneDirect(ctx, u, in.Direct, in.Caps, in.Session)
+		id, info, err := l.tuneDirectHere(ctx, u, in.Direct, in.Caps, in.Session)
 		return frontend.LiveTVSessionInfo{ID: id, MediaInfo: info}, err
+	case "release-line":
+		return !in.Handover && in.Choices != nil && a.livetv.ReleaseLine(ctx, in.ID, in.Line, u.ID, in.Caps, in.Choices.Pressed), nil
+	case "replaced":
+		if in.Choices != nil {
+			a.livetv.EndPrevious(in.ID, u.ID, in.Caps, in.Choices.Pressed)
+		}
+		return nil, nil
 	case "stop":
 		return nil, h.Stop(ctx, in.ID, u)
 	case "session":
@@ -537,14 +685,32 @@ func (a *App) liveTVControl(ctx context.Context, method string, in liveTVWorkReq
 	}
 }
 
+const liveHolderHeader = "Ether-Live-TV-Holder"
+
 type liveTVMediaRequest struct {
+	target         *cluster.Node
+	holder         string
+	Coordinate     bool
 	ViewerID       int64
 	Delegated      bool
 	Surface        string
 	Path, RawPath  string
+	AskedFrom      string
 	ID, Tail, Base string
 	Rep, Number    int
 	Init           bool
+}
+
+type relayedViewerQuestion struct {
+	id        int64
+	delegated bool
+}
+
+// relayedViewer is liveTVViewer for a piece of a running play.
+func (a *App) relayedViewer(ctx context.Context, id int64, delegated bool) (*core.User, error) {
+	return mediacheck.Ask(ctx, relayedViewerQuestion{id, delegated}, func(ctx context.Context) (*core.User, error) {
+		return a.liveTVViewer(ctx, id, delegated)
+	})
 }
 
 func (a *App) receiveLiveTVMedia(w http.ResponseWriter, r *http.Request, action string) {
@@ -554,11 +720,37 @@ func (a *App) receiveLiveTVMedia(w http.ResponseWriter, r *http.Request, action 
 		http.Error(w, "Invalid Live TV request", http.StatusBadRequest)
 		return
 	}
-	r = r.WithContext(core.WithLiveApp(r.Context(), in.Surface))
+	r = r.WithContext(core.WithLiveApp(core.WithAskedFrom(r.Context(), in.AskedFrom), in.Surface))
 	r.URL.Path, r.URL.RawPath = in.Path, in.RawPath
+	if in.Coordinate {
+		viewer, e := a.relayedViewer(r.Context(), in.ViewerID, in.Delegated)
+		if e != nil {
+			http.NotFound(w, r)
+			return
+		}
+		if err := a.relayLiveTVMedia(w, r, action, viewer, in); err != nil {
+			w.Header().Set(liveTVErrorHeader, base64.RawURLEncoding.EncodeToString([]byte(`{"Code":"unavailable"}`)))
+			w.WriteHeader(http.StatusBadGateway)
+		}
+		return
+	}
+	if liveIndex(action, in) && a.playStore().Enabled() {
+		if holder := a.livetv.ViewerLogin(in.ID); holder != "" {
+			w.Header().Set(liveHolderHeader, holder)
+		}
+	}
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { a.serveRelayedLiveTV(w, r, action, in) })
+	// The other server vouches for the viewer; this one keeps its own answers.
+	play, remote := a.livetv.RelayedPiece(r.URL.Path, in.ID, in.ViewerID, action == "grant")
+	if !a.pieceKeeper().Serve(next, w, r, play, fmt.Sprintf("relayed %d %t %s", in.ViewerID, in.Delegated, in.Surface), remote) {
+		next.ServeHTTP(w, r)
+	}
+}
+
+func (a *App) serveRelayedLiveTV(w http.ResponseWriter, r *http.Request, action string, in liveTVMediaRequest) {
 	if action == "grant" {
 		viewer, ok := a.livetv.AuthenticateMediaGrant(r, func(ctx context.Context, id int64) *core.User {
-			u, _ := a.liveTVViewer(ctx, id, false)
+			u, _ := a.relayedViewer(ctx, id, false)
 			return u
 		})
 		if !ok {
@@ -568,7 +760,7 @@ func (a *App) receiveLiveTVMedia(w http.ResponseWriter, r *http.Request, action 
 		_ = json.NewEncoder(w).Encode(viewer.ID)
 		return
 	}
-	u, err := a.liveTVViewer(r.Context(), in.ViewerID, in.Delegated)
+	u, err := a.relayedViewer(r.Context(), in.ViewerID, in.Delegated)
 	if err != nil {
 		http.Error(w, "Access denied", http.StatusForbidden)
 		return
@@ -593,7 +785,7 @@ func (a *App) receiveLiveTVMedia(w http.ResponseWriter, r *http.Request, action 
 	case "catch-up":
 		a.livetv.ServeCatchUpTS(w, r, in.ID, u)
 	case "broker":
-		(sessionLive{app: a, service: a.livetv}).Serve(w, r, u, in.ID, in.Tail, in.Base)
+		(sessionLive{worker: true, app: a, service: a.livetv}).Serve(w, r, u, in.ID, in.Tail, in.Base)
 	default:
 		http.NotFound(w, r)
 	}
@@ -607,7 +799,14 @@ func (a *App) receiveLiveTVMedia(w http.ResponseWriter, r *http.Request, action 
 func (a *App) relayLiveTV(w http.ResponseWriter, r *http.Request, path, rawPath string, input *liveTVMediaRequest) error {
 	existing := input != nil || (strings.HasPrefix(path, liveTVWorkerPath+"owner/livetv/sessions/") &&
 		(r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodDelete))
-	endpoint, tr, err := a.liveTVTransport(r.Context(), existing)
+	var id string
+	var target *cluster.Node
+	if input != nil {
+		target = input.target
+		id = input.ID
+		input.AskedFrom = core.AskedFrom(r.Context())
+	}
+	endpoint, tr, err := a.viewerTransport(r.Context(), id, target, existing)
 	if err != nil {
 		return err
 	}
@@ -640,6 +839,16 @@ func (a *App) relayLiveTV(w http.ResponseWriter, r *http.Request, path, rawPath 
 			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
+			if resp.Header.Get(liveReleasedHeader) != "" {
+				return errLiveReleased
+			}
+			if input != nil {
+				input.holder = resp.Header.Get(liveHolderHeader)
+				resp.Header.Del(liveHolderHeader)
+				if pw, ok := w.(*livePlaylistWriter); ok {
+					pw.holder = input.holder
+				}
+			}
 			encoded := resp.Header.Get(liveTVErrorHeader)
 			resp.Header.Del(liveTVErrorHeader)
 			if encoded != "" {
@@ -696,6 +905,23 @@ func (a *App) relayLiveTVMedia(w http.ResponseWriter, r *http.Request, action st
 		return core.ErrUnauthorized
 	}
 	input.ViewerID, input.Delegated = viewer.ID, viewer.Delegated
+	if p, id, err := a.findLive(r.Context(), input.ID); err != nil {
+		if errors.Is(err, core.ErrNotFound) {
+			http.NotFound(w, r)
+			return nil
+		}
+		return err
+	} else if p != nil {
+		return a.serveLiveDoor(w, r, action, input, p, id)
+	}
+	if !a.liveSessionRemote(input.ID) {
+		a.serveRelayedLiveTV(w, r, action, input)
+		return nil
+	}
+	if a.retiringWorker(input.ID) {
+		http.NotFound(w, r)
+		return nil
+	}
 	return a.relayLiveTV(w, r, liveTVWorkerPath+"media/"+action, "", &input)
 }
 
@@ -703,7 +929,35 @@ func (a *App) authenticateLiveTVWorkerGrant(r *http.Request, active func(context
 	if (r.Method != http.MethodGet && r.Method != http.MethodHead) || r.URL.Query().Get(frontend.StreamGrantParam) == "" {
 		return nil, false
 	}
-	endpoint, tr, err := a.liveTVTransport(r.Context(), true)
+	session, _ := livetv.MediaCredential(r)
+	p, current, lookupErr := a.findLive(r.Context(), session)
+	if lookupErr != nil {
+		return nil, false
+	}
+	if p != nil {
+		// A piece listed before worker loss still presents the old media
+		// capability. Only this session's media paths may use it. The
+		// current worker checks access again when serving the piece.
+		p.mu.Lock()
+		binding := streamgrant.GrantBinding{Token: p.grant, ViewerID: p.tune.ViewerID, Started: !p.stopped}
+		p.mu.Unlock()
+		if u, ok := streamgrant.AuthenticateGrant(r.Context(), r.Method, r.URL.Query().Get(frontend.StreamGrantParam), binding, active); ok {
+			return u, true
+		}
+	}
+	if p != nil && current != session {
+		r = r.Clone(r.Context())
+		r.URL.Path = strings.Replace(r.URL.Path, "/sessions/"+session+"/", "/sessions/"+current+"/", 1)
+		r.URL.RawPath = ""
+		if !a.liveSessionRemote(current) {
+			return a.livetv.AuthenticateMediaGrant(r, active)
+		}
+		session = current
+	}
+	if !a.liveSessionRemote(current) {
+		return a.livetv.AuthenticateMediaGrant(r, active)
+	}
+	endpoint, tr, err := a.viewerTransport(r.Context(), session, nil, true)
 	if err != nil {
 		return nil, false
 	}
@@ -736,29 +990,35 @@ func (a *App) loadPlacedGuide(ctx context.Context, id string) (livetv.PlacedGuid
 	if !a.liveTVRemote() {
 		return livetv.PlacedGuideSnapshot{}, core.ErrNotAvailable
 	}
-	return callLiveTVWorker[livetv.PlacedGuideSnapshot](ctx, a, "guide", liveTVWorkRequest{ID: id})
+	return callLiveTVWorker[livetv.PlacedGuideSnapshot](ctx, a, "guide", liveTVWorkRequest{ID: id, Waiting: !livetv.IsBackgroundGuide(ctx)})
 }
 
 const liveTVNoticeTopic = "livetv:placement-notice"
 
 type liveTVNotice struct {
 	NodeID, Kind, Session string
+	ViewerID              int64
 }
 
 func (a *App) publishLiveTVNotice(kind, session string) {
-	if !a.clustered() || !a.cfg.Get().Server.NodeRoles.Has(config.RoleLiveTV) {
+	routed := kind == "expired" && a.autoLiveRelay() && livetv.SessionRoute(session) == liveRoute(a.cluster.Self())
+	if !a.clustered() || !routed && !a.cfg.Get().Server.NodeRoles.Has(config.RoleLiveTV) {
 		return
 	}
 	node := a.cluster.Self().ID
-	if a.cfg.Get().LiveTV.NodeID != node {
+	if !routed && a.cfg.Get().LiveTV.NodeID != node {
 		return
 	}
-	raw, _ := json.Marshal(liveTVNotice{NodeID: node, Kind: kind, Session: session})
 	a.background.Start(func(parent context.Context) {
-		ctx, cancel := context.WithTimeout(parent, time.Second)
-		defer cancel()
-		_ = a.cluster.Publish(ctx, liveTVNoticeTopic, raw)
+		a.sendLiveTVNotice(parent, liveTVNotice{NodeID: node, Kind: kind, Session: session})
 	})
+}
+
+func (a *App) sendLiveTVNotice(parent context.Context, notice liveTVNotice) {
+	ctx, cancel := context.WithTimeout(parent, time.Second)
+	defer cancel()
+	raw, _ := json.Marshal(notice)
+	_ = a.cluster.Publish(ctx, liveTVNoticeTopic, raw)
 }
 
 // Serving nodes report browse demand without putting a private RPC on the
@@ -780,7 +1040,24 @@ func (a *App) subscribeLiveTVWorker() {
 	}
 	a.closers = append(a.closers, a.cluster.Subscribe(liveTVNoticeTopic, func(raw []byte) {
 		var notice liveTVNotice
-		if json.Unmarshal(raw, &notice) != nil || !a.liveTVRemote() || a.cfg.Get().LiveTV.NodeID != notice.NodeID {
+		if json.Unmarshal(raw, &notice) != nil {
+			return
+		}
+		if notice.Kind == "record" && a.autoLiveRelay() && notice.NodeID == a.cluster.Self().ID {
+			a.livetv.WakeRecorder()
+			return
+		}
+		if notice.Kind == "superseded" && a.autoLiveRelay() && notice.ViewerID > 0 && livetv.SessionRoute(notice.Session) == liveRoute(a.cluster.Self()) {
+			a.background.Start(func(ctx context.Context) {
+				_ = a.livetv.Stop(ctx, notice.Session, &core.User{ID: notice.ViewerID})
+			})
+			return
+		}
+		if a.liveTVRemote() {
+			if a.cfg.Get().LiveTV.NodeID != notice.NodeID {
+				return
+			}
+		} else if notice.Kind != "expired" || !a.liveSessionRemote(notice.Session) {
 			return
 		}
 		switch notice.Kind {
@@ -788,16 +1065,43 @@ func (a *App) subscribeLiveTVWorker() {
 			a.livetv.InvalidatePlacedGuide()
 			a.frontends.notifyLiveLineup(0)
 		case "expired":
-			a.liveTVSessionExpired(notice.Session)
+			a.retiringLive.Delete(notice.Session)
+			a.cleanupLiveTVSession(notice.Session)
 		}
 	}))
 }
 
 func (a *App) liveTVSessionExpired(id string) {
-	if id == "" {
+	if id == "" || a.nodeDraining() && a.playStore() != nil && livetv.SessionRoute(id) != "" {
 		return
 	}
 	a.publishLiveTVNotice("expired", id)
+	a.cleanupLiveTVSession(id)
+}
+
+func (a *App) cleanupLiveTVSession(id string) {
+	if p, current := a.routedPlay(id); p != nil && current != id {
+		return
+	}
+	if p := a.publicPlay(id); p != nil {
+		if rec := p.snapshotRecord(); rec.ID != "" {
+			// An expiry belongs to this worker and epoch only. In particular
+			// shutdown is no authority to retire a play another server took.
+			if a.nodeDraining() {
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if !a.playStore().Current(ctx, rec) {
+				return
+			}
+			if over, err := a.playStore().Retire(ctx, rec); err != nil || !over {
+				return
+			}
+		}
+		a.forgetTune(p)
+		id = p.id
+	}
 	if a.frontends == nil || a.frontends.broker == nil {
 		return
 	}
@@ -809,13 +1113,65 @@ func (a *App) liveTVSessionExpired(id string) {
 	})
 }
 
+// awayStreams asks the broker, which is made after Live TV.
+type awayStreams struct{ a *App }
+
+func (s awayStreams) broker() *sessions.Broker {
+	if s.a.frontends == nil {
+		return nil
+	}
+	return s.a.frontends.broker
+}
+
+func (s awayStreams) EndAwayLine(ctx context.Context, viewer int64, caps core.ClientCaps, account string, pressed time.Time) bool {
+	return s.a.releaseAwayLine(ctx, viewer, caps, account, pressed)
+}
+
+func (s awayStreams) LeftAway(ctx context.Context, viewer int64, caps core.ClientCaps) []core.FilmLeaver {
+	if b := s.broker(); b != nil {
+		return b.LeftAway(ctx, viewer, caps)
+	}
+	return nil
+}
+
+func (s awayStreams) EndLeftAway(ctx context.Context, viewer int64, caps core.ClientCaps, id string) bool {
+	b := s.broker()
+	return b != nil && b.EndLeftAway(ctx, viewer, caps, id)
+}
+
 func (a *App) placedViewingSessions() []*core.PlaySession {
 	if a.livetv == nil {
 		return nil
 	}
 	if !a.liveTVRemote() {
-		return a.livetv.ViewingSessions()
+		return a.livetv.DisplayedSessions()
 	}
 	rows, _ := callLiveTVWorker[[]*core.PlaySession](context.Background(), a, "viewing", liveTVWorkRequest{})
 	return rows
+}
+
+func (in *liveTVWorkRequest) tuneContext(ctx context.Context) context.Context {
+	ctx = core.WithLiveApp(in.restoreTune(ctx), in.Surface)
+	if in.AudioShaping != nil {
+		ctx = core.WithLiveAudioShaping(ctx, in.AudioShaping)
+	}
+	if in.VelaPlayback != nil {
+		ctx = core.WithVelaLivePlayback(ctx, *in.VelaPlayback)
+	}
+	in.PIN.Device = in.PINDevice
+	ctx = core.WithLivePIN(ctx, in.PIN)
+	if in.Handover {
+		ctx = core.WithLiveHandover(ctx)
+	}
+	if in.Moved {
+		ctx = core.WithLiveMoved(ctx)
+	}
+	if in.Local {
+		ctx = frontend.WithLocalPlayback(ctx)
+	}
+
+	if in.Continue.Next > 0 {
+		ctx = livetv.WithContinuation(ctx, in.Continue)
+	}
+	return ctx
 }

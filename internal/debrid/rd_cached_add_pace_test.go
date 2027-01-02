@@ -19,6 +19,9 @@ import (
 func TestRDCachedHintAddPace(t *testing.T) {
 	t0 := time.Unix(1_800_000_000, 0)
 	play := core.WithExplicitPlay(t.Context())
+	adapter := core.WithViewerWaitingForAdapterMedia(core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback))
+	speculativeAdapter, _ := core.WithSpeculative(adapter)
+	rangeWorker := inheritReadPriority(t.Context(), adapter)
 	bg := core.WithNextEpisodePreparation(t.Context(), core.EpisodeKey(1, 1, 1), func() bool { return true })
 	for _, tc := range []struct {
 		name         string
@@ -34,6 +37,12 @@ func TestRDCachedHintAddPace(t *testing.T) {
 		{"console", core.WithIndexerPurpose(t.Context(), core.IndexerPurposeConsole), true, 2500 * time.Millisecond, 0},
 		{"explicit Play", play, false, 0, 0},
 		{"hinted explicit Play", play, true, 0, 0},
+		{"adapter media", adapter, false, 0, 0},
+		{"detached adapter range", context.WithValue(rangeWorker, fetchModeKey{}, fetchUrgent), true, 0, 0},
+		{"adapter read-ahead", context.WithValue(rangeWorker, fetchModeKey{}, fetchReadAhead), false, 0, 20 * time.Second},
+		{"speculative adapter media", speculativeAdapter, false, 0, 20 * time.Second},
+		{"unattended adapter media", core.WithUnattendedMedia(adapter), false, 0, 20 * time.Second},
+		{"adapter media outside Play", core.WithIndexerPurpose(adapter, core.IndexerPurposeConsole), false, 0, 20 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var p accountPacer
@@ -66,6 +75,7 @@ func TestRDCachedHintAddMinuteBudget(t *testing.T) {
 		{"plain console", ask, false, 12},
 		{"Play", t.Context(), false, 12},
 		{"explicit", core.WithExplicitPlay(t.Context()), true, 12},
+		{"adapter media", core.WithViewerWaitingForAdapterMedia(t.Context()), true, 12},
 		{"hinted Play", t.Context(), true, 24},
 		{"hinted background", bg, true, 4},
 		{"plain background", bg, false, 4},
@@ -115,19 +125,20 @@ func TestRDHintedAddSpacingFollowsOwnerSetting(t *testing.T) {
 	}
 }
 
-// Through the service: a release a source marks as cached on Real-Debrid
-// reaches the account's pacer as a cached-hint add; one without the marker
-// keeps the account's spacing. The account's spacing is far longer than
-// the open budget, so only the hinted add can be admitted.
+// Through the service: a release marked as cached on Real-Debrid and an
+// add a plugin viewer is waiting for both reach the account's pacer. The
+// account's ordinary spacing is far longer than the open budget.
 func TestRDCachedHintReachesTheAddPacer(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		cached []string
-		want   error
+		name          string
+		cached        []string
+		viewerWaiting bool
+		want          error
 	}{
-		{"marked cached on Real-Debrid", []string{config.DebridRealDebrid}, nil},
-		{"marked cached elsewhere only", []string{"torbox"}, core.ErrDebridAddPaced},
-		{"not marked", nil, core.ErrDebridAddPaced},
+		{name: "marked cached on Real-Debrid", cached: []string{config.DebridRealDebrid}},
+		{name: "marked cached elsewhere only", cached: []string{"torbox"}, want: core.ErrDebridAddPaced},
+		{name: "not marked", want: core.ErrDebridAddPaced},
+		{name: "plugin viewer waiting", viewerWaiting: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			now := time.Unix(1_800_000_000, 0)
@@ -140,6 +151,9 @@ func TestRDCachedHintReachesTheAddPacer(t *testing.T) {
 			}
 			rel := core.Release{ID: "second", Name: "Movie.2024.2160p", Protocol: core.ProtocolTorrent, InfoHash: hashN(2), DebridCached: tc.cached}
 			ctx := core.WithDebridPlaybackDeadline(t.Context(), time.Now().Add(time.Minute))
+			if tc.viewerWaiting {
+				ctx = core.WithViewerWaitingForAdapterMedia(ctx)
+			}
 			_, err := svc.Acquire(ctx, rel)
 			if tc.want == nil && err != nil || tc.want != nil && !errors.Is(err, tc.want) {
 				t.Fatalf("second add: %v, want %v", err, tc.want)

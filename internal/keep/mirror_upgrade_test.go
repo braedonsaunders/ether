@@ -38,9 +38,6 @@ func TestReadyCountsNoWaitAsAFailure(t *testing.T) {
 func TestReadyWaitsForAnUpgrade(t *testing.T) {
 	ctx := t.Context()
 	ceilings := []map[string]int{{"vault": 25}}
-	for n := 21; n <= versionStep; n++ {
-		ceilings = append(ceilings, map[string]int{"keep": n})
-	}
 	for _, c := range ceilings {
 		t.Run(fmt.Sprint(c), func(t *testing.T) {
 			db := must(store.OpenMemory(store.WithMigrationCeiling(ctx, c)))

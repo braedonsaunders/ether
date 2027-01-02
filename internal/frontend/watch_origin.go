@@ -17,9 +17,9 @@ type WatchOrigin struct {
 	// StartOver identifies progress from an explicit start at the beginning.
 	StartOver           bool
 	HistoryTitle        *Title
-	AudioSource         AudioSource
 	Surface             Protocol
 	SessionID, ClientID string
+	App                 string // the list or sign-in whose player ClientID is
 	DeviceID            int64
 }
 type watchOriginKey struct{}

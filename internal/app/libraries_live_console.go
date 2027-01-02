@@ -227,6 +227,9 @@ func (c *librariesConsole) handleLivePlay(w http.ResponseWriter, r *http.Request
 			status = http.StatusNotFound
 		}
 		msg := frontend.LiveTVPlaybackMessage(detail.Code, detail.Stage, langs)
+		if detail.Code == frontend.ProviderBusyCode {
+			msg = detail.Message
+		}
 		if msg == "" {
 			msg = frontend.LiveTVChannelUnavailableMessage(langs)
 		}

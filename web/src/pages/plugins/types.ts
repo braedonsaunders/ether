@@ -59,10 +59,13 @@ export interface PluginHealth {
 export interface PluginGrants {
   viewers?: number[];
   folders?: string[];
+  livetvSources?: string[];
+  livetvIncludeAdult?: boolean;
   revoked?: string[];
   lan?: boolean;
   localHosts?: string[];
   operatorHosts?: string[];
+  copyReleases?: "wanted" | "allowed" | "declined";
 }
 
 export const TCP_OWNER_PERMISSION = "This plugin can connect to servers you list";
@@ -83,6 +86,7 @@ export interface DeclaredPermissions {
   };
   collections?: string;
   folders?: string;
+  livetv?: string;
   sources?: string;
   ai?: string;
   media?: string;
@@ -188,6 +192,7 @@ export interface PluginLiveEventSummary {
   competitors: PluginLiveEventCompetitor[];
   ranking?: PluginLiveEventRankRow[];
   venue?: string;
+  broadcasts?: { name: string; kind?: string; region?: string }[];
   watchCount: number;
   watch?: PluginLiveWatchTarget[];
 }
@@ -245,13 +250,13 @@ export interface PluginManifest {
     contributes?: {
       source?: { class?: string };
       frontendAdapters?: { uploadPaths?: { path: string; maxBytes: number }[] }[];
-      mediaKinds?: { key: string; label: string; library: { name: string } }[];
+      mediaKinds?: { key: string; label: string; library?: { name: string } }[];
       liveFeeds?: LiveFeedContribution[];
       screens?: ScreenContribution[];
       setup?: import("../libraries/api").SetupCopy & {
         steps: import("../libraries/api").SetupStepSpec[];
       };
-      events?: { subscribe?: string[] };
+      events?: { subscribe?: string[]; publish?: unknown[] };
       pages?: { key: string; label: string; route: string }[];
       slots?: { slot: string; key: string; label: string; route: string }[];
     };
@@ -299,6 +304,7 @@ export interface PluginDetail extends PluginSummary {
     grants: PluginGrants;
     needsViewers: boolean;
     needsFolders: boolean;
+    needsLiveTVSources?: boolean;
     needsOperatorHosts?: boolean;
   };
   blockedLocalHosts?: string[];
@@ -339,6 +345,7 @@ export interface InstallPreview {
   permissions: string[];
   needsViewers: boolean;
   needsFolders: boolean;
+  needsLiveTVSources?: boolean;
   needsOperatorHosts?: boolean;
   localHosts?: string[];
   pendingOperatorHosts?: string[];
@@ -679,7 +686,10 @@ export function buildGrantItems(detail: PluginDetail): GrantItem[] {
   if (d.viewers?.identity && d.viewers.identity !== "none") {
     items.push({
       key: "viewers.identity",
-      label: t("Sees who is watching (viewers you choose)"),
+      label:
+        d.viewers.identity === "all"
+          ? t("Sees who is watching (every viewer)")
+          : t("Sees who is watching (viewers you choose)"),
       revocable: true,
     });
   }
@@ -714,6 +724,13 @@ export function buildGrantItems(detail: PluginDetail): GrantItem[] {
       revocable: true,
     });
   }
+  if (d.livetv === "read") {
+    items.push({
+      key: "livetv",
+      label: t("Reads IPTV channels from sources you choose"),
+      revocable: true,
+    });
+  }
   if (d.sources === "acquire" || d.sources === "acquire+check") {
     items.push({
       key: "sources",
@@ -724,6 +741,15 @@ export function buildGrantItems(detail: PluginDetail): GrantItem[] {
     items.push({
       key: "sources",
       label: t("Searches your indexers for sources"),
+      revocable: true,
+    });
+  }
+  if (d.sources && d.sources !== "none") {
+    items.push({
+      key: "sources.copy",
+      label: t(
+        "Can copy a file offered by another source plugin into this plugin’s library cache.",
+      ),
       revocable: true,
     });
   }
@@ -769,13 +795,16 @@ export function buildGrantItems(detail: PluginDetail): GrantItem[] {
       revocable: true,
     });
   }
-  const hasEvents =
-    detail.capabilities?.includes("events") ||
-    Boolean(detail.manifest?.ether?.contributes?.events?.subscribe?.length);
+  const events = detail.manifest?.ether?.contributes?.events;
+  const hasEvents = detail.capabilities?.includes("events") || Boolean(events?.subscribe?.length);
   if (hasEvents) {
+    // One that only publishes is given none. Taking the row away stops both ways.
+    const publishesOnly = Boolean(events?.publish?.length) && !events?.subscribe?.length;
     items.push({
       key: "events",
-      label: t("Gets play and new-release events"),
+      label: publishesOnly
+        ? t("Publishes custom events to Flows")
+        : t("Gets play and new-release events"),
       revocable: true,
     });
   }
@@ -1200,6 +1229,7 @@ export function toFieldDef(
         ...common,
         kind: "select",
         search: raw.search,
+        wide: opts.some((option) => option.label?.length > 20),
         placeholder: raw.placeholder,
         options: opts,
         optionsFrom: raw.optionsFrom,

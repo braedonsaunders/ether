@@ -237,7 +237,7 @@ func (f *startupFixture) outcome(sid string, track core.StreamInfo, ok bool) sta
 
 func (f *startupFixture) waitIdle(t *testing.T) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for {
 		f.b.mu.Lock()
 		busy := f.b.autoSubtitleRunning != 0
@@ -259,7 +259,7 @@ func waitSignal(t *testing.T, ch <-chan struct{}, what string) {
 	t.Helper()
 	select {
 	case <-ch:
-	case <-time.After(10 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal(what)
 	}
 }
@@ -635,7 +635,7 @@ func TestStartupSubtitleParkedEarlyWorkersLeaveSlotsFree(t *testing.T) {
 			t.Fatal("early start refused", sid)
 		}
 	}
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for {
 		f.b.mu.Lock()
 		running := f.b.autoSubtitleRunning

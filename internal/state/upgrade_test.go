@@ -476,7 +476,7 @@ func openUpgradePostgres(t *testing.T, raw string) *sql.DB {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		cctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		cctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		_, _ = admin.Exec(cctx, `DROP SCHEMA IF EXISTS `+ident+` CASCADE`)
 		admin.Close(context.Background())

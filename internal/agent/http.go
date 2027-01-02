@@ -273,7 +273,10 @@ func (s *Service) handleApproval(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "Decision must be approved or rejected.")
 		return
 	}
-	appr, err := s.DecideApproval(r.Context(), consolePrincipal(r), r.PathValue("id"), body.Decision, strings.TrimSpace(body.Note))
+	// A tool may need to know where the owner pressed the button.
+	principal := consolePrincipal(r)
+	principal.Route = body.Context.Route
+	appr, err := s.DecideApproval(r.Context(), principal, r.PathValue("id"), body.Decision, strings.TrimSpace(body.Note))
 	if err != nil {
 		if strings.Contains(err.Error(), "not found") {
 			writeErr(w, http.StatusNotFound, "Approval not found.")

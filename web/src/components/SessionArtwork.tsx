@@ -19,7 +19,15 @@ export function SessionArtwork({
   posterTitle?: string;
 }) {
   if (!s.isLive)
-    return <Artwork src={poster} alt={s.title} title={posterTitle} className={className} />;
+    return (
+      <Artwork
+        src={poster}
+        alt={s.title}
+        title={posterTitle}
+        className={className}
+        mediaClass={s.mediaClass || (s.pluginItem ? "unknown" : undefined)}
+      />
+    );
   return (
     <LiveChannelArtwork
       key={s.channelId}

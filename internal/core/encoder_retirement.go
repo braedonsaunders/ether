@@ -6,6 +6,10 @@ import (
 )
 
 var ErrEncoderPending = errors.New("encoder retirement is pending")
+
+// ErrConvertedHere says that no other server is better placed to convert a
+// film than the one asking, which is the ordinary case and no failure.
+var ErrConvertedHere = errors.New("this server converts it")
 var ErrEncoderInputUnverified = errors.New("encoder input producer retirement is unverified")
 
 // EncoderRetirement covers one exact encoder session, including all its runs

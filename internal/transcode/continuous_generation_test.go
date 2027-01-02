@@ -111,6 +111,32 @@ func TestContinuousGenerationsKeepTheirInitAndOutliveTheEncoder(t *testing.T) {
 	}
 }
 
+// An app gets its header with its first segment: a start that lists the segment before
+// the header is there has nothing to play and would be given up.
+func TestContinuousFirstSegmentWaitsForItsHeader(t *testing.T) {
+	e := &continuousEncoder{continuousProcess: &continuousProcess{ctx: t.Context()}, dir: t.TempDir(), req: EncoderRequest{Source: RawFormat{Width: 320, Height: 180, FPSNum: 30, FPSDen: 1}, SegmentDuration: 2 * time.Second, LiveSource: true}}
+	index := newContinuousSegmentIndex(e)
+	e.index = index
+	store, err := newContinuousStore(e.dir, 8, index.kick)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.close()
+	e.store = store
+	index.setStart(time.Unix(1000, 0))
+	store.put(index.ts(0), []byte("media"))
+	store.put(index.mp4(0), []byte("media"))
+	index.refresh()
+	if listed := index.Since(-1, 9); len(listed) != 0 {
+		t.Fatalf("listed without a header: %+v", listed)
+	}
+	store.put(InitSegmentName, testInit("vide", 90000, 0, avc1Entry(1920, 1080, 0x64, 0, 0x28)))
+	index.refresh()
+	if listed := index.Since(-1, 9); len(listed) != 1 {
+		t.Fatalf("listed with its header: %+v", listed)
+	}
+}
+
 // Whichever half of a segment a stopped run finished, and whatever it uploads
 // afterwards, a listed segment is one run's pair with that run's tags.
 func TestContinuousRunsNeverShareASegment(t *testing.T) {
@@ -270,6 +296,7 @@ func TestContinuousOutputWithoutRewindKeepsItsFetchGrace(t *testing.T) {
 	defer store.close()
 	e.store = store
 	index.setStart(time.Unix(1000, 0))
+	store.put(InitSegmentName, testInit("vide", 90000, 0, avc1Entry(1920, 1080, 0x64, 0, 0x28)))
 	for n := int64(0); n < 60; n++ {
 		store.put(index.ts(n), []byte("media"))
 		store.put(index.mp4(n), []byte("media"))

@@ -427,6 +427,7 @@ func TestLocalFoldersClientsEndToEnd(t *testing.T) {
 	})
 
 	a, err := New(ctx, Options{
+		searchInMemory:    true,
 		DataDir:           dataDir,
 		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
 		FixtureMedia:      remoteMedia,

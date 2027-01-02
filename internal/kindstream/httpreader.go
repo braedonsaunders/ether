@@ -80,7 +80,7 @@ type httpReaderConfig struct {
 	MIME                  string
 	Client                *http.Client
 	CloseIdleConnections  func()
-	AllowHost             func(host string) bool
+	AllowHost             HostCheck
 	AuthorizeURL          func(context.Context, *url.URL) (context.Context, error)
 	Backoff               *HostBackoff
 }
@@ -104,7 +104,7 @@ type HTTPReaderAt struct {
 	client                *http.Client
 	closeIdleConnections  func()
 	closeOnce             sync.Once
-	allowHost             func(host string) bool
+	allowHost             HostCheck
 	authorizeURL          func(context.Context, *url.URL) (context.Context, error)
 	backoff               *HostBackoff
 
@@ -389,6 +389,9 @@ const (
 type httpResponsePlan struct {
 	size   int64 // size of the complete representation, or unknown for a download
 	length int64 // expected response body length, or unknown for a download
+	// overlong: the host states more than length; the body is not read to
+	// its end.
+	overlong bool
 }
 
 func (r *HTTPReaderAt) responseMode() httpResponseMode {
@@ -477,7 +480,10 @@ func planHTTPResponse(resp *http.Response, knownSize, start, end int64, mode htt
 		return httpResponsePlan{}, badRange
 	}
 	length := actualEnd - actualStart + 1
-	if length <= 0 || (resp.ContentLength >= 0 && resp.ContentLength != length) {
+	// A Content-Range is the proof of what the body holds. A host that states
+	// a longer Content-Length with it, such as the whole file's, is mistaken.
+	overlong := header != "" && resp.StatusCode == http.StatusPartialContent && resp.ContentLength > length
+	if length <= 0 || (resp.ContentLength >= 0 && resp.ContentLength != length && !overlong) {
 		return httpResponsePlan{}, badRange
 	}
 	// A bare 200 with an unknown suffix length cannot distinguish a seek
@@ -485,7 +491,7 @@ func planHTTPResponse(resp *http.Response, knownSize, start, end int64, mode htt
 	if header == "" && mode == suffixRangeResponse && resp.ContentLength < 0 {
 		return httpResponsePlan{}, badRange
 	}
-	return httpResponsePlan{size: size, length: length}, nil
+	return httpResponsePlan{size: size, length: length, overlong: overlong}, nil
 }
 
 func (plan httpResponsePlan) readRange(body io.Reader, p []byte, requireEOF bool) (int, error) {
@@ -496,7 +502,7 @@ func (plan httpResponsePlan) readRange(body io.Reader, p []byte, requireEOF bool
 		}
 		return n, err
 	}
-	if requireEOF && int64(n) == plan.length {
+	if requireEOF && !plan.overlong && int64(n) == plan.length {
 		var tail [1]byte
 		if _, err := io.ReadFull(body, tail[:]); err != io.EOF {
 			return 0, errors.New("kindstream: invalid range length")

@@ -14,6 +14,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/libraries"
 	"github.com/braedonsaunders/ether/internal/partids"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
@@ -152,7 +153,7 @@ func scanItemRowExtra(sc rowScanner, extra ...any) (core.KindItem, core.LibraryI
 	return it, core.LibraryID(libID), seq, nil
 }
 
-func (s *Service) queryItems(ctx context.Context, query string, args []any, hydrateArt bool) ([]core.KindItem, error) {
+func (s *Service) queryItems(ctx context.Context, query string, args []any, hydrateArt bool, extra ...any) ([]core.KindItem, error) {
 	rows, err := s.catalogueReader(ctx).QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -161,7 +162,7 @@ func (s *Service) queryItems(ctx context.Context, query string, args []any, hydr
 
 	var items []core.KindItem
 	for rows.Next() {
-		it, _, _, err := scanItemRow(rows)
+		it, _, _, err := scanItemRowExtra(rows, extra...)
 		if err != nil {
 			return nil, err
 		}
@@ -828,6 +829,24 @@ func (s *Service) LiveSearchItemsStored(ctx context.Context, pluginID, kindKey s
 func (s *Service) UpsertPinnedItems(ctx context.Context, pluginID, kindKey string, items []core.KindItem) (int, error) {
 	accepted, _, err := s.UpsertPinnedItemsWithAdded(ctx, pluginID, kindKey, items)
 	return accepted, err
+}
+
+func (s *Service) InsertImportedItems(ctx context.Context, plugin, kind string, items []core.KindItem) (int, error) {
+	ctx, unlock, err := s.lockKind(ctx, plugin, kind)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
+	missing := items[:0]
+	for _, it := range items {
+		if _, _, err := s.GetByExternal(ctx, plugin, kind, it.ID); errors.Is(err, core.ErrNotFound) {
+			missing = append(missing, it)
+		} else if err != nil {
+			return 0, err
+		}
+	}
+	stats, err := s.upsertItemsWithStatsLocked(ctx, plugin, kind, missing, s.now().Unix(), true, true, true, true)
+	return stats.Added, err
 }
 
 // UpsertPinnedItemsWithAdded writes items discovered on demand (live search or
@@ -2509,6 +2528,18 @@ func (s *Service) KindDelete(ctx context.Context, pluginID, kindKey string, exte
 	return s.DeleteItems(ctx, pluginID, kindKey, externalIDs)
 }
 
+// KindDeleteUntouched is KindDelete that leaves what a viewer has touched (touched.go),
+// and says which of externalIDs stay.
+func (s *Service) KindDeleteUntouched(ctx context.Context, pluginID, kindKey string, externalIDs []string) (kept []string, err error) {
+	ctx, unlock, err := s.lockKind(ctx, pluginID, kindKey)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	err = s.deleteItemsLocked(ctx, pluginID, kindKey, externalIDs, true, &kept)
+	return kept, err
+}
+
 // DeleteItems deletes the named externalIDs (and any descendant items) from
 // (pluginID, kindKey), maintaining tallies, FTS, matches and resolutions.
 func (s *Service) DeleteItems(ctx context.Context, pluginID, kindKey string, externalIDs []string) error {
@@ -2517,10 +2548,12 @@ func (s *Service) DeleteItems(ctx context.Context, pluginID, kindKey string, ext
 		return err
 	}
 	defer unlock()
-	return s.deleteItemsLocked(ctx, pluginID, kindKey, externalIDs, true)
+	return s.deleteItemsLocked(ctx, pluginID, kindKey, externalIDs, true, nil)
 }
 
-func (s *Service) deleteItemsLocked(ctx context.Context, pluginID, kindKey string, externalIDs []string, bumpGen bool) error {
+// deleteItemsLocked leaves what a viewer has touched when kept is there, for which of
+// externalIDs stay.
+func (s *Service) deleteItemsLocked(ctx context.Context, pluginID, kindKey string, externalIDs []string, bumpGen bool, kept *[]string) error {
 	kind, err := s.GetKind(ctx, pluginID, kindKey)
 	if err != nil {
 		return err
@@ -2551,6 +2584,20 @@ func (s *Service) deleteItemsLocked(ctx context.Context, pluginID, kindKey strin
 		return err
 	}
 
+	if kept != nil {
+		if err := s.keepTouched(ctx, targets); err != nil {
+			return err
+		}
+		stay := refs[:0:0]
+		for _, ref := range refs {
+			if t, ok := targets[ref]; ok && t.kept {
+				*kept = append(*kept, ref.External())
+				stay = append(stay, ref)
+			}
+		}
+		refs = slices.DeleteFunc(refs, func(ref core.ItemRef) bool { return slices.Contains(stay, ref) })
+		maps.DeleteFunc(targets, func(_ core.ItemRef, t deleteTarget) bool { return t.kept })
+	}
 	ordered := orderDeleteTargets(targets, levelCount)
 
 	// Keep the state update in the last successful transaction, including
@@ -2637,6 +2684,7 @@ type deleteTarget struct {
 	level     string
 	parentRef core.ItemRef
 	recording string
+	kept      bool // for a viewer (keepTouched)
 }
 
 func refsFromDeleteTargets(targets []deleteTarget) []core.ItemRef {
@@ -3094,6 +3142,17 @@ func (s *Service) GetByRef(ctx context.Context, ref core.ItemRef) (core.KindItem
 	return s.getOne(ctx, `SELECT `+itemCols+` FROM plugin_items WHERE item_ref = ?`, string(ref))
 }
 
+// ActivityItem reads the ticket's item and display metadata in the same lookup.
+func (s *Service) ActivityItem(ctx context.Context, ref core.ItemRef) (core.KindItem, core.MediaClass, string, error) {
+	var decl, name string
+	item, _, err := s.getOne(ctx, `SELECT `+prefixedItemCols("i.")+`,COALESCE(k.decl,''),COALESCE(app.name,'')
+		FROM plugin_items i
+		LEFT JOIN plugin_kinds k ON k.plugin_id=i.plugin_id AND k.kind_key=i.kind_key
+		LEFT JOIN plugins_installed app ON app.id=i.plugin_id
+		WHERE i.item_ref=?`, string(ref), &decl, &name)
+	return item, libraries.StoredLevelClass(item.Level, decl), name, err
+}
+
 // GetByKey returns one stored KindItem and its LibraryID by its PluginKey RatingKey.
 func (s *Service) GetByKey(ctx context.Context, key core.RatingKey) (core.KindItem, core.LibraryID, error) {
 	seq := key.PluginSeq()
@@ -3108,8 +3167,8 @@ func (s *Service) GetByExternal(ctx context.Context, pluginID, kindKey, external
 	return s.GetByRef(ctx, core.NewItemRef(pluginID, kindKey, externalID))
 }
 
-func (s *Service) getOne(ctx context.Context, query string, arg any) (core.KindItem, core.LibraryID, error) {
-	it, libID, _, err := scanItemRow(s.db.QueryRowContext(ctx, query, arg))
+func (s *Service) getOne(ctx context.Context, query string, arg any, extra ...any) (core.KindItem, core.LibraryID, error) {
+	it, libID, _, err := scanItemRowExtra(s.db.QueryRowContext(ctx, query, arg), extra...)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return core.KindItem{}, 0, core.ErrNotFound
@@ -3159,8 +3218,27 @@ func (s *Service) PluginItemCount(ctx context.Context, pluginID string) (int, er
 }
 
 func (s *Service) LibraryTally(ctx context.Context, libraryID core.LibraryID) (map[string]int, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT level, n FROM plugin_item_tally WHERE library_id = ?`, int64(libraryID))
+	return s.ListedTally(ctx, libraryID, nil)
+}
+func (s *Service) ListedTally(ctx context.Context, libraryID core.LibraryID, stored map[string]int) (map[string]int, error) {
+	if own, err := s.own(ctx, libraryID); err != nil {
+		return nil, err
+	} else if !own {
+		if stored != nil {
+			return stored, nil
+		}
+		return s.StoredTally(ctx, libraryID)
+	}
+	query, args, err := s.groupKept(ctx, BrowseQuery{LibraryID: libraryID, AnyLevel: true}, "", nil)
+	if err != nil {
+		return nil, err
+	}
+	return readLevels(s.catalogueReader(ctx).QueryContext(ctx, query, args...))
+}
+func (s *Service) StoredTally(ctx context.Context, libraryID core.LibraryID) (map[string]int, error) {
+	return readLevels(s.catalogueReader(ctx).QueryContext(ctx, `SELECT level, n FROM plugin_item_tally WHERE library_id = ?`, int64(libraryID)))
+}
+func readLevels(rows *sql.Rows, err error) (map[string]int, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -3584,23 +3662,42 @@ ON CONFLICT(item_ref) DO UPDATE SET
 // SaveNegativeResolution caches a not_available resolution result for 60s so
 // a dead kind cannot stampede the plugin (spec §4.4).
 func (s *Service) SaveNegativeResolution(ctx context.Context, ref core.ItemRef) error {
-	return s.SaveNegativePartResolution(ctx, ref, nil)
+	return s.SaveNegativePartResolution(ctx, ref, nil, "")
+}
+
+// negativeSource is what a negative resolution keeps in place of a source: the reason
+// its plugin gave for viewers.
+func negativeSource(reason string) string {
+	if reason == "" {
+		return "{}"
+	}
+	raw, _ := json.Marshal(core.PluginNotAvailableError{Message: reason})
+	return string(raw)
+}
+
+// negativeError is ErrNotAvailable with the reason negativeSource kept.
+func negativeError(source string) error {
+	var reason core.PluginNotAvailableError
+	if json.Unmarshal([]byte(source), &reason) == nil && reason.Message != "" {
+		return &reason
+	}
+	return core.ErrNotAvailable
 }
 
 // SaveNegativePartResolution caches a not_available resolution result for ref
 // and optional partIdx for 60s (spec §4.4, #576).
-func (s *Service) SaveNegativePartResolution(ctx context.Context, ref core.ItemRef, partIdx *int) error {
+func (s *Service) SaveNegativePartResolution(ctx context.Context, ref core.ItemRef, partIdx *int, reason string) error {
 	exp := s.now().Add(ResolutionNegativeCacheTTL).Unix()
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO plugin_resolutions(item_ref, pattern, source, candidates, negative, expires_at)
-VALUES(?, '', '{}', '', 1, ?)
+VALUES(?, '', ?, '', 1, ?)
 ON CONFLICT(item_ref) DO UPDATE SET
 	pattern    = '',
-	source     = '{}',
+	source     = excluded.source,
 	candidates = '',
 	negative   = 1,
 	expires_at = excluded.expires_at`,
-		resolutionStorageKey(ref, partIdx), exp)
+		resolutionStorageKey(ref, partIdx), negativeSource(reason), exp)
 	return err
 }
 
@@ -3610,19 +3707,19 @@ const firstTrackMiss = 2
 
 // SaveTrackPartMiss grants one immediate retry per track part before backoff.
 // A Play that asked again during the backoff and found nothing starts it anew.
-func (s *Service) SaveTrackPartMiss(ctx context.Context, ref core.ItemRef, partIdx *int) error {
+func (s *Service) SaveTrackPartMiss(ctx context.Context, ref core.ItemRef, partIdx *int, reason string) error {
 	now := s.now()
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO plugin_resolutions(item_ref, pattern, source, candidates, negative, expires_at)
-VALUES(?, '', '{}', '', ?, ?)
+VALUES(?, '', ?, '', ?, ?)
 ON CONFLICT(item_ref) DO UPDATE SET
 	pattern = '',
-	source = '{}',
+	source = excluded.source,
 	candidates = '',
 	negative = CASE WHEN plugin_resolutions.negative != 0 AND plugin_resolutions.expires_at > ? THEN 1 ELSE excluded.negative END,
 	expires_at = excluded.expires_at
 WHERE plugin_resolutions.negative != 1 OR plugin_resolutions.expires_at <= ?`,
-		resolutionStorageKey(ref, partIdx), firstTrackMiss, now.Add(ResolutionNegativeCacheTTL).Unix(),
+		resolutionStorageKey(ref, partIdx), negativeSource(reason), firstTrackMiss, now.Add(ResolutionNegativeCacheTTL).Unix(),
 		now.Unix(), now.Add(ResolutionNegativeCacheTTL-resolutionNegativePlayHold).Unix())
 	return err
 }
@@ -3843,12 +3940,13 @@ func (s *Service) partCandidates(ctx context.Context, ref core.ItemRef, partIdx 
 	nowUnix := s.now().Unix()
 	var (
 		candidatesJSON string
+		sourceJSON     string
 		negative       int
 		expiresAt      int64
 	)
 	err := s.db.QueryRowContext(ctx,
-		`SELECT candidates, negative, expires_at FROM plugin_resolutions WHERE item_ref = ?`,
-		resolutionStorageKey(ref, partIdx)).Scan(&candidatesJSON, &negative, &expiresAt)
+		`SELECT candidates, source, negative, expires_at FROM plugin_resolutions WHERE item_ref = ?`,
+		resolutionStorageKey(ref, partIdx)).Scan(&candidatesJSON, &sourceJSON, &negative, &expiresAt)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, false, nil
@@ -3860,7 +3958,7 @@ func (s *Service) partCandidates(ctx context.Context, ref core.ItemRef, partIdx 
 		return nil, false, nil
 	}
 	if negative != 0 {
-		return nil, true, core.ErrNotAvailable
+		return nil, true, negativeError(sourceJSON)
 	}
 	if candidatesJSON == "" {
 		return nil, false, nil
@@ -3916,7 +4014,7 @@ func (s *Service) partResolution(ctx context.Context, ref core.ItemRef, partIdx 
 		return core.PlayableSource{}, false, false, nil
 	}
 	if negative != 0 {
-		return core.PlayableSource{}, true, false, core.ErrNotAvailable
+		return core.PlayableSource{}, true, false, negativeError(sourceJSON)
 	}
 	if pattern == "" || sourceJSON == "" || sourceJSON == "{}" {
 		return core.PlayableSource{}, false, false, nil

@@ -48,6 +48,9 @@ func (i *instance) serveHLSPlaylist(w http.ResponseWriter, r *http.Request, rewr
 	}
 	playlist := &sessionPlaylistResponse{ResponseWriter: w, status: http.StatusOK}
 	i.host.Sessions.ServeMedia(playlist, r)
+	if playlist.relayed {
+		return
+	}
 	if playlist.status == http.StatusOK {
 		if r.Method == http.MethodHead && strings.Contains(strings.ToLower(w.Header().Get("Content-Type")), "mpegurl") {
 			// The original length doesn't describe the rewritten GET body.
@@ -98,10 +101,13 @@ type sessionPlaylistResponse struct {
 	body        bytes.Buffer
 	status      int
 	wroteHeader bool
+	relayed     bool // another server's answer, which goes out as it comes
 }
 
+func (w *sessionPlaylistResponse) Relayed() { w.relayed = true }
+
 func (w *sessionPlaylistResponse) WriteHeader(status int) {
-	if status < 200 && status != http.StatusSwitchingProtocols {
+	if w.relayed || status < 200 && status != http.StatusSwitchingProtocols {
 		w.ResponseWriter.WriteHeader(status)
 		return
 	}
@@ -112,8 +118,20 @@ func (w *sessionPlaylistResponse) WriteHeader(status int) {
 }
 
 func (w *sessionPlaylistResponse) Write(p []byte) (int, error) {
+	if w.relayed {
+		return w.ResponseWriter.Write(p)
+	}
 	w.WriteHeader(http.StatusOK)
 	return w.body.Write(p)
+}
+
+// FlushError keeps a flush from sending the headers of an answer that is still
+// held back, before its length is known.
+func (w *sessionPlaylistResponse) FlushError() error {
+	if !w.relayed {
+		return nil
+	}
+	return http.NewResponseController(w.ResponseWriter).Flush()
 }
 
 func (w *sessionPlaylistResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }

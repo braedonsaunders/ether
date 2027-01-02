@@ -19,6 +19,7 @@ func CloneMediaInfo(info MediaInfo) MediaInfo {
 	info.Streams = slices.Clone(info.Streams)
 	info.Chapters = slices.Clone(info.Chapters)
 	info.Keyframes = slices.Clone(info.Keyframes)
+	info.KeyframeTimes = slices.Clone(info.KeyframeTimes)
 	if info.CopyTimeline != nil {
 		p := *info.CopyTimeline
 		info.CopyTimeline = &p

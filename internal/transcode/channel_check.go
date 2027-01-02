@@ -43,8 +43,6 @@ type ChannelTier struct {
 type ChannelCapability struct {
 	Tiers []ChannelTier `json:"tiers"`
 	Cores float64       `json:"cores"` // processor allowance it was measured with
-	// Sessions is the measured NVENC session limit when one was checked.
-	Sessions int `json:"sessions,omitempty"`
 	// Checked is the full identity of the check, which includes the Ether
 	// release. Another one asks for a new check; the result stays usable.
 	Checked string `json:"checked"`
@@ -112,6 +110,7 @@ type channelCheck struct {
 	measure  func(context.Context) (ChannelCapability, error) // replaces the pipeline in tests
 	path     string                                           // of the stored result, set before the check starts
 	plays    startingPlays
+	pressed  bool // the owner's Re-test runs, the only one beside viewers; the loop's own
 }
 
 // startingPlays keeps the check away from every film that is about to start,
@@ -311,19 +310,23 @@ func (m *Manager) channelCheckLoop(ctx context.Context, path string) {
 		id := m.channelIdentity()
 		if id.epoch != epoch {
 			epoch, retest, repeats = id.epoch, true, 0
+			m.channelCheck.pressed = true
 		}
 		if !again.IsZero() && time.Now().After(again) {
 			again, retest = time.Time{}, true
 		}
 		if id.hardware != "" && (id != settled || retest) {
 			settled = id
+			before := m.channelCheck.result.Load()
 			if m.settleChannelCheck(ctx, path, id, retest) {
-				retest = false
+				unanswered := retest && m.channelCheck.result.Load() == before
+				retest, m.channelCheck.pressed = false, false
 				if held := channelCheckHeld(path, id); held > 0 {
 					again = time.Now().Add(held)
-				} else if c, _ := m.ChannelCapability(); m.channelVerdict() == ChannelInDoubt || !c.UHDChecked() {
+				} else if c, _ := m.ChannelCapability(); unanswered || m.channelVerdict() == ChannelInDoubt || !c.UHDChecked() {
 					// Something disturbed the check. Try later rather than keep an
-					// answer that cannot be right, or none about 4K.
+					// answer that cannot be right, none about 4K, or the old one after
+					// a Re-test.
 					again = time.Now().Add(min(channelRecheckAfter<<min(repeats, 6), channelRecheckMost))
 					repeats++
 				}
@@ -347,8 +350,7 @@ func (m *Manager) settleChannelCheck(ctx context.Context, path string, id channe
 	usable := err == nil && !retest && storedKey == key && len(stored.Tiers) > 0 && stored.Cores <= hoststat.CPUAllowance().Cores*1.05
 	if usable && m.channelIdentity().hardware == id.hardware {
 		m.channelCheck.result.Store(&verifiedCapability{id.hardware, stored})
-		tier, _ := stored.Tier("h264", 1080)
-		if stored.Checked == id.check && !outgrown(stored) && stored.UHD == uhdCheckVersion && (tier.Backend != AccelNVENC || stored.Sessions > 0) {
+		if stored.Checked == id.check && !outgrown(stored) && stored.UHD == uhdCheckVersion {
 			return true
 		}
 	}
@@ -383,7 +385,7 @@ func (m *Manager) settleChannelCheck(ctx context.Context, path string, id channe
 		return false
 	}
 	if errors.Is(err, errUHDUndecided) {
-		m.log.Info("4K channels stay unchecked for now; the server was busy each time, and the check is repeated later", "err", err)
+		m.log.Info("4K channels stay unchecked for now; the server was busy, and the check is repeated later", "err", err)
 		return true
 	}
 	if err != nil {
@@ -408,7 +410,9 @@ var errChannelHardwareChanged = errors.New("the graphics hardware or its setting
 var errUHDUndecided = errors.New("no fair 4K measurement")
 
 const (
-	uhdTries = 6 // on a busy server, before 4K waits for a later check
+	// channelBusyPatience is how long a check waits while other programs hold the
+	// processor. Then it tries once beside them.
+	channelBusyPatience = time.Hour
 	// channelCheckWait looks again soon, so a finished upgrade or play is noticed.
 	channelCheckWait = 30 * time.Second
 )
@@ -447,83 +451,64 @@ func (m *Manager) busyForCheck() bool {
 }
 
 // measureChannels returns a result that counts. If only 4K was disturbed, it hands
-// the smaller pictures to partial, for use now, and measures again. After a
-// minute without a quiet moment it measures beside the viewers, carefully. A pass
-// counts then, too. A poor result does not, and the next try comes later.
+// the smaller pictures to partial, for use now. It tries once, and the caller again
+// later. Only the owner's Re-test measures beside viewers, after a minute without a
+// quiet moment. A pass counts then, too, and a poor result does not.
 func (m *Manager) measureChannels(ctx context.Context, unchanged func() bool, partial func(ChannelCapability)) (ChannelCapability, error) {
-	beside, besideTries := time.Now().Add(quietPatience), 0
-	for attempt, undecided := 0, 0; ; {
+	for begin := time.Now(); ; {
 		if !unchanged() {
 			return ChannelCapability{}, errChannelHardwareChanged
 		}
-		run, finish := vaapiCalibration.waitIdleFor(yieldToStarts(waitQuietUntil(ctx, beside)), false)
+		// Ask again soon, also while somebody watches: the owner may want a Re-test.
+		run, finish := vaapiCalibration.waitIdleFor(yieldToStarts(waitQuietUntil(ctx, time.Now().Add(channelCheckWait))), false)
 		if run == nil {
 			return ChannelCapability{}, ctx.Err()
 		}
-		var result ChannelCapability
-		err := errors.New("the server is busy")
 		blocked := m.channelCheckBlocker()
+		if blocked == "" && besideViewers(run) {
+			blocked = "video is being converted"
+		}
+		busy := blocked != "" || m.busyForCheck()
 		turn, endTurn := m.channelCheck.plays.turn(run)
-		if turn == nil {
-			// It asks again soon; only a check that ran moves the next one on.
+		switch {
+		case turn == nil:
 			blocked, endTurn = "a film starts", func() bool { return true }
-		} else if blocked != "" && besideViewers(run) && m.channelCheckAllowed() {
+		case blocked != "" && m.channelCheck.pressed && time.Since(begin) >= quietPatience && m.channelCheckAllowed():
 			blocked = ""
-			beside = time.Now().Add(min(channelRecheckAfter<<min(besideTries, 6), channelRecheckMost))
-			besideTries++
-			m.log.Info("checking the channel speed beside viewers; the server did not become quiet")
+		case blocked == "" && busy && !m.channelCheck.pressed && time.Since(begin) < channelBusyPatience:
+			blocked = "other programs keep the processor busy"
 		}
 		if blocked != "" {
-			m.log.Debug("channel check waits", "reason", blocked, "attempt", attempt+1)
-		} else {
-			attempt++
-			m.channelCheck.runs.Add(1)
-			busy := m.busyForCheck()
-			result, err = m.measureOnce(turn)
-			// The check itself loads the server, so only what began beside it counts.
-			busy = busy || m.channelCheckBlocker() != ""
-			if err == nil && busy {
-				if verdict, speed := result.Judge("h264", 1080); verdict != ChannelFast {
-					err = fmt.Errorf("%.1fx at 1080p while other programs kept the processor busy", speed)
-				} else if result.uhdDoubt != "" {
-					undecided++
-					err = fmt.Errorf("%w: %s while the server was busy", errUHDUndecided, result.uhdDoubt)
-				}
-				if err != nil {
-					m.log.Info("channel check will be repeated", "reason", err)
-				}
+			endTurn()
+			finish()
+			m.log.Debug("channel check waits", "reason", blocked)
+			select {
+			case <-ctx.Done():
+				return ChannelCapability{}, ctx.Err()
+			case <-time.After(channelCheckWait):
 			}
+			continue
 		}
+		m.channelCheck.runs.Add(1)
+		result, err := m.measureOnce(turn)
+		// The check itself loads the server, so only what began beside it counts.
+		busy = busy || m.channelCheckBlocker() != ""
 		undisturbed := endTurn()
 		undisturbed = finish() && undisturbed
-		if !undisturbed && besideViewers(run) {
-			beside, besideTries = time.Now().Add(quietPatience), max(0, besideTries-1) // a film started
-		}
-		if !unchanged() {
-			return ChannelCapability{}, errChannelHardwareChanged
-		}
-		if err == nil && undisturbed {
-			return result, nil
-		}
-		if undisturbed && errors.Is(err, errUHDUndecided) {
-			if undecided == 1 {
-				partial(result)
-			}
-			if undecided >= uhdTries {
-				return ChannelCapability{}, err
-			}
-		} else if undisturbed && blocked == "" && attempt >= 4 && m.channelCheckBlocker() == "" && !m.busyForCheck() {
-			return ChannelCapability{}, err
-		}
-		wait := channelCheckWait
-		if blocked == "" {
-			wait = min(channelCheckWait<<min(max(attempt-1, 0), 5), 10*time.Minute)
-		}
-		select {
-		case <-ctx.Done():
+		switch verdict, speed := result.Judge("h264", 1080); {
+		case ctx.Err() != nil:
 			return ChannelCapability{}, ctx.Err()
-		case <-time.After(wait):
+		case !unchanged():
+			return ChannelCapability{}, errChannelHardwareChanged
+		case !undisturbed:
+			return ChannelCapability{}, errors.New("a film started")
+		case err == nil && busy && verdict != ChannelFast:
+			return ChannelCapability{}, fmt.Errorf("%.1fx at 1080p while the server was busy", speed)
+		case err == nil && busy && result.uhdDoubt != "":
+			partial(result)
+			return ChannelCapability{}, fmt.Errorf("%w: %s while the server was busy", errUHDUndecided, result.uhdDoubt)
 		}
+		return result, err
 	}
 }
 
@@ -558,7 +543,6 @@ func (m *Manager) measureChannelsOnce(ctx context.Context) (ChannelCapability, e
 		}
 		result.Tiers = append(result.Tiers, tier)
 	}
-	result.Sessions = m.measureEncoderSessions(ctx, result.Tiers[len(result.Tiers)-1].Backend)
 	tier, err := m.measureUHD(ctx, dir, result)
 	switch {
 	case err == nil:
@@ -588,7 +572,7 @@ const (
 
 // UHDChannelMemory reports room for a 4K channel's raw pictures under the memory
 // limit in force now, which may be lower than when the check ran.
-func (m *Manager) UHDChannelMemory() bool { return hoststat.OptionalMemoryLimit() >= uhdMemory }
+func (m *Manager) UHDChannelMemory() bool { return hoststat.PlanningMemoryLimit() >= uhdMemory }
 
 // errNoUHD marks a limit that a quieter server would not change.
 var errNoUHD = errors.New("4K is not tried")

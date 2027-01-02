@@ -8,6 +8,8 @@
  * of its height. Field names mirror internal/overlays/design_layers.go.
  */
 
+import { t } from "../../i18n";
+
 export type ArtFrame = {
   zoom?: number;
   shiftX?: number;
@@ -47,15 +49,18 @@ export type LogoBox = {
  * poster height, except lineHeight, which is a multiplier of the text size. */
 export type TitleText = {
   font?: string;
+  genreFont?: boolean;
   uppercase?: boolean;
   maxLines?: number;
   size?: number;
   lineHeight?: number;
   bottom?: number;
   shadow?: number;
+  /** Tallest the whole title may be; it then stands where a logo would. */
+  height?: number;
 };
 
-export const TITLE_TEXT_DEFAULT: Required<TitleText> = {
+export const TITLE_TEXT_DEFAULT: Required<Omit<TitleText, "height" | "genreFont">> = {
   font: "bebasneue",
   uppercase: true,
   maxLines: 2,
@@ -222,7 +227,68 @@ export type DesignLayers = {
   tint?: Record<string, unknown>;
   marks?: Record<string, unknown>;
   artGain?: number;
+  /** What the ribbon picks from when its trigger is automatic, in order. */
+  facts?: string[];
+  /** Complete imported highlight order. */
+  labels?: string[];
 };
+
+/** The default order in Ether’s own designs (highlightFacts). */
+export const HIGHLIGHT_FACTS = [
+  "award",
+  "nominee",
+  "trending",
+  "new_release",
+  "new_season",
+  "new_episode",
+  "leaving",
+  "maker",
+  "network",
+  "status",
+];
+
+export function highlightFactNames(): Record<string, string> {
+  return {
+    award: t("Award"),
+    picture_win: t("Award"),
+    globe_win: t("Award"),
+    nominee: t("Nominee"),
+    trending: t("Trending today"),
+    new_release: t("New Release"),
+    new_season: t("New season"),
+    new_episode: t("New Episode"),
+    leaving: t("Leaving soon"),
+    maker: t("Director"),
+    known_maker: t("Director"),
+    network: t("Network"),
+    status: t("Status"),
+    trending_broad: t("Trending today (41–100)"),
+    metacritic: t("Critics’ Pick"),
+    studio: t("Studio"),
+    known_cast: t("Cast"),
+    foreign: t("Foreign Language"),
+    anime_foreign: t("Foreign Language"),
+    true_story: t("True Story"),
+    cult: t("Cult Classic"),
+    short_film: t("Short Film"),
+    mini_series: t("Miniseries"),
+    binge_ready: t("Binge Ready"),
+    season_finale: t("Season Finale"),
+    cinema: t("In Cinemas"),
+    streaming: t("Streaming"),
+    physical: t("On Disc"),
+    production: t("In production"),
+    recent_film: t("New Release"),
+    just_added: t("Just Added"),
+    season_start: t("New season"),
+    returning: t("Returning"),
+    airing: t("Airing"),
+    renewed: t("Renewed"),
+    premiere: t("Premiere"),
+    cancelled: t("Canceled"),
+    ended: t("Ended"),
+  };
+}
 
 export type DesignFont = { id: string; label: string; licence?: string };
 
@@ -290,18 +356,20 @@ function normalizeLogo(v: unknown): LogoBox | undefined {
   return out;
 }
 
-function normalizeTitleText(v: unknown): Required<TitleText> | undefined {
+function normalizeTitleText(v: unknown): TitleText | undefined {
   if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
   const o = v as TitleText;
   const d = TITLE_TEXT_DEFAULT;
   return {
     font: (typeof o.font === "string" && o.font.trim()) || d.font,
+    ...(o.genreFont === true ? { genreFont: true } : {}),
     uppercase: typeof o.uppercase === "boolean" ? o.uppercase : d.uppercase,
     maxLines: Math.round(num(o.maxLines, ...TITLE_TEXT_LIMITS.maxLines, d.maxLines)),
     size: num(o.size, ...TITLE_TEXT_LIMITS.size, d.size),
     lineHeight: num(o.lineHeight, ...TITLE_TEXT_LIMITS.lineHeight, d.lineHeight),
     bottom: num(o.bottom, ...TITLE_TEXT_LIMITS.bottom, d.bottom),
     shadow: num(o.shadow, ...TITLE_TEXT_LIMITS.shadow, d.shadow),
+    ...(o.height ? { height: num(o.height, 0, 0.5, 0) } : {}),
   };
 }
 
@@ -466,6 +534,8 @@ export function normalizeDesignLayers(v: unknown): DesignLayers | undefined {
       out[key] = structuredClone(section);
     }
   }
+  if (Array.isArray(o.facts) && o.facts.length) out.facts = [...o.facts];
+  if (Array.isArray(o.labels) && o.labels.length) out.labels = [...o.labels];
   if (typeof o.artGain === "number" && o.artGain > 0) out.artGain = num(o.artGain, 0.5, 1, 1);
   return Object.keys(out).length ? out : undefined;
 }

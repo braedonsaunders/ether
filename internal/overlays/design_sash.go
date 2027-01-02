@@ -41,15 +41,33 @@ type SashColors struct {
 
 const sashDefaultText = "#e1e1e1"
 
-// Sash tones: "alert" for timely lifecycle news, "prestige" for acclaim,
-// "info" for everything else.
+// Sash tones: "alert" for timely lifecycle news, "prestige" for acclaim and
+// for who made it, "win" and "nominee" for awards, "trending" for a place in
+// the charts, "info" for everything else.
 var sashTones = map[string]SashColors{
 	"alert":    {Hi: "#c83737", Lo: "#911919", Border: "#f06464"},
 	"info":     {Hi: "#3cbeb4", Lo: "#1e8278", Border: "#64dcd2"},
 	"prestige": {Hi: "#a064e6", Lo: "#6437a0", Border: "#be8cff"},
+	"win":      {Hi: "#daaf55", Lo: "#9e8223", Border: "#d4af37"},
+	"nominee":  {Hi: "#aba6b4", Lo: "#6f6f78", Border: "#c0c1c9"},
+	"trending": {Hi: "#5f9beb", Lo: "#3271c2", Border: "#a0dcff"},
 }
 
-func sashTone(label string) string {
+func sashTone(label, fact string) string {
+	switch fact {
+	case factAward, factPictureWin, factGlobeWin:
+		return "win"
+	case factNominee:
+		return "nominee"
+	case factTrending, factTrendingBroad:
+		return "trending"
+	case factMaker, factKnownMaker, factKnownCast, factNetwork, factMetacritic, factStudio, factCult:
+		return "prestige"
+	case factRelease, factNewSeason, factNewEpisode, factLeaving, factStatus,
+		factRecentFilm, factJustAdded, factSeasonStart, factSeasonFinale, factReturning, factAiring,
+		factRenewed, factPremiere, factCancelled, factEnded, factCinema, factProduction:
+		return "alert"
+	}
 	switch strings.ToLower(strings.TrimSpace(label)) {
 	case "new season", "new episode", "returning", "ended", "canceled", "cancelled", "in production", "leaving", "last chance":
 		return "alert"
@@ -199,7 +217,7 @@ func premul(c color.NRGBA, alpha float64) [4]float64 {
 }
 
 // paintSash draws the exact sash with label at the poster's top corner.
-func (s *Service) paintSash(dst *image.RGBA, l *DesignLayers, art *artColors, label string) error {
+func (s *Service) paintSash(dst *image.RGBA, l *DesignLayers, art *artColors, label, fact string) error {
 	v := l.Sash
 	b := dst.Bounds()
 	w, h := b.Dx(), b.Dy()
@@ -207,7 +225,7 @@ func (s *Service) paintSash(dst *image.RGBA, l *DesignLayers, art *artColors, la
 	g := layoutSash(w, h, v)
 	cv := newPremulCanvas(g.canvas)
 
-	colors := sashTones[sashTone(label)]
+	colors := sashTones[sashTone(label, fact)]
 	if v.Fill == "custom" && v.Colors != nil {
 		colors = *v.Colors
 	}

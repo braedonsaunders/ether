@@ -590,6 +590,8 @@ function LiveWorkspace({
   const [installing, setInstalling] = useState<InstallPreview | null>(null);
   const [grantViewers, setGrantViewers] = useState<number[]>([]);
   const [grantFolders, setGrantFolders] = useState<string[]>([]);
+  const [grantLiveTVSources, setGrantLiveTVSources] = useState<string[]>([]);
+  const [grantLiveTVIncludeAdult, setGrantLiveTVIncludeAdult] = useState(false);
   const [grantOperatorHosts, setGrantOperatorHosts] = useState<string[]>([]);
   const [installBusy, setInstallBusy] = useState(false);
   const [installError, setInstallError] = useState("");
@@ -599,6 +601,8 @@ function LiveWorkspace({
     setInstallError("");
     setGrantViewers([]);
     setGrantFolders([]);
+    setGrantLiveTVSources([]);
+    setGrantLiveTVIncludeAdult(false);
     setGrantOperatorHosts([]);
     try {
       const r = await apiFetch<{ preview: InstallPreview }>(
@@ -625,6 +629,10 @@ function LiveWorkspace({
             grants: {
               viewers: grantViewers,
               folders: grantFolders,
+              livetvSources: installing.needsLiveTVSources ? grantLiveTVSources : undefined,
+              livetvIncludeAdult: installing.needsLiveTVSources
+                ? grantLiveTVIncludeAdult
+                : undefined,
               operatorHosts: installing.needsOperatorHosts ? grantOperatorHosts : undefined,
             },
             acceptAddedPermissions: true,
@@ -1059,11 +1067,16 @@ function LiveWorkspace({
               verified={installing.verified}
               needsViewers={installing.needsViewers}
               needsFolders={installing.needsFolders}
+              needsLiveTVSources={installing.needsLiveTVSources}
               needsOperatorHosts={installing.needsOperatorHosts}
               viewers={grantViewers}
               onChangeViewers={setGrantViewers}
               folders={grantFolders}
               onChangeFolders={setGrantFolders}
+              liveTVSources={grantLiveTVSources}
+              onChangeLiveTVSources={setGrantLiveTVSources}
+              liveTVIncludeAdult={grantLiveTVIncludeAdult}
+              onChangeLiveTVIncludeAdult={setGrantLiveTVIncludeAdult}
               operatorHosts={grantOperatorHosts}
               pendingOperatorHosts={installing.pendingOperatorHosts}
               onChangeOperatorHosts={setGrantOperatorHosts}

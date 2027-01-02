@@ -66,6 +66,58 @@ func TestPickedSlotSkipsHiddenViewerHub(t *testing.T) {
 	}
 }
 
+// Plex builds Home per library, so home.top10 arrives there as movie.top10 or
+// tv.top10. The owner's and the viewer's choices hold for it all the same.
+func TestHomeChoicesHoldForLibraryHubs(t *testing.T) {
+	hide := core.PageVariant{Viewer: 1, Rows: []core.RowOverride{{Hub: "home.top10", Placement: &core.RowPlacement{Mode: core.PlacementHide}}}}
+	move := core.PageVariant{Viewer: 1, Rows: []core.RowOverride{{Hub: "home.popular", Placement: &core.RowPlacement{
+		Mode: core.PlacementPinned, Position: 1, Audience: core.Audience{Mode: core.AudienceEveryone}}}}}
+	chosen := prow(KindTop10, core.PlacementAuto, 0)
+	chosen.PickedHub = "home.top10"
+	for _, tt := range []struct {
+		name   string
+		change func(*core.RowPage)
+		want   []string
+	}{
+		{"nothing removed", func(*core.RowPage) {}, []string{"top10", "popular"}},
+		{"removed for everyone", func(p *core.RowPage) {
+			p.ExcludedPicks = []core.PagePickExclusion{{Hub: "home.top10", Source: core.RowSource{Kind: KindTop10}}}
+		}, []string{"popular"}},
+		{"removed for another viewer", func(p *core.RowPage) {
+			p.ExcludedPicks = []core.PagePickExclusion{{Hub: "home.top10", Source: core.RowSource{Kind: KindTop10}, Viewer: 2}}
+		}, []string{"top10", "popular"}},
+		{"hidden by the viewer", func(p *core.RowPage) { p.Variants = []core.PageVariant{hide} }, []string{"popular"}},
+		{"moved by the viewer", func(p *core.RowPage) { p.Variants = []core.PageVariant{move} }, []string{"popular", "top10"}},
+	} {
+		for _, prefix := range []string{"home.", "movie.", "tv."} {
+			t.Run(tt.name+"/"+prefix, func(t *testing.T) {
+				page := rpage(core.PageHome, prow(KindPickedByEther, core.PlacementAuto, 0), prow(KindPickedByEther, core.PlacementAuto, 0))
+				page.Rows[0].ID, page.Rows[1].ID = "rfirst", "rsecond"
+				page.ListOrder = true
+				tt.change(&page)
+				rows := []core.HomeRow{pageServedRow(prefix+"top10", KindTop10, 10), pageServedRow(prefix+"popular", KindPopular, 5)}
+				var want []string
+				for _, stem := range tt.want {
+					want = append(want, prefix+stem)
+				}
+				got := pageVisibleIDs(arrangeListRows(rows, compilePage(page, true, 1, nil), 1, core.HubContext{}, nil, nil))
+				if !slices.Equal(got, want) {
+					t.Fatalf("Home served %v, want %v", got, want)
+				}
+			})
+		}
+	}
+	// A suggestion that has a row of its own doesn't fill a slot as well.
+	page := rpage(core.PageHome, chosen, prow(KindPickedByEther, core.PlacementAuto, 0))
+	page.ListOrder = true
+	pl := compilePage(page, true, 1, nil)
+	for _, hub := range []string{"home.top10", "movie.top10", "tv.top10"} {
+		if pl.canFillSuggestion(core.HomeRow{HubID: hub, Kind: KindTop10}, 1, core.HubContext{}) {
+			t.Errorf("%s fills a slot beside its own row", hub)
+		}
+	}
+}
+
 func TestRemovedPickStaysOutOfRemainingSlots(t *testing.T) {
 	h := newHarness(t, nil)
 	ctx := t.Context()

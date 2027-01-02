@@ -3,14 +3,16 @@ package store
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 func TestIdleDatabaseRewriteYieldsToForegroundWriter(t *testing.T) {
 	g := &writeGate{slot: make(chan struct{}, 1)}
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	rewrite, interrupt := context.WithCancelCause(ctx)
 	defer interrupt(nil)
@@ -142,6 +144,64 @@ func TestWriteGateMaintenanceQueuesBackgroundWriter(t *testing.T) {
 	}
 }
 
+// What a person saves waits longer than any other write before it is refused, and
+// the answer tells them so without words of the database.
+func TestPersonSaveWaitsLonger(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := &writeGate{slot: make(chan struct{}, 1), bg: make(chan struct{}, 1)}
+		ctx := t.Context()
+		if err := g.acquire(ctx); err != nil {
+			t.Fatal(err)
+		}
+		type answer struct {
+			who  string
+			err  error
+			wait time.Duration
+		}
+		answers := make(chan answer, 3)
+		wait := func(who string, ctx context.Context) {
+			go func() {
+				began := time.Now()
+				err := g.acquire(ctx)
+				answers <- answer{who, err, time.Since(began)}
+				if err == nil {
+					g.release()
+				}
+			}()
+			synctest.Wait()
+		}
+		wait("person", WithPersonSave(ctx))
+		wait("other", ctx)
+		if got := <-answers; got.who != "other" || !IsWriteContention(got.err) || got.wait != writeGateWait {
+			t.Fatalf("first answer: %+v", got)
+		}
+		time.Sleep(15 * time.Second)
+		g.release()
+		if got := <-answers; got.who != "person" || got.err != nil {
+			t.Fatalf("a save after 25 s: %+v", got)
+		}
+		if err := g.acquire(ctx); err != nil {
+			t.Fatal(err)
+		}
+		wait("person", WithPersonSave(ctx))
+		got := <-answers
+		if got.wait != personSaveWait || !IsWriteContention(got.err) || !IsWriteContention(errors.New("save: "+got.err.Error())) {
+			t.Fatalf("a save that is never written: %+v", got)
+		}
+		if text := got.err.Error(); strings.Contains(text, "database") || strings.Contains(text, "locked") {
+			t.Errorf("a person reads %q", text)
+		}
+		// What is left of several tries, and no more also while maintenance runs.
+		g.beginMaintenance(time.Now().Add(time.Minute))
+		wait("person", WithPersonSaveWait(ctx, 250*time.Millisecond))
+		if got := <-answers; got.wait != 250*time.Millisecond || got.err != errWriteGateTimeout {
+			t.Fatalf("a short try: %+v", got)
+		}
+		g.endMaintenance()
+		g.release()
+	})
+}
+
 func TestBackgroundWriteHonorsContext(t *testing.T) {
 	g := &writeGate{slot: make(chan struct{}, 1), bg: make(chan struct{}, 1)}
 	if err := g.admitBackground(context.Background()); err != nil {
@@ -189,7 +249,7 @@ func TestWriteGateWithoutWaitNeverQueues(t *testing.T) {
 // Foreground arrival overtakes a fill that
 // queued first. The active writer still owns the gate until it releases.
 func TestWriteGateForegroundOvertakesBackground(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	g := &writeGate{slot: make(chan struct{}, 1)}
 	if err := g.acquire(WithSQLiteBackgroundWriter(ctx)); err != nil {

@@ -4,7 +4,7 @@ package clusterplayback
 import (
 	"context"
 	"encoding/json"
-	"errors"
+	"github.com/braedonsaunders/ether/internal/clusterplayback/playstate"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/nodewire"
@@ -12,8 +12,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-var ErrDenied = errors.New("clusterplayback: denied")
-var ErrPending = errors.New("clusterplayback: responsibility pending")
+var ErrDenied = playstate.ErrDenied
+var ErrPending = playstate.ErrPending
 
 func init() {
 	store.Register("clusterplayback", 1, `

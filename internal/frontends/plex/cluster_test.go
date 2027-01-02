@@ -3,8 +3,11 @@ package plex
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -441,4 +444,92 @@ func TestClusterStoppedTimelineForwardedToServingNode(t *testing.T) {
 		return !live && len(a.srv.sessions.list()) == 0
 	})
 	waitFor(t, "gone everywhere", func() bool { return len(sessionsOf(t, b)) == 0 })
+}
+
+// heldNode is a cluster node whose database doesn't answer until let is closed.
+type heldNode struct {
+	clusterbus.Node
+	let chan struct{}
+
+	mu   sync.Mutex
+	sent []string
+}
+
+func (n *heldNode) Publish(ctx context.Context, topic string, payload []byte) error {
+	<-n.let
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if topic == topicNotify {
+		n.sent = append(n.sent, string(payload))
+	}
+	return nil
+}
+
+// Each request ends with a notice to the other nodes. Its answer, a piece of a picture
+// above all, does not wait for the database that carries it.
+func TestARequestDoesNotWaitForItsNotice(t *testing.T) {
+	node := &heldNode{Node: clusterbus.NewHub().Node("a"), let: make(chan struct{})}
+	f := newFixture(func(d *testServerDeps) {
+		d.DB = store.OpenTest(t)
+		d.Host.Sessions = sessions.NewLocalRuntime(sessions.LocalRuntimeDeps{DB: d.DB, Cluster: node})
+		d.DisableEnrichment = true
+	})
+	defer f.broker.Close(context.Background())
+	paths := []string{"/identity", "/nothing/one", "/nothing/two"}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for _, path := range paths {
+			f.srv.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, path, nil))
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Minute):
+		close(node.let)
+		t.Fatal("a request waits for the database that carries its notice")
+	}
+	close(node.let)
+	f.srv.Close()
+	var got []string
+	for _, msg := range node.sent {
+		for _, path := range paths {
+			if strings.Contains(msg, "GET "+path+" ") {
+				got = append(got, path)
+			}
+		}
+	}
+	if !slices.Equal(got, paths) {
+		t.Errorf("the other nodes heard of %v, want %v", got, paths)
+	}
+}
+
+// Notices that find no room are left out with one line in the log. The others arrive in
+// their order, and nobody waits meanwhile.
+func TestTooManyNoticesAreLeftOut(t *testing.T) {
+	node := &heldNode{Node: clusterbus.NewHub().Node("a"), let: make(chan struct{})}
+	said := &w88LogHandler{}
+	c := newClusterState(&Server{log: slog.New(said)}, nil, node)
+	for i := range 2*cap(c.notices) + 2 {
+		c.share(topicNotify, notification{typ: "n", data: []byte(strconv.Itoa(i))}, 0)
+	}
+	close(node.let)
+	c.cancel()
+	<-c.shared
+	// One more than there is room for: the sender holds the first.
+	if n := len(node.sent); n != cap(c.notices) && n != cap(c.notices)+1 {
+		t.Fatalf("%d notices sent, there was room for %d", n, cap(c.notices))
+	}
+	last := -1
+	for _, msg := range node.sent {
+		_, rest, _ := strings.Cut(msg, `"d":`)
+		i, err := strconv.Atoi(strings.TrimRight(rest, "}"))
+		if err != nil || i <= last {
+			t.Fatalf("%q after %d", msg, last)
+		}
+		last = i
+	}
+	if n := len(said.entries); n != 1 {
+		t.Errorf("%d lines in the log, want 1", n)
+	}
 }

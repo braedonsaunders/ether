@@ -25,6 +25,17 @@ type titlePageSource interface {
 	LookupTitlePage(context.Context, frontend.ResolveRequest, bool) (frontend.MediaInfo, bool)
 }
 
+// titlePageFiles changes with the files in the owner's libraries. What was looked up
+// for a page holds until then.
+type titlePageFiles interface{ OwnFilesRevision(*frontend.Title) uint64 }
+
+func (s *Server) titlePageRevision(t *frontend.Title) uint64 {
+	if files, ok := s.svc().variants.(titlePageFiles); ok {
+		return files.OwnFilesRevision(t)
+	}
+	return 0
+}
+
 type titlePageDevice struct {
 	viewer int64
 	device string
@@ -36,6 +47,7 @@ type titlePageLookup struct {
 	searchAll bool
 	cancel    context.CancelFunc
 	expires   time.Time
+	files     uint64 // titlePageFiles
 	info      frontend.MediaInfo
 }
 
@@ -60,25 +72,26 @@ func waitForTitlePage(ctx context.Context, delay time.Duration) bool {
 	}
 }
 
+func officialPlexProduct(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "plex for android", "plex for android (mobile)", "plex for android (tv)", "plex for fire tv",
+		"plex for amazon firetv", "plex for ios", "plex for apple tv", "plex for roku", "plex for lg", "plex for samsung",
+		"plex for smart tvs", "plex for vizio", "plex for xbox", "plex for playstation",
+		"plex for vidaa", "plex for hisense", "plex for playstation 4", "plex for playstation 5",
+		"plex for fetch tv", "plex for x1",
+		"plex web", "plex desktop", "plex for windows", "plex for mac", "plex for linux", "plex htpc", "plex htpc for mac":
+		return true
+	}
+	return false
+}
+
 func titlePageClient(pr *Request) bool {
 	if pr == nil || pr.User == nil || pr.User.ID <= 0 || pr.Capability || pr.wireIdentity().ClientID == "" || libraryToolClient(pr) {
 		return false
 	}
-	official := func(name string) bool {
-		switch strings.ToLower(strings.TrimSpace(name)) {
-		case "plex for android", "plex for android (mobile)", "plex for android (tv)", "plex for fire tv",
-			"plex for amazon firetv", "plex for ios", "plex for apple tv", "plex for roku", "plex for lg", "plex for samsung",
-			"plex for smart tvs", "plex for vizio", "plex for xbox", "plex for playstation",
-			"plex for vidaa", "plex for hisense", "plex for playstation 4", "plex for playstation 5",
-			"plex for fetch tv", "plex for x1",
-			"plex web", "plex desktop", "plex for windows", "plex for mac", "plex for linux", "plex htpc", "plex htpc for mac":
-			return true
-		}
-		return false
-	}
 	product := pr.wireIdentity().Product
-	native := official(product) || strings.EqualFold(strings.TrimSpace(product), "Plex") && plexMobileOrTVBedrockClient(pr)
-	return native && (pr.AppName == "" || strings.EqualFold(strings.TrimSpace(pr.AppName), "Plex") || official(pr.AppName))
+	native := officialPlexProduct(product) || strings.EqualFold(strings.TrimSpace(product), "Plex") && plexMobileOrTVBedrockClient(pr)
+	return native && (pr.AppName == "" || strings.EqualFold(strings.TrimSpace(pr.AppName), "Plex") || officialPlexProduct(pr.AppName))
 }
 
 func titlePageOpen(r *http.Request, pr *Request, q url.Values) bool {
@@ -105,7 +118,7 @@ func (s *Server) scheduleTitlePage(pr *Request, t *frontend.Title, lookup bool, 
 	device := titlePageDeviceFor(pr)
 	searchAll := s.cfg().Resolver.SearchAllOnTitleOpen
 	state := &s.titlePages
-	now := s.now()
+	now, files := s.now(), s.titlePageRevision(t)
 	state.mu.Lock()
 	if state.closed || s.ctx.Err() != nil {
 		state.mu.Unlock()
@@ -116,7 +129,7 @@ func (s *Server) scheduleTitlePage(pr *Request, t *frontend.Title, lookup bool, 
 			state.mu.Unlock()
 			return
 		}
-		if lookup && prev.title == t.Key && prev.searchAll == searchAll &&
+		if lookup && prev.title == t.Key && prev.searchAll == searchAll && prev.files == files &&
 			(prev.expires.IsZero() || now.Before(prev.expires)) {
 			prev.order = order
 			state.mu.Unlock()
@@ -138,7 +151,7 @@ func (s *Server) scheduleTitlePage(pr *Request, t *frontend.Title, lookup bool, 
 		state.pages = make(map[titlePageDevice]*titlePageLookup)
 	}
 	ctx, cancel := context.WithCancel(s.ctx)
-	page := &titlePageLookup{order: order, title: t.Key, searchAll: searchAll, cancel: cancel}
+	page := &titlePageLookup{order: order, title: t.Key, searchAll: searchAll, files: files, cancel: cancel}
 	state.pages[device] = page
 	if !lookup {
 		page.expires = now.Add(titlePageMissTTL)
@@ -222,10 +235,11 @@ func (s *Server) projectTitlePageFacts(pr *Request, t *frontend.Title, md *model
 	if len(md.Media) == 0 || pr.detailTracksKnown || pr.playbackMetadata || pr.playIntentVersionKey == t.Key {
 		return
 	}
+	files := s.titlePageRevision(t)
 	s.titlePages.mu.Lock()
 	page := s.titlePages.pages[titlePageDeviceFor(pr)]
 	var info frontend.MediaInfo
-	if page != nil && page.title == t.Key && page.searchAll == s.cfg().Resolver.SearchAllOnTitleOpen && s.now().Before(page.expires) {
+	if page != nil && page.title == t.Key && page.files == files && page.searchAll == s.cfg().Resolver.SearchAllOnTitleOpen && s.now().Before(page.expires) {
 		info = page.info
 	}
 	s.titlePages.mu.Unlock()

@@ -561,6 +561,11 @@ func (s *Server) prepareExtra(ctx context.Context, pr *Request, p *playRequest, 
 	if s.cfg().Transcode.VideoTranscodingOff() {
 		extraCaps.NoVideoTranscode = true
 	}
+	if extraCaps.NoVideoTranscode {
+		// Plex for iOS asks for a trailer with directStream=0. A copy is all
+		// there is then, and it plays.
+		p.opts.DirectStream = true
+	}
 	var dec frontend.Decision
 	if s.transcoder() != nil {
 		dec = s.transcoder().Decide(info, extraCaps, p.opts)
@@ -673,6 +678,10 @@ func (s *Server) extraDecision(w http.ResponseWriter, r *http.Request, pr *Reque
 		}
 		// Shared fill failures are logged by the extras service.
 		msg := "This trailer could not be played right now. Try again in a moment."
+		if errors.Is(err, frontend.ErrVideoTranscodingDisabled) {
+			msg = s.playbackMessageFor(pr, err)
+			s.log.Warn("trailer refused", "session", p.sessionID, "key", e.Key, "err", err)
+		}
 		mc := s.titleContainer(ctx, parent)
 		md := s.extraMetadata(ctx, e, parent, false)
 		decisionItem(&md)
@@ -758,6 +767,9 @@ func (s *Server) extraStart(w http.ResponseWriter, r *http.Request, pr *Request,
 	if err != nil {
 		if e.Source == prerollSource || errors.Is(err, frontend.ErrUnauthorized) {
 			s.writeErr(w, r, err)
+		} else if errors.Is(err, frontend.ErrVideoTranscodingDisabled) {
+			s.log.Warn("trailer refused", "session", p.sessionID, "key", e.Key, "err", err)
+			w.WriteHeader(http.StatusNotFound)
 		} else {
 			// Shared fill failures are logged by the extras service.
 			w.WriteHeader(http.StatusNotFound)

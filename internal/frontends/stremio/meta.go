@@ -9,16 +9,15 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/stremiolinks"
 )
 
 func (i *instance) meta(w http.ResponseWriter, r *http.Request) {
-	credential := r.PathValue("credential")
-	viewer, err := i.host.Identity.Resolve(r.Context(), credential)
-	if err != nil || viewer == nil {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+	credential, viewer := i.signedIn(w, r)
+	if viewer == nil {
 		return
 	}
-	i.observeClient(r, credential, viewer)
+	var err error
 	typ, raw := r.PathValue("type"), r.PathValue("id")
 	if !strings.HasSuffix(raw, ".json") {
 		http.NotFound(w, r)
@@ -54,17 +53,21 @@ func (i *instance) meta(w http.ResponseWriter, r *http.Request) {
 	}
 
 	meta := i.buildMeta(r, credential, viewer, device, typ, rawID, detail)
+	response := map[string]any{"meta": meta}
 	if typ == "series" && key.IsLocalFileKey() {
 		meta["videos"] = []map[string]any{{"id": rawID, "title": detail.Title.Title, "season": 1, "episode": 1}}
 	} else if typ == "series" {
-		videos, err := i.metaVideos(r.Context(), viewer, device, key, detail.Title, refs)
+		videos, partial, err := i.seriesVideos(r.Context(), viewer, device, key, detail.Title, refs)
+		if partial {
+			response["cacheMaxAge"] = 0
+		}
 		if err != nil {
 			http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		meta["videos"] = videos
 	}
-	writeJSON(w, map[string]any{"meta": meta})
+	writeJSON(w, response)
 }
 
 func writeMetaLookupError(w http.ResponseWriter, r *http.Request, err error) {
@@ -84,9 +87,12 @@ func (i *instance) buildMeta(r *http.Request, credential string, viewer *fronten
 	if poster := i.artwork(r, credential, viewer, device, []frontend.Title{title})[title.Key]; poster != "" {
 		meta["poster"] = poster
 	}
-	if trailers, streams := stremioTrailers(detail.Extras); len(trailers) > 0 {
+	if trailers, streams := stremiolinks.Trailers(detail.Extras); len(trailers) > 0 {
 		meta["trailers"] = trailers
 		meta["trailerStreams"] = streams
+	}
+	if links := stremiolinks.For(typ, title); len(links) > 0 {
+		meta["links"] = links
 	}
 	return meta
 }
@@ -99,10 +105,27 @@ func pluginItemRefs(ctx context.Context, viewer *frontend.Viewer, refs frontend.
 	return refs.RefsForKeys(ctx, viewer, keys)
 }
 
-func (i *instance) metaVideos(ctx context.Context, viewer *frontend.Viewer, device frontend.Device, key frontend.RatingKey, title frontend.Title, refs frontend.KindRefKeys) ([]map[string]any, error) {
+// Give the complete list its normal wait. Only a failed catalogue load
+// may fall back to visible episodes already stored for this show.
+func (i *instance) seriesVideos(ctx context.Context, viewer *frontend.Viewer, device frontend.Device, key frontend.RatingKey, title frontend.Title, refs frontend.KindRefKeys) ([]map[string]any, bool, error) {
+	videos, err := i.metaVideos(ctx, viewer, device, key, title, refs, 500)
+	if err == nil || ctx.Err() != nil || key.Kind() != frontend.KindShow || key.IsPluginKey() ||
+		errors.Is(err, frontend.ErrUnauthorized) || errors.Is(err, frontend.ErrNotFound) {
+		return videos, false, err
+	}
+	// One snapshot: an earlier episode can arrive and shift every page offset.
+	preview, pending := frontend.WithPendingEpisodeList(frontend.WithColdPublicationWait(ctx, 0), key)
+	stored, readErr := i.metaVideos(preview, viewer, device, key, title, refs, 0)
+	if readErr != nil || len(stored) == 0 {
+		return nil, false, err
+	}
+	return stored, pending(), nil
+}
+
+func (i *instance) metaVideos(ctx context.Context, viewer *frontend.Viewer, device frontend.Device, key frontend.RatingKey, title frontend.Title, refs frontend.KindRefKeys, limit int) ([]map[string]any, error) {
 	videos := make([]map[string]any, 0)
 	for offset := 0; ; {
-		page, err := i.host.Experience.Children(ctx, viewer, device, key, frontend.ItemQuery{Offset: offset, Limit: 500, Recursive: true})
+		page, err := i.host.Experience.Children(ctx, viewer, device, key, frontend.ItemQuery{Offset: offset, Limit: limit, Recursive: true})
 		if err != nil {
 			return nil, err
 		}
@@ -134,7 +157,7 @@ func (i *instance) metaVideos(ctx context.Context, viewer *frontend.Viewer, devi
 			}
 		}
 		offset += len(page.Items)
-		if len(page.Items) == 0 || offset >= page.Total {
+		if limit == 0 || len(page.Items) == 0 || offset >= page.Total {
 			return videos, nil
 		}
 	}
@@ -149,7 +172,7 @@ func stremioDescription(r *http.Request, exp frontend.Experience, viewer *fronte
 	if !ok || r == nil || viewer == nil {
 		return description
 	}
-	facts := source.DetailFacts(r.Context(), viewer, title)
+	facts := source.DetailFacts(frontend.WithReaderLanguage(r.Context(), r.Header.Get("Accept-Language")), viewer, title)
 	if facts.Header != "" {
 		if strings.TrimSpace(description) == "" {
 			description = facts.Header
@@ -174,26 +197,4 @@ func stremioDescription(r *http.Request, exp frontend.Experience, viewer *fronte
 		return line
 	}
 	return description + "\n\n" + line
-}
-
-// stremioTrailers turns YouTube extras into Stremio's meta.trailers and
-// meta.trailerStreams arrays. Non-YouTube extras have no ytId and are skipped.
-func stremioTrailers(extras []frontend.Extra) ([]map[string]string, []map[string]string) {
-	var trailers, streams []map[string]string
-	for _, extra := range extras {
-		if !strings.EqualFold(extra.Source, "youtube") || extra.SourceID == "" {
-			continue
-		}
-		kind := "Clip"
-		if strings.EqualFold(extra.Kind, "trailer") || strings.EqualFold(extra.Kind, "teaser") {
-			kind = "Trailer"
-		}
-		name := extra.Title
-		if name == "" {
-			name = kind
-		}
-		trailers = append(trailers, map[string]string{"source": extra.SourceID, "type": kind})
-		streams = append(streams, map[string]string{"title": name, "ytId": extra.SourceID})
-	}
-	return trailers, streams
 }

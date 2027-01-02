@@ -76,13 +76,13 @@ func tmdbHit(id int64, typ core.MediaType, title, summary, poster, date string, 
 	return h
 }
 
-func movieHits(rows *tmdb.Paged[tmdb.Movie], err error, year int) ([]core.MetadataHit, error) {
+func (s tmdbSource) movieHits(ctx context.Context, rows *tmdb.Paged[tmdb.Movie], err error, year int) ([]core.MetadataHit, error) {
 	if err != nil || rows == nil {
 		return nil, err
 	}
 	out := make([]core.MetadataHit, 0, len(rows.Results))
 	for _, m := range rows.Results {
-		h := tmdbHit(m.ID, core.TypeMovie, m.Title, m.Overview, m.PosterPath, m.ReleaseDate, m.Adult)
+		h := tmdbHit(m.ID, core.TypeMovie, m.Title, m.Overview, m.PosterPath, m.ReleaseDate, s.catalog.tmdbRefused(ctx, core.MovieKey(m.ID), m.Adult, m.Softcore))
 		if m.ID > 0 && !h.Adult && (year == 0 || h.Year == year) {
 			out = append(out, h)
 		}
@@ -90,13 +90,13 @@ func movieHits(rows *tmdb.Paged[tmdb.Movie], err error, year int) ([]core.Metada
 	return out, nil
 }
 
-func showHits(rows *tmdb.Paged[tmdb.TVShow], err error, year int) ([]core.MetadataHit, error) {
+func (s tmdbSource) showHits(ctx context.Context, rows *tmdb.Paged[tmdb.TVShow], err error, year int) ([]core.MetadataHit, error) {
 	if err != nil || rows == nil {
 		return nil, err
 	}
 	out := make([]core.MetadataHit, 0, len(rows.Results))
 	for _, t := range rows.Results {
-		h := tmdbHit(t.ID, core.TypeShow, t.Name, t.Overview, t.PosterPath, t.FirstAirDate, t.Adult)
+		h := tmdbHit(t.ID, core.TypeShow, t.Name, t.Overview, t.PosterPath, t.FirstAirDate, s.catalog.tmdbRefused(ctx, core.ShowKey(t.ID), t.Adult, t.Softcore))
 		if t.ID > 0 && !h.Adult && (year == 0 || h.Year == year) {
 			out = append(out, h)
 		}
@@ -118,7 +118,7 @@ func (s tmdbSource) Search(ctx context.Context, q core.MetadataSearch) ([]core.M
 		} else {
 			rows, err = c.SearchMovies(ctx, q.Title, 1)
 		}
-		return movieHits(rows, err, q.Year)
+		return s.movieHits(ctx, rows, err, q.Year)
 	case core.TypeShow:
 		var rows *tmdb.Paged[tmdb.TVShow]
 		var err error
@@ -127,7 +127,7 @@ func (s tmdbSource) Search(ctx context.Context, q core.MetadataSearch) ([]core.M
 		} else {
 			rows, err = c.SearchTV(ctx, q.Title, 1)
 		}
-		return showHits(rows, err, q.Year)
+		return s.showHits(ctx, rows, err, q.Year)
 	case "":
 		movies, err := s.Search(ctx, core.MetadataSearch{Title: q.Title, Year: q.Year, Type: core.TypeMovie, Language: q.Language})
 		if err != nil {
@@ -305,13 +305,13 @@ func (s tmdbSource) FindByExternal(ctx context.Context, ids core.IDs, typ core.M
 		switch typ {
 		case core.TypeMovie:
 			for _, m := range found.MovieResults {
-				if !m.Adult {
+				if !s.catalog.tmdbRefused(ctx, core.MovieKey(m.ID), m.Adult, m.Softcore) {
 					add(m.ID)
 				}
 			}
 		case core.TypeShow:
 			for _, t := range found.TVResults {
-				if !t.Adult {
+				if !s.catalog.tmdbRefused(ctx, core.ShowKey(t.ID), t.Adult, t.Softcore) {
 					add(t.ID)
 				}
 			}
@@ -386,7 +386,7 @@ func (s tmdbSource) Lists(ctx context.Context, kind core.ListKind, typ core.Medi
 		default:
 			return nil, core.ErrUnsupported
 		}
-		return movieHits(rows, err, 0)
+		return s.movieHits(ctx, rows, err, 0)
 	case core.TypeShow:
 		var rows *tmdb.Paged[tmdb.TVShow]
 		var err error
@@ -400,7 +400,7 @@ func (s tmdbSource) Lists(ctx context.Context, kind core.ListKind, typ core.Medi
 		default:
 			return nil, core.ErrUnsupported
 		}
-		return showHits(rows, err, 0)
+		return s.showHits(ctx, rows, err, 0)
 	}
 	return nil, core.ErrUnsupported
 }

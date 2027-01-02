@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/itemtotal"
 	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -629,6 +630,7 @@ type Service struct {
 
 	countCacheMu      sync.RWMutex
 	countCache        map[string]cachedBrowseCount
+	itemTotals        itemtotal.Kept
 	visibleChecks     map[string]struct{}
 	releaseBoundaries map[core.LibraryID]pluginReleaseBoundary
 
@@ -992,13 +994,14 @@ func (s *Service) MaxItemsFor(pluginID string) int {
 // KindDelete, KindItems, KindItemsByID and KindItemCount wired to this store (spec §3.6, §12 slice C).
 func (s *Service) KindBackends() plugins.KindBackends {
 	return plugins.KindBackends{
-		KindUpsert:      s.KindUpsert,
-		KindUpsertStats: s.KindUpsertWithStats,
-		KindUpsertUndo:  s.KindUpsertWithUndo,
-		KindDelete:      s.KindDelete,
-		KindItems:       s.KindItems,
-		KindItemsByID:   s.KindItemsByID,
-		KindItemCount:   s.PluginItemCount,
+		KindUpsert:          s.KindUpsert,
+		KindUpsertStats:     s.KindUpsertWithStats,
+		KindUpsertUndo:      s.KindUpsertWithUndo,
+		KindDelete:          s.KindDelete,
+		KindDeleteUntouched: s.KindDeleteUntouched,
+		KindItems:           s.KindItems,
+		KindItemsByID:       s.KindItemsByID,
+		KindItemCount:       s.PluginItemCount,
 	}
 }
 

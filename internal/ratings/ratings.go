@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -66,6 +68,7 @@ type Options struct {
 	// given one; Run looks a few of them up each cycle (Backfill). Nil
 	// disables the backfill.
 	Unrated func(ctx context.Context, after core.RatingKey, limit int) ([]core.Title, error)
+	Log     *slog.Logger
 }
 
 type Service struct {
@@ -76,14 +79,18 @@ type Service struct {
 	flights flight.Group[refreshKey, lookupResult]
 	// Publication serializes cache and catalogue writes with settings saves.
 	// Queue admission uses only qmu and never waits on database or network I/O.
-	publication sync.Mutex
-	qmu         sync.Mutex
-	generation  uint64
-	active      map[core.RatingKey]*refreshState
-	cooldown    map[string]*ProviderError
-	queue       chan core.Title
-	queued      map[core.RatingKey]core.Title
-	retryAt     map[core.RatingKey]queueRetry
+	publication  sync.Mutex
+	qmu          sync.Mutex
+	generation   uint64
+	active       map[core.RatingKey]*refreshState
+	cooldown     map[string]*ProviderError
+	queue        chan core.Title
+	queued       map[core.RatingKey]core.Title
+	retryAt      map[core.RatingKey]queueRetry
+	awardQueue   chan core.Title
+	awardQueued  map[core.RatingKey]bool
+	awardRetryAt map[core.RatingKey]queueRetry
+	awardChanged chan struct{}
 
 	backfillMu    sync.Mutex
 	backfillAfter core.RatingKey
@@ -92,6 +99,9 @@ type Service struct {
 func New(db *sql.DB, o Options) *Service {
 	if o.Now == nil {
 		o.Now = time.Now
+	}
+	if o.Log == nil {
+		o.Log = slog.Default()
 	}
 	if o.Client == nil {
 		o.Client = egress.Client(egress.CapMetadata, 15*time.Second)
@@ -107,6 +117,8 @@ func New(db *sql.DB, o Options) *Service {
 		db: db, o: o, queue: make(chan core.Title, 128),
 		queued: make(map[core.RatingKey]core.Title), retryAt: make(map[core.RatingKey]queueRetry),
 		active: make(map[core.RatingKey]*refreshState), cooldown: make(map[string]*ProviderError),
+		awardQueue: make(chan core.Title, awardQueueLimit), awardQueued: make(map[core.RatingKey]bool),
+		awardRetryAt: make(map[core.RatingKey]queueRetry), awardChanged: make(chan struct{}, 1),
 	}
 }
 
@@ -352,6 +364,11 @@ func (s *Service) SaveSettings(ctx context.Context, v Settings) error {
 		s.generation++
 		clear(s.cooldown)
 		clear(s.retryAt)
+		clear(s.awardRetryAt)
+		select {
+		case s.awardChanged <- struct{}{}:
+		default:
+		}
 		s.qmu.Unlock()
 		reqmemo.Forget(ctx, fmt.Sprintf("ratings:settings:%p", s.db))
 		if s.settingsCache != nil {
@@ -518,23 +535,9 @@ func parseMDBList(data []byte) ([]Badge, string, error) {
 	if json.Unmarshal(data, &response) != nil || (len(response.Error) > 0 && string(response.Error) != "null") {
 		return nil, "", errors.New("invalid MDBList response")
 	}
-	certifiedFresh := false
-	for _, raw := range response.Keywords {
-		var name string
-		if json.Unmarshal(raw, &name) != nil {
-			var keyword struct {
-				Name string `json:"name"`
-			}
-			if json.Unmarshal(raw, &keyword) == nil {
-				name = keyword.Name
-			}
-		}
-		name = strings.ToLower(strings.TrimSpace(name))
-		if name == "certified-fresh" || strings.HasSuffix(name, ".certified-fresh") {
-			certifiedFresh = true
-			break
-		}
-	}
+	certifiedFresh := slices.ContainsFunc(mdblistKeywords(response.Keywords), func(name string) bool {
+		return name == "certified-fresh" || strings.HasSuffix(name, ".certified-fresh")
+	})
 	var out []Badge
 	for _, r := range response.Ratings {
 		source := ratings.CanonicalSource(r.Source)
@@ -555,9 +558,28 @@ func parseMDBList(data []byte) ([]Badge, string, error) {
 	return CanonicalBadges(out), response.Certification, nil
 }
 
+// mdblistKeywords reads keywords given as words or as named objects.
+func mdblistKeywords(raws []json.RawMessage) []string {
+	out := make([]string, 0, len(raws))
+	for _, raw := range raws {
+		var name string
+		if json.Unmarshal(raw, &name) != nil {
+			var keyword struct {
+				Name string `json:"name"`
+			}
+			if json.Unmarshal(raw, &keyword) == nil {
+				name = keyword.Name
+			}
+		}
+		out = append(out, strings.ToLower(strings.TrimSpace(name)))
+	}
+	return out
+}
+
 type providerReply struct {
 	badges        []Badge
 	certification string
+	award         string
 	dailyPause    *ProviderError
 }
 
@@ -600,15 +622,15 @@ func (s *Service) fetchProvider(ctx context.Context, t *core.Title, provider, ap
 		if ctx.Err() != nil {
 			return providerReply{}, ctx.Err()
 		}
-		return providerReply{}, &ProviderError{Provider: provider, Code: ProviderUnavailable}
+		return providerReply{}, connectionFailed(provider, e)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 500 {
-		return providerReply{}, &ProviderError{Provider: provider, Code: ProviderUnavailable}
+		return providerReply{}, unusableReply(provider, fmt.Sprintf("HTTP %d", resp.StatusCode))
 	}
 	data, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if readErr != nil && resp.StatusCode != http.StatusTooManyRequests {
-		return providerReply{}, &ProviderError{Provider: provider, Code: ProviderUnavailable}
+		return providerReply{}, connectionFailed(provider, readErr)
 	}
 	now := s.o.Now()
 	if err := providerResponseError(provider, resp, data, now); err != nil {
@@ -623,15 +645,17 @@ func (s *Service) fetchProvider(ctx context.Context, t *core.Title, provider, ap
 		return reply, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return providerReply{}, &ProviderError{Provider: provider, Code: ProviderUnavailable}
+		return providerReply{}, unusableReply(provider, fmt.Sprintf("HTTP %d", resp.StatusCode))
 	}
 	if provider == "omdb" {
 		reply.badges, reply.certification, e = parseOMDb(data)
+		reply.award = omdbAward(data)
 	} else {
 		reply.badges, reply.certification, e = parseMDBList(data)
+		reply.award = mdblistAward(data)
 	}
 	if e != nil {
-		return providerReply{}, &ProviderError{Provider: provider, Code: ProviderUnavailable}
+		return providerReply{}, unusableReply(provider, e.Error())
 	}
 	return reply, nil
 }

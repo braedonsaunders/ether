@@ -1041,6 +1041,8 @@ func profileDeliveryAllowed(p *core.ClientCapabilityProfiles, d core.Decision, i
 			if !d.VideoCopy {
 				s.Width, s.Height = transcode.OutputGeometry(s, d.MaxHeight)
 				s.SampleAspectRatio = "1:1" // encodes are square-pixel
+				// Every encode writes full pictures, whatever the source had.
+				s.Interlaced, s.FieldOrder, s.ProbedInterlaced = false, "progressive", nil
 				s.Level = d.H264Level
 				s.Profile = ""
 				s.BitDepth = 0

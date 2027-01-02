@@ -55,6 +55,13 @@ type Servers struct {
 	closed       chan struct{}
 	closeMu      sync.Mutex
 
+	// Step-aside library checks running on this node. A check that a save
+	// starts outlives the request, so Close cancels and joins it.
+	checkCtx    context.Context
+	checkCancel context.CancelFunc
+	checks      sync.WaitGroup
+	running     sync.Map // server id -> *heldCheck
+
 	heldMu      sync.Mutex
 	heldRev     atomic.Uint64
 	held        atomic.Pointer[HeldSnapshot]
@@ -127,6 +134,7 @@ func NewServers(o ServersOptions) (*Servers, error) {
 		http: &clone, client: o.ClientID, log: o.Logger, now: o.Now, viewerExists: o.ViewerExists,
 		enabled: o.Enabled, wake: make(chan struct{}, 1), closed: make(chan struct{}),
 		warmedShows: map[core.RatingKey]struct{}{}}
+	s.checkCtx, s.checkCancel = context.WithCancel(context.Background())
 	_ = s.reloadHeldSnapshot(context.Background())
 	return s, nil
 }
@@ -138,15 +146,17 @@ func (s *Servers) signal() {
 	}
 }
 
-// Close stops Run.
+// Close stops Run and any library check still running.
 func (s *Servers) Close() error {
 	s.closeMu.Lock()
-	defer s.closeMu.Unlock()
 	select {
 	case <-s.closed:
 	default:
 		close(s.closed)
 	}
+	s.checkCancel()
+	s.closeMu.Unlock()
+	s.checks.Wait()
 	return nil
 }
 
@@ -172,6 +182,7 @@ type PMSServer struct {
 
 // Step-aside scan states as the console shows them.
 const (
+	StepAsideStateChecking = "checking"
 	StepAsideStateNever    = "never"
 	StepAsideStateComplete = "complete"
 	StepAsideStateMatching = "matching"
@@ -181,7 +192,10 @@ const (
 // PMSStepAsideStatus reports the state of one server's step-aside scan without
 // scanning the catalogue: counts come from indexed rows written by the scan.
 type PMSStepAsideStatus struct {
-	State        string `json:"state"`
+	State string `json:"state"`
+	// Checked counts the library items the running check has looked at. Only
+	// the node doing the check knows it.
+	Checked      int64  `json:"checked,omitempty"`
 	Movies       int    `json:"movies"`
 	ShowsFull    int    `json:"showsFull"`
 	ShowsPartial int    `json:"showsPartial"`

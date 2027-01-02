@@ -275,3 +275,95 @@ func TestLiveHomeTrendingEmptyBoundaryReadSteps(t *testing.T) {
 		t.Fatalf("empty Live TV trending boundary cost changed with on-demand history: %d vs %d SQLite steps", small, large)
 	}
 }
+
+// A Home has its rows of Live TV full, however little is known. One person has watched one
+// channel: theirs comes first, somebody else's first is that one, too, and behind it stands
+// what is on now. A channel without a guide is there when it is starred or watched.
+func TestTheLiveRowsOfAHomeAreFull(t *testing.T) {
+	now := time.Date(2026, 2, 19, 12, 0, 0, 0, time.UTC)
+	s := testService(t, Options{Now: func() time.Time { return now }})
+	for i := range 40 {
+		id := fmt.Sprintf("c%02d", i)
+		c, err := s.SaveChannel(t.Context(), Channel{ID: id, Name: id, Group: "TV", Number: fmt.Sprint(i + 1), Kind: "iptv", Enabled: true, GuideID: id, GuideSourceID: "guide", StreamURL: "https://example.invalid/" + id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i >= 10 { // the first ten have no guide
+			insertRatedCatchUpProgramme(t, s, c, "On "+id, map[bool]string{true: "PG", false: "R"}[i%2 == 0], now.Add(-time.Hour), 4*time.Hour)
+		}
+	}
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := s.o.DB.ExecContext(t.Context(), query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	watch := func(viewer int64, channel string) {
+		t.Helper()
+		exec(`INSERT INTO stats_plays(id,user_id,rating_key,username,title,platform,device,decision,started,updated,channel_id,watched_ms)
+			VALUES(?,?,1,'','','','','',?,0,?,60000)`, fmt.Sprint(viewer, channel), viewer, now.Unix(), channel)
+	}
+	star := func(viewer int64, channel string) {
+		t.Helper()
+		exec(`INSERT INTO favorites_items(viewer_id,kind,subject_id,added_at) VALUES(?,'channel',?,1)`, viewer, channel)
+	}
+	const watcher, newcomer, child, fan = 7, 8, 9, 10
+	watch(watcher, "c30")
+	watch(watcher, "c04") // without a guide
+	star(fan, "c05")      // without a guide
+	star(fan, "c12")
+	star(child, "c13") // not for them just now
+
+	const limit = 24
+	for _, app := range []string{"plex", "vela", "jellyfin"} {
+		ctx := core.WithLiveApp(t.Context(), app)
+		rows := func(u *core.User, limit int, kinds ...string) map[string][]string {
+			t.Helper()
+			settleAvailability(t, s, ctx, u)
+			found, err := s.HomeLiveRows(ctx, u, now, now.Add(time.Hour), limit, kinds...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := map[string][]string{}
+			for kind, row := range found {
+				for _, c := range row.Channels {
+					if slices.Contains(out[kind], c.ID) {
+						t.Errorf("%s, viewer %d: %s stands twice in %s", app, u.ID, c.ID, kind)
+					}
+					out[kind] = append(out[kind], c.ID)
+				}
+			}
+			return out
+		}
+		begins := func(who string, row []string, want ...string) {
+			t.Helper()
+			if len(row) != limit || !slices.Equal(row[:min(len(row), len(want))], want) {
+				t.Errorf("%s, %s: %d channels, %v, want %d that begin with %v", app, who, len(row), row, limit, want)
+			}
+		}
+		home := []string{core.LiveHomeFavourites, core.LiveHomeForYou}
+		begins("who watched", rows(&core.User{ID: watcher}, limit, home...)[core.LiveHomeForYou], "c30", "c04", "c10", "c11")
+		begins("who never did", rows(&core.User{ID: newcomer}, limit, home...)[core.LiveHomeForYou], "c30", "c10", "c11", "c12")
+		fans := rows(&core.User{ID: fan}, limit, home...)
+		if got := fans[core.LiveHomeFavourites]; !slices.Equal(got, []string{"c05", "c12"}) {
+			t.Errorf("%s: the starred channels are %v", app, got)
+		}
+		begins("who starred two", fans[core.LiveHomeForYou], "c30", "c10", "c11", "c13")
+		if got := rows(&core.User{ID: fan}, limit, core.LiveHomeForYou)[core.LiveHomeForYou]; !slices.Equal(got, fans[core.LiveHomeForYou]) {
+			t.Errorf("%s: opened alone the row is %v, on Home %v", app, got, fans[core.LiveHomeForYou])
+		}
+		// All there are, those with a favourite's card behind the others.
+		if got := rows(&core.User{ID: fan}, homeChannelLimit, home...)[core.LiveHomeForYou]; len(got) != 40 || got[38] != "c12" || got[39] != "c05" {
+			t.Errorf("%s: with a longer row %d channels, %v", app, len(got), got)
+		}
+		kids := rows(&core.User{ID: child, MaxContentRating: "PG"}, limit, home...)
+		if len(kids[core.LiveHomeFavourites]) != 0 || len(kids[core.LiveHomeForYou]) == 0 {
+			t.Errorf("%s: a child has %v", app, kids)
+		}
+		for _, id := range kids[core.LiveHomeForYou] {
+			if n := id[len(id)-1] - '0'; id < "c10" || n%2 != 0 {
+				t.Errorf("%s: a child sees %s", app, id)
+			}
+		}
+	}
+}

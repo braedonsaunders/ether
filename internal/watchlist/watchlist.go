@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -112,12 +113,18 @@ type RowScope struct {
 }
 
 type Options struct {
+	// LibraryAllowed admits a restricted viewer's titles through any library
+	// granted to them; without it only Movies and TV Shows do.
+	LibraryAllowed func(context.Context, *core.User, []core.Title) map[core.RatingKey]bool
 	HomeMembership func(context.Context, core.LibraryID) (string, []any, error)
 	HomeScopes     func(context.Context, *core.User, core.Row) []RowScope
 	Rows           func(context.Context, *core.User) []core.Row
 	User           func(context.Context, int64) (*core.User, error)
 	Availability   func(context.Context, *core.Title) (ready, handled bool, err error)
 	OnAdded        func() // wakes the bounded intent consumer after membership commits
+	// Waiting keeps changes while something else holds the database's only writer. Nil has
+	// each wait for it.
+	Waiting core.WaitingLists
 
 	Community  *plextv.CommunityClient
 	OwnerToken func(context.Context) (string, error)
@@ -190,12 +197,34 @@ type Service struct {
 	addPending         map[addedTitle]struct{}
 	addQueue           []addedTitle
 	addWake            chan struct{}
+	changed            chan changedTitle
 	rssMu              sync.Mutex
 	rssClient          *http.Client
 	communityMu        sync.Mutex
+	traktMu            sync.Mutex
+	traktNotFound      map[traktWriteID]*traktNotFoundRecord
 	nextCheck          time.Time
 	gen                atomic.Uint64
 	friendsSyncRunning atomic.Bool
+	// traktFlushing holds the viewers whose waiting Trakt changes are being
+	// sent after their full mark cleared; traktFlushes counts those runs.
+	// They run on life, which Close ends; closeMu keeps a run from starting
+	// while Close waits for the others.
+	traktFlushing sync.Map
+	traktFlushes  sync.WaitGroup
+	closeMu       sync.Mutex
+	life          context.Context
+	endLife       context.CancelFunc
+}
+
+// Close ends the background work the service started on its own (sending
+// the changes that waited for a full Trakt watchlist) and waits for it. A
+// change being sent is released and waits for the next sync.
+func (s *Service) Close() {
+	s.closeMu.Lock()
+	s.endLife()
+	s.closeMu.Unlock()
+	s.traktFlushes.Wait()
 }
 
 // Generation changes when watchlist membership changes.
@@ -247,7 +276,12 @@ func New(db *sql.DB, o Options) *Service {
 	if o.RSSInterval <= 0 {
 		o.RSSInterval = 5 * time.Minute
 	}
-	return &Service{db: db, o: o, rssClient: rssHTTPClient(o.Client), checkSlot: make(chan struct{}, 1), addWake: make(chan struct{}, 1), addPending: make(map[addedTitle]struct{})}
+	life, endLife := context.WithCancel(context.Background())
+	s := &Service{db: db, o: o, rssClient: rssHTTPClient(o.Client), checkSlot: make(chan struct{}, 1), addWake: make(chan struct{}, 1), addPending: make(map[addedTitle]struct{}), changed: make(chan changedTitle, maxChangedQueued), life: life, endLife: endLife}
+	if o.Waiting != nil {
+		o.Waiting.KeepList(core.WatchlistList, s.storeChange)
+	}
+	return s
 }
 
 func (s *Service) memoKey() string { return fmt.Sprintf("watchlist:settings:%p", s) }
@@ -509,7 +543,7 @@ func (s *Service) SaveSettings(ctx context.Context, v Settings) error {
 // policyFor reads u's policy evidence for titles once, so the checks of
 // those titles on the returned context read none.
 func (s *Service) policyFor(ctx context.Context, u *core.User, titles []core.Title) context.Context {
-	if s.o.PreparePolicy == nil || s.o.Allowed == nil || u == nil || u.IsOwner || len(titles) == 0 {
+	if s.o.PreparePolicy == nil || s.o.Allowed == nil || u == nil || len(titles) == 0 {
 		return ctx
 	}
 	return s.o.PreparePolicy(ctx, u, titles)
@@ -524,7 +558,7 @@ func (s *Service) allowed(ctx context.Context, u *core.User, t *core.Title) bool
 		section = core.LibraryShows
 	}
 	if len(u.AllowedLibraries) > 0 {
-		ok := false
+		ok := s.o.LibraryAllowed != nil && s.o.LibraryAllowed(ctx, u, []core.Title{*t})[t.Key]
 		for _, id := range u.AllowedLibraries {
 			ok = ok || id == section
 		}
@@ -574,6 +608,9 @@ func (s *Service) Remind(ctx context.Context, u *core.User, key core.RatingKey) 
 
 // Contains reports membership from any watchlist source for one viewer.
 func (s *Service) Contains(ctx context.Context, userID int64, key core.RatingKey) (bool, error) {
+	if change, ok := s.waiting(userID)[key.String()]; ok {
+		return change.On, nil
+	}
 	var present bool
 	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM watchlist_items WHERE user_id=? AND item_key=?)`, userID, key).Scan(&present)
 	return present, err
@@ -585,6 +622,7 @@ func (s *Service) ContainsMany(ctx context.Context, userID int64, keys []core.Ra
 	if len(keys) == 0 {
 		return out, nil
 	}
+	waiting := s.waiting(userID)
 	for start := 0; start < len(keys); start += 400 {
 		chunk := keys[start:min(start+400, len(keys))]
 		args := make([]any, 0, len(chunk)+1)
@@ -615,6 +653,13 @@ func (s *Service) ContainsMany(ctx context.Context, userID int64, keys []core.Ra
 			return nil, err
 		}
 		rows.Close()
+	}
+	for _, key := range keys {
+		if change, ok := waiting[key.String()]; ok {
+			if delete(out, key); change.On {
+				out[key] = true
+			}
+		}
 	}
 	return out, nil
 }
@@ -691,14 +736,19 @@ func (s *Service) replace(ctx context.Context, u *core.User, source string, ts [
 	if err != nil {
 		return err
 	}
-	return s.applySnapshot(ctx, u, source, core.WatchlistSnapshot{Titles: ts, Complete: true}, order, nil)
+	return s.applySnapshot(ctx, u, source, core.WatchlistSnapshot{Titles: ts, Complete: true}, order, nil, nil)
 }
 
-func (s *Service) applySnapshot(ctx context.Context, u *core.User, source string, snapshot core.WatchlistSnapshot, order snapshotOrder, count *int) error {
+// applySnapshot applies one read of a source unless a newer read already
+// has. trakt is what Ether knew before a Trakt read, nil for other sources.
+func (s *Service) applySnapshot(ctx context.Context, u *core.User, source string, snapshot core.WatchlistSnapshot, order snapshotOrder, trakt *traktKnown, count *int) error {
 	if err := requireUsableSnapshot(snapshot); err != nil {
 		return err
 	}
 	started := s.o.Now()
+	if err := s.storeWaiting(ctx, u.ID); err != nil {
+		return err
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -713,6 +763,11 @@ func (s *Service) applySnapshot(ctx context.Context, u *core.User, source string
 			return tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM watchlist_items WHERE user_id=? AND source=?`, u.ID, source).Scan(count)
 		}
 		return nil
+	}
+	if trakt != nil {
+		if snapshot, err = s.settleTraktImport(ctx, tx, u.ID, trakt, snapshot); err != nil {
+			return err
+		}
 	}
 	policyCtx := s.policyFor(ctx, u, snapshot.Titles)
 	diff, err := s.reconcileSource(ctx, tx, sourceScope{source: source, viewer: u.ID}, snapshot, func(t *core.Title) bool {
@@ -769,6 +824,9 @@ func (s *Service) syncViewer(ctx context.Context, u *core.User, result *SyncResu
 	if u == nil {
 		return core.ErrUnauthorized
 	}
+	if err := s.storeWaiting(ctx, u.ID); err != nil {
+		return err
+	}
 	s.retryTraktWrites(ctx, u.ID, manualWrite)
 	var errs []error
 	result.Plex = "disabled"
@@ -802,7 +860,7 @@ func (s *Service) syncViewer(ctx context.Context, u *core.User, result *SyncResu
 				var snapshot core.WatchlistSnapshot
 				snapshot, e = s.plex(ctx, token)
 				if e == nil {
-					e = s.applySnapshot(ctx, u, "plex", snapshot, order, &result.Count)
+					e = s.applySnapshot(ctx, u, "plex", snapshot, order, nil, &result.Count)
 				}
 			}
 			if e != nil {
@@ -814,7 +872,7 @@ func (s *Service) syncViewer(ctx context.Context, u *core.User, result *SyncResu
 		}
 	}
 	if cfg.Trakt && s.o.Trakt != nil {
-		errs = append(errs, s.syncSource(ctx, u, "trakt", s.o.Trakt))
+		errs = append(errs, s.syncSource(ctx, u, sourceTrakt, s.o.Trakt))
 	}
 	if s.o.MDBList != nil {
 		errs = append(errs, s.syncSource(ctx, u, "mdblist", s.o.MDBList))
@@ -826,6 +884,12 @@ func (s *Service) syncSource(ctx context.Context, viewer *core.User, name string
 	order, err := s.startSnapshot(ctx, viewer.ID, name)
 	if err != nil {
 		return err
+	}
+	var trakt *traktKnown
+	if name == sourceTrakt {
+		if trakt, err = s.knownOnTrakt(ctx, viewer.ID); err != nil {
+			return err
+		}
 	}
 	var snapshot core.WatchlistSnapshot
 	if src, ok := source.(snapshotSource); ok {
@@ -845,22 +909,7 @@ func (s *Service) syncSource(ctx context.Context, viewer *core.User, name string
 	if err != nil {
 		return err
 	}
-	if name == "trakt" {
-		pending, err := s.pendingTraktRemovals(ctx, viewer.ID)
-		if err != nil {
-			return err
-		}
-		if len(pending) > 0 {
-			filtered := make([]core.Title, 0, len(snapshot.Titles))
-			for _, title := range snapshot.Titles {
-				if !pending[title.Key] {
-					filtered = append(filtered, title)
-				}
-			}
-			snapshot.Titles = filtered
-		}
-	}
-	return s.applySnapshot(ctx, viewer, name, snapshot, order, nil)
+	return s.applySnapshot(ctx, viewer, name, snapshot, order, trakt, nil)
 }
 
 func (s *Service) Items(ctx context.Context, u *core.User) ([]Item, error) {
@@ -884,6 +933,7 @@ const itemOrder = ` ORDER BY added DESC,
 
 func (s *Service) itemsForUser(ctx context.Context, userID int64, policyUser *core.User, key core.RatingKey, includeUnreleased bool) ([]Item, error) {
 	out := []Item{}
+	waiting := s.waiting(userID)
 	query := `SELECT title,source,added,checked,available FROM watchlist_items WHERE user_id=?`
 	args := []any{userID}
 	if key != 0 {
@@ -908,30 +958,26 @@ func (s *Service) itemsForUser(ctx context.Context, userID int64, policyUser *co
 		}
 		if i, ok := byKey[t.Key]; ok {
 			out[i].Sources = append(out[i].Sources, source)
-			if checked > 0 {
-				if ct := time.Unix(checked, 0); out[i].CheckedAt.IsZero() || ct.After(out[i].CheckedAt) {
-					out[i].CheckedAt = ct
-				}
-			}
-			if available > 0 {
-				if at := time.Unix(available, 0); out[i].AvailableAt.IsZero() || at.Before(out[i].AvailableAt) {
-					out[i].AvailableAt = at
-				}
-			}
+			out[i].seen(checked, available)
 			continue
 		}
 		it := Item{Title: t, Sources: []string{source}, AddedAt: time.Unix(added, 0)}
-		if checked > 0 {
-			it.CheckedAt = time.Unix(checked, 0)
-		}
-		if available > 0 {
-			it.AvailableAt = time.Unix(available, 0)
-		}
+		it.seen(checked, available)
 		byKey[t.Key] = len(out)
 		out = append(out, it)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+	if len(waiting) > 0 {
+		added, gone, err := s.waitingItems(ctx, userID, waiting, key)
+		if err != nil {
+			return nil, err
+		}
+		if !includeUnreleased {
+			added = slices.DeleteFunc(added, func(item Item) bool { return !item.Title.IsReleased(s.o.Now()) })
+		}
+		out = append(added, slices.DeleteFunc(out, func(item Item) bool { return gone[item.Title.Key] })...)
 	}
 	// The titles are checked against one read of policy evidence.
 	return s.allowedItems(ctx, policyUser, out), nil
@@ -1059,6 +1105,12 @@ func (s *Service) checkTitle(ctx context.Context, cfg Settings, userID int64, po
 	wasAvailable := !it.AvailableAt.IsZero()
 	res, e := s.resolve(ctx, cfg, resolveUser, resolveTitle)
 	now := s.o.Now().Unix()
+	if errors.Is(e, core.ErrForegroundOnly) {
+		if _, err := s.db.ExecContext(ctx, `UPDATE watchlist_items SET checked=? WHERE user_id=? AND item_key=?`, now, userID, t.Key); err != nil {
+			return err
+		}
+		return nil
+	}
 	// Transient resolver failures do not establish that a stream is absent.
 	if e != nil && !errors.Is(e, core.ErrNotAvailable) {
 		if cfg.CheckHours == 0 {

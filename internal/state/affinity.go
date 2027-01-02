@@ -70,6 +70,9 @@ func (s *State) readFamiliar(ctx context.Context, userID int64, keys []core.Rati
 		return out, nil
 	}
 	const touched = `(view_count>0 OR view_offset_ns>0 OR user_rating>0)`
+	// PostgreSQL expects hundreds of rows in the range of any series and so the first of
+	// them soon, and read the whole history of the household for each series that nobody
+	// has begun. The order takes it to the index.
 	const affinitySQL = `
 SELECT wanted.key, CASE WHEN wanted.series=0 THEN CASE
  WHEN EXISTS (SELECT 1 FROM state_watch WHERE user_id=? AND rating_key=wanted.key AND ` + touched + `) THEN 2
@@ -78,9 +81,9 @@ SELECT wanted.key, CASE WHEN wanted.series=0 THEN CASE
  WHEN EXISTS (SELECT 1 FROM state_watch WHERE user_id=? AND rating_key>=wanted.lo AND rating_key<wanted.hi AND ` + touched + `
    UNION ALL SELECT 1 FROM catalog_allocated_child a JOIN state_watch w ON w.rating_key=a.key
    WHERE a.show_key=wanted.key AND a.kind=4 AND w.user_id=? AND ` + touched + `) THEN 2
- WHEN EXISTS (SELECT 1 FROM state_watch WHERE rating_key>=wanted.lo AND rating_key<wanted.hi AND ` + touched + `
-   UNION ALL SELECT 1 FROM catalog_allocated_child a JOIN state_watch w ON w.rating_key=a.key
-   WHERE a.show_key=wanted.key AND a.kind=4 AND ` + touched + `) THEN 1 ELSE 0 END END
+ WHEN EXISTS (SELECT 1 FROM (SELECT rating_key FROM state_watch WHERE rating_key>=wanted.lo AND rating_key<wanted.hi AND ` + touched + ` ORDER BY rating_key LIMIT 1) one)
+   OR EXISTS (SELECT 1 FROM catalog_allocated_child a WHERE a.show_key=wanted.key AND a.kind=4
+     AND EXISTS (SELECT 1 FROM state_watch w WHERE w.rating_key=a.key AND ` + touched + `)) THEN 1 ELSE 0 END END
 FROM wanted`
 	packed := make([][4]int64, 0, len(keys))
 	for _, key := range keys {

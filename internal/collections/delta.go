@@ -385,8 +385,9 @@ func (s *Service) storeDelta(ctx context.Context, row *specRow, st *deltaState, 
 		matchSet[k] = true
 	}
 	// The evaluated titles that are members: one whose sort key still
-	// holds stays where it is; every other one leaves, and is placed again
-	// below if it still matches.
+	// holds stays where it is; every other one leaves. One that still matches is
+	// placed again below first, and its old row, out of the way until then, goes after that:
+	// a title that moves is in the list all the while (applyMemberPlan).
 	stored := make(map[core.RatingKey]string, len(only))
 	for start := 0; start < len(only); start += memberWriteChunk {
 		part := only[start:min(start+memberWriteChunk, len(only))]
@@ -412,7 +413,7 @@ func (s *Service) storeDelta(ctx context.Context, row *specRow, st *deltaState, 
 			return nil, err
 		}
 	}
-	var place, leave []core.RatingKey
+	var place, leave, moving []core.RatingKey
 	for _, k := range matched.keys {
 		if sortKey, ok := stored[k]; !ok || sortKey != matched.sortKeys[k] {
 			place = append(place, k)
@@ -420,23 +421,32 @@ func (s *Service) storeDelta(ctx context.Context, row *specRow, st *deltaState, 
 	}
 	for _, k := range only {
 		if sortKey, ok := stored[k]; ok && (!matchSet[k] || sortKey != matched.sortKeys[k]) {
-			leave = append(leave, k)
 			res.removedKeys[k] = true
-			if !matchSet[k] {
+			if matchSet[k] {
+				moving = append(moving, k)
+			} else {
+				leave = append(leave, k)
 				res.removed++
 			}
 		} else if !ok && matchSet[k] {
 			res.added++
 		}
 	}
-	for start := 0; start < len(leave); start += memberWriteChunk {
-		part := leave[start:min(start+memberWriteChunk, len(leave))]
-		args := []any{row.id}
-		for _, k := range part {
-			args = append(args, int64(k))
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM collections_members WHERE spec_id=? AND key IN (`+store.Placeholders(len(part))+`)`, args...); err != nil {
-			return nil, err
+	for _, change := range []struct {
+		keys  []core.RatingKey
+		query string
+	}{
+		{leave, `DELETE FROM collections_members WHERE spec_id=?`},
+		{moving, `UPDATE collections_members SET pos=` + leavingDelta + `,sort_key='` + memberLeaving + `' WHERE spec_id=?`},
+	} {
+		for part := range slices.Chunk(change.keys, memberWriteChunk) {
+			args := []any{row.id}
+			for _, k := range part {
+				args = append(args, int64(k))
+			}
+			if _, err := tx.ExecContext(ctx, change.query+` AND key IN (`+store.Placeholders(len(part))+`)`, args...); err != nil {
+				return nil, err
+			}
 		}
 	}
 	res.count = st.memberCount + res.added - res.removed
@@ -473,6 +483,11 @@ func (s *Service) storeDelta(ctx context.Context, row *specRow, st *deltaState, 
 		}
 		i = j
 	}
+	if len(moving) > 0 {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM collections_members WHERE spec_id=? AND sort_key<>'' AND sort_key='`+memberLeaving+`'`, row.id); err != nil {
+			return nil, err
+		}
+	}
 	// A delta that moved nothing keeps the build's name, so cached member
 	// sets stay current.
 	changed := len(leave) > 0 || len(place) > 0
@@ -500,11 +515,19 @@ func (s *Service) storeDelta(ctx context.Context, row *specRow, st *deltaState, 
 	return res, nil
 }
 
+// memberLeaving is the sort key of a row whose member has or gets another row, within
+// the transaction that moves it. It sorts before every real one.
+const memberLeaving = "!"
+
+// leavingDelta is where such a row waits: below every leavingPos, which a placement of the
+// same delta can need for the same position. The lowest is the lowest number there is.
+var leavingDelta = fmt.Sprintf("-1-pos-%d", memberPosMax)
+
 // memberNeighbour reads the stored member just before (or after) sortKey.
 func memberNeighbour(ctx context.Context, tx *sql.Tx, id int64, sortKey string, before bool) (*memberRow, error) {
 	q := `SELECT pos,key,shared,sort_key FROM collections_members WHERE spec_id=? AND sort_key<>'' AND sort_key>? ORDER BY sort_key LIMIT 1`
 	if before {
-		q = `SELECT pos,key,shared,sort_key FROM collections_members WHERE spec_id=? AND sort_key<>'' AND sort_key<? ORDER BY sort_key DESC LIMIT 1`
+		q = `SELECT pos,key,shared,sort_key FROM collections_members WHERE spec_id=? AND sort_key>'` + memberLeaving + `' AND sort_key<>'' AND sort_key<? ORDER BY sort_key DESC LIMIT 1`
 	}
 	var r memberRow
 	var key int64
@@ -562,7 +585,7 @@ func (s *Service) placeMembers(ctx context.Context, tx *sql.Tx, id int64, before
 		}
 		plan := &memberPlan{}
 		for _, i := range moved {
-			plan.deletes = append(plan.deletes, rows[i].pos)
+			plan.leave(rows[i].pos, true)
 		}
 		for i := range rows {
 			if fixed[i] {
@@ -583,7 +606,7 @@ func memberWindow(ctx context.Context, tx *sql.Tx, id int64, pos int64, width in
 	q := `SELECT pos,key,shared,sort_key FROM collections_members WHERE spec_id=? AND pos>=? ORDER BY pos LIMIT ?`
 	bound := memberPosMax
 	if left {
-		q = `SELECT pos,key,shared,sort_key FROM collections_members WHERE spec_id=? AND pos<=? ORDER BY pos DESC LIMIT ?`
+		q = `SELECT pos,key,shared,sort_key FROM collections_members WHERE spec_id=? AND pos<=? AND pos>=0 ORDER BY pos DESC LIMIT ?`
 		bound = -1
 	}
 	rows, err := tx.QueryContext(ctx, q, id, pos, width+2)
@@ -672,14 +695,14 @@ func (s *Service) deltaPosition(ctx context.Context) (epoch, pos int64, err erro
 }
 
 // onlySnapshot reads a delta's titles.
-func (s *Service) onlySnapshot(ctx context.Context, keys []core.RatingKey, now time.Time) (*snapshot, error) {
+func (s *Service) onlySnapshot(ctx context.Context, keys []core.RatingKey, withCredits bool, now time.Time) (*snapshot, error) {
 	var catKeys []core.RatingKey
 	for _, k := range keys {
 		if !k.IsPluginKey() && (k.Kind() == core.KindMovie || k.Kind() == core.KindShow) {
 			catKeys = append(catKeys, k)
 		}
 	}
-	items, err := s.namedCatalogue(ctx, catKeys, now, true)
+	items, err := s.namedCatalogue(ctx, catKeys, now, withCredits)
 	if err != nil {
 		return nil, err
 	}

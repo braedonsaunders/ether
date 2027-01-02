@@ -159,7 +159,7 @@ func (s *Store) takeUp(ctx context.Context, tx *sql.Tx, k Keep, batch string, wa
 				}
 			}
 		}
-	} else if once, err := in.applied(ctx, "keep", everHeldStep); err != nil {
+	} else if once, err := in.applied(ctx, "keep", SchemaStep); err != nil {
 		return err
 	} else if once {
 		never += ` AND ever_held=0`

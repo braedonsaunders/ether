@@ -54,7 +54,7 @@ type DownloadRemuxRequest struct {
 	EndedAt time.Duration
 }
 
-// DownloadRemuxer copies a resolved source into a temporary faststart MP4.
+// DownloadRemuxer copies a resolved source into a temporary MP4.
 // Implemented by internal/transcode. The returned path is owned by the
 // remuxer until ReleaseDownload is called; files are never kept
 // permanently and are bounded by a disk budget.

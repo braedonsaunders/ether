@@ -7,6 +7,8 @@ type seasonProjection struct {
 	added    string
 	eligible string
 	listable string
+	// listableAlone is listable for a season whose series has no stored episode.
+	listableAlone string
 }
 
 func seasonEpisodes(alias string) string {
@@ -56,6 +58,8 @@ func seasonDates(alias string, now int64, episodeHint, airedHint, scope string) 
 			" WHEN " + alias + ".release_known=0 OR (" + premiered + ") THEN (SELECT COUNT(*)" + aired + ") ELSE 0 END",
 		listable: "((" + premiered + ") AND (" + hasAired + " OR " + fallback + " OR " + alias + ".manual_type='season'))" +
 			" OR (" + alias + ".season=0 AND " + alias + ".release_known=0 AND (" + hasAired + " OR " + alias + ".manual_type='season'))",
+		listableAlone: "((" + premiered + ") AND (" + alias + ".child_count>0 OR " + alias + ".manual_type='season'))" +
+			" OR (" + alias + ".season=0 AND " + alias + ".release_known=0 AND " + alias + ".manual_type='season')",
 	}
 }
 

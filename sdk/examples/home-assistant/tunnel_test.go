@@ -3,19 +3,36 @@ package homeassistant_test
 import (
 	"context"
 	"encoding/json"
-	"github.com/braedonsaunders/ether/internal/plugins/remotetest"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/plugins/remote"
+	"github.com/braedonsaunders/ether/internal/plugins/remotetest"
+	"github.com/braedonsaunders/ether/sdk/examples/internal/exampletest"
 )
 
 func TestPlaybackThroughTunnel(t *testing.T) {
+	stage := filepath.Join(t.TempDir(), "sidecar")
+	if out, err := exec.Command("python3", "stage.py", stage).CombinedOutput(); err != nil {
+		t.Fatalf("stage sidecar: %v: %s", err, out)
+	}
+	pkg := exampletest.Pack(t, stage)
+	installed := t.TempDir()
+	for path, data := range pkg.Files {
+		dst := filepath.Join(installed, path)
+		if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dst, data, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	events := make(chan string, 1)
 	ha := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer fixture-token" {
@@ -31,6 +48,8 @@ func TestPlaybackThroughTunnel(t *testing.T) {
 	defer server.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(ctx, "python3", "-c", `from plugin import home_assistant, serve; import sys; serve(home_assistant, mode='tunnel', tunnel_url=sys.argv[1], credential='fixture-credential', background=False)`, "ws"+strings.TrimPrefix(server.URL, "http"))
+	cmd.Dir = installed
+	cmd.Stderr = os.Stderr
 	cmd.Env = append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1")
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)

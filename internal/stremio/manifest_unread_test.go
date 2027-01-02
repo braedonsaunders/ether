@@ -77,7 +77,7 @@ var (
 
 // An add-on whose manifest cannot be read was not asked about a title it
 // might take by another id. That is a failed source, not an empty answer:
-// nothing is kept, and the next search asks once the manifest is back.
+// nothing is kept, and the next allowed search asks once the manifest is back.
 func TestUnreadManifestIsNotAnEmptyAnswer(t *testing.T) {
 	for name, manifest := range map[string]func(*http.Request) (*http.Response, error){
 		"server error": answer(http.StatusInternalServerError, "", ""),
@@ -88,7 +88,7 @@ func TestUnreadManifestIsNotAnEmptyAnswer(t *testing.T) {
 		"empty object": answer(http.StatusOK, `{}`, ""),
 		"only an id":   answer(http.StatusOK, `{"id":"x"}`, ""),
 	} {
-		t.Run(name, func(t *testing.T) {
+		check := func(t *testing.T) {
 			a := &manifestAddon{manifest: manifest, streams: answer(http.StatusOK, movieStreams("", hashA), "")}
 			c, _ := a.client(t)
 			rels, incomplete, err := covered(t, c, tmdbMovie)
@@ -99,11 +99,19 @@ func TestUnreadManifestIsNotAnEmptyAnswer(t *testing.T) {
 				t.Errorf("error shows the add-on's path: %v", err)
 			}
 			a.manifest = answer(http.StatusOK, tmdbManifest, "")
+			if name == "refused" {
+				rels, incomplete, err = covered(t, c, tmdbMovie)
+				if !errors.Is(err, core.ErrSourceAuth) || len(rels) != 0 || !incomplete || len(a.asked) != 0 {
+					t.Errorf("account resting: rels=%d incomplete=%v err=%v asked=%v", len(rels), incomplete, err, a.asked)
+				}
+				time.Sleep(5 * time.Minute) // first account pause, on the synctest clock
+			}
 			rels, incomplete, err = covered(t, c, tmdbMovie)
 			if err != nil || len(rels) != 1 || incomplete || strings.Join(a.asked, ",") != "movie/tmdb:603.json" {
 				t.Errorf("manifest back: rels=%d incomplete=%v err=%v asked=%v", len(rels), incomplete, err, a.asked)
 			}
-		})
+		}
+		t.Run(name, func(t *testing.T) { synctest.Test(t, check) })
 	}
 }
 

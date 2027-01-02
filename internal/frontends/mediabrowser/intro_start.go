@@ -1,6 +1,7 @@
 package mediabrowser
 
 import (
+	"context"
 	"crypto/subtle"
 	"net/http"
 	"strings"
@@ -215,7 +216,9 @@ func (i *instance) resumeIntroStart(r *http.Request, entry *introStart, resource
 		stream.StartedDecision = &plan.Decision
 		path, err := i.host.Sessions.StartStream(r.Context(), access, session.ID, stream)
 		if err != nil {
-			_ = i.host.Sessions.Stop(r.Context(), access, session.ID)
+			_ = frontend.StopAfterRequest(r.Context(), func(ctx context.Context) error {
+				return i.host.Sessions.Stop(ctx, access, session.ID)
+			})
 			return ""
 		}
 		entry.sessionID, entry.path = session.ID, path

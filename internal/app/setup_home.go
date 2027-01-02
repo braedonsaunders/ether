@@ -20,7 +20,7 @@ func (a *App) seedInitialHome(ctx context.Context) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	unlock, err := store.SessionLock(ctx, a.db, "initial-home-setup")
+	unlock, err := store.PersonSessionLock(ctx, a.db, "initial-home-setup")
 	if err != nil {
 		return err
 	}

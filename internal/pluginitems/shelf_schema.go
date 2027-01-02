@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -224,20 +225,7 @@ func shelfPostingIndex(ord int) string {
 }
 
 func shelfLibraryIDs(ctx context.Context, q queryer, query string, args ...any) ([]core.LibraryID, error) {
-	rows, err := q.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var libraries []core.LibraryID
-	for rows.Next() {
-		var library core.LibraryID
-		if err := rows.Scan(&library); err != nil {
-			return nil, err
-		}
-		libraries = append(libraries, library)
-	}
-	return libraries, rows.Err()
+	return rowset.Values[core.LibraryID](q.QueryContext(ctx, query, args...))
 }
 
 // retiredShelfObject names one table or index of the first shelf admission

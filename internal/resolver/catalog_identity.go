@@ -745,3 +745,28 @@ func clearIdentityVariants(cands []candidate) []candidate {
 	}
 	return out
 }
+
+// otherEpisodeTitles lists stored names of the series' other episodes,
+// without names shared with t, for open-time file checks.
+func (f localIdentity) otherEpisodeTitles(t *core.Title) []string {
+	if t == nil {
+		return nil
+	}
+	return core.OtherEpisodeTitles(f.EpisodeIdentity, t.Key, t.Title)
+}
+
+// EpisodeTitlesForKeep rebuilds the bounded list of the series' other
+// episode titles for a stored dubbed target (a choice keeps only
+// TitleLanguages), from the current catalogue. Nil when the list cannot be
+// rebuilt completely, so the strict file check applies.
+func (s *Service) EpisodeTitlesForKeep(ctx context.Context, t *core.Title) []string {
+	if t == nil {
+		return nil
+	}
+	identity := s.localEpisodeIdentity(ctx, t, searchRequestFor(t), nil)
+	titles := identity.otherEpisodeTitles(t)
+	if len(titles) == 0 {
+		return nil
+	}
+	return titles
+}

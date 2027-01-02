@@ -60,6 +60,13 @@ type Service struct {
 	logger *slog.Logger
 	jobsMu sync.Mutex
 	jobs   map[string]*previewJob
+	// previews holds each viewer's latest preview and imports the import jobs
+	// by plan, so a reloaded page can find them.
+	previews   map[int64]*previewJob
+	imports    map[string]*importJob
+	jobsCtx    context.Context
+	jobsCancel context.CancelFunc
+	running    sync.WaitGroup
 }
 
 type Options struct {
@@ -85,7 +92,8 @@ func New(db *sql.DB, catalog core.Catalog, opts ...Options) *Service {
 	if o.State == nil {
 		o.State = state.New(db, state.Options{})
 	}
-	return &Service{db: db, catalog: catalog, state: o.State, users: o.Users, logger: o.Logger, client: &http.Client{Timeout: 45 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Service{jobsCtx: ctx, jobsCancel: cancel, db: db, catalog: catalog, state: o.State, users: o.Users, logger: o.Logger, client: &http.Client{Timeout: 45 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}}
 }
 
 type Viewer struct {
@@ -823,6 +831,12 @@ func (s *Service) savePlan(ctx context.Context, p Plan) (Plan, error) {
 	return p, e
 }
 func (s *Service) Import(ctx context.Context, id string) (Plan, error) {
+	return s.importPlan(ctx, id, nil)
+}
+
+// importPlan writes a reviewed plan in one transaction. progress, when set,
+// hears how many titles of how many are written.
+func (s *Service) importPlan(ctx context.Context, id string, progress func(done, total int)) (Plan, error) {
 	var p Plan
 	var document string
 	var imported bool
@@ -843,7 +857,7 @@ func (s *Service) Import(ctx context.Context, id string) (Plan, error) {
 		return p, err
 	}
 	err = s.state.ImportTransaction(ctx, func(tx *sql.Tx) (state.ImportBatch, error) {
-		var batch state.ImportBatch
+		batch := state.ImportBatch{Progress: progress}
 		// A State's write mutex belongs to one node. Serialize the import
 		// transaction in the shared database too: both the plan's imported
 		// flag and source-to-list mappings use read-then-write decisions.

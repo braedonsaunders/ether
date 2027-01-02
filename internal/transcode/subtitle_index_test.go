@@ -55,6 +55,7 @@ type testLine struct {
 	text     []byte
 	indexed  bool
 	clusterW int
+	video    int // bytes of picture in the line's cluster
 }
 
 // testMKV builds a Matroska file: a video track, a SubRip track and an ASS
@@ -91,7 +92,7 @@ func testMKV(t *testing.T, lines []testLine, frames map[uint64]int) []byte {
 		body := append(append(append([]byte(nil), seekHead...), info...), tracks...)
 		var clusterPos, relPos []uint64
 		for i, l := range lines {
-			lead := ebmlEl(mkvSimpleBlock, 0, []byte{0x81, 0, 0, 0x80, 1, 2, 3}) // a video frame first
+			lead := ebmlEl(mkvSimpleBlock, 0, append([]byte{0x81, 0, 0, 0x80, 1, 2, 3}, make([]byte, l.video)...)) // a video frame first
 			frame := l.text
 			block := ebmlEl(mkvBlockGroup, 0, ebmlEl(mkvBlock, 0, append([]byte{0x80 | byte(l.track), 0, 0, 0}, frame...)), ebmlU(mkvBlockDuration, l.dur))
 			cluster := ebmlEl(mkvCluster, lines[i].clusterW, ebmlU(mkvTimestamp, l.at), lead, block)

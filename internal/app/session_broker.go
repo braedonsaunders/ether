@@ -17,6 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/extras"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/compactids"
+	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	playlimits "github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
@@ -33,12 +34,17 @@ func (a *App) buildSessionEvents(context.Context, config.Config) error {
 	return nil
 }
 
-func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, error) {
+func (a *App) newSessionBroker(events *sessions.EventBus, grants *identity.Grants) (*sessions.Broker, error) {
 	deviceIDs, err := compactids.New(a.db)
 	if err != nil {
 		return nil, err
 	}
 	tc := a.activeTranscoder()
+	// A typed nil resolver makes the optional trace source look present.
+	var traces core.DecisionTraceSource
+	if a.resolver != nil {
+		traces = a.resolver
+	}
 	var live sessions.LiveBackend
 	if a.livetv != nil {
 		live = sessionLive{service: a.livetv, app: a, cached: a.catalog.CachedGet}
@@ -66,7 +72,10 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 	if a.cache != nil {
 		discCacheDir = filepath.Join(a.cache.Directory(), "disc-menus")
 	}
-	return sessions.NewBroker(sessions.BrokerDeps{SurfacePolicy: sessionPolicy,
+	return sessions.NewBroker(sessions.BrokerDeps{Plays: a.playStore(), SurfacePolicy: sessionPolicy,
+		DeviceSignedIn: func(ctx context.Context, viewerID int64, surface core.Protocol, deviceID string) (bool, error) {
+			return grants.DeviceSignedIn(ctx, viewerID, string(surface), deviceID)
+		},
 		// The answer to a Play doesn't need the number, and a new one is a write.
 		// It waits beside the answer when something holds the database.
 		PublishDeviceID: func(_ context.Context, deviceID string) {
@@ -148,12 +157,14 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 		Coordination:            a.sessionCoordination,
 		OnProfileDiagnostic:     scorecardProfileDiagnostic(a),
 		DB:                      a.db, Cluster: a.clusterNode(), Live: live,
-		Logger:               a.log.With("component", "sessions"),
-		Downloads:            a.downloadRemuxer,
-		DecisionTraces:       a.resolver,
-		LookupVersionRelease: (surfaceEditions{app: a}).lookupRecentRelease,
-		VersionIDKey:         a.cfg.DerivedKey("ether-version-id-v1"),
-		ProjectVersionSlots:  (surfaceEditions{app: a}).VersionSlots,
+		ForwardSession:           a.forwardSessionRequest,
+		Logger:                   a.log.With("component", "sessions"),
+		Downloads:                a.downloadRemuxer,
+		DecisionTraces:           traces,
+		LookupVersionRelease:     (surfaceEditions{app: a}).lookupRecentRelease,
+		VersionIDKey:             a.cfg.DerivedKey("ether-version-id-v1"),
+		ProjectVersionSlots:      (surfaceEditions{app: a}).VersionSlots,
+		VersionSourceUnavailable: (surfaceEditions{app: a}).VersionSourceUnavailable,
 		VersionDiscoveryOnPlay: func(ctx context.Context, protocol frontend.Protocol, viewer *core.Viewer, title *core.Title) bool {
 			return (surfaceEditions{app: a, surface: string(protocol)}).VersionDiscoveryOnPlay(ctx, viewer, title)
 		},
@@ -196,6 +207,7 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 			}
 			return a.catalog.StoredTitle(ctx, key)
 		},
+		StartAllowed: a.startAllowed,
 		ContentGuideDecision: func(ctx context.Context, v *core.Viewer, title *core.Title) error {
 			if v == nil || !a.safety.ForUser(v).ContentGuideEnabled {
 				return nil
@@ -258,7 +270,7 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 		RemoteUploadCap:     a.remoteUploadCap,
 		ReserveUploadCap:    a.uploadBudget.ReserveNewStream,
 		RecordUploadCap:     a.recordUploadCap,
-		VideoTranscodingOff: func() bool { return a.cfg.Read().Transcode.VideoTranscodingOff() },
+		VideoTranscodingOff: func() bool { return a.cfg.Read().Transcode.VideoTranscodingOff() || a.videoPoolEmpty() },
 		OnTimelineContext: func(ctx context.Context, v *core.Viewer, key core.RatingKey, pos, dur time.Duration, playState string) {
 			if playState == "playing" && a.personalize != nil {
 				a.personalize.NotePlayback(v, key)
@@ -450,17 +462,7 @@ func (a *App) librarySessionTitle(ctx context.Context, v *core.Viewer, key core.
 				continue
 			}
 		}
-		published := false
-		for protocol := range libraryPresentations {
-			if app := core.LiveApp(ctx); app != "" && app != string(protocol) {
-				continue
-			}
-			if _, _, ok := presentLibraryForProtocol(lib.Present, protocol, lib.MediaType); ok {
-				published = true
-				break
-			}
-		}
-		if !published {
+		if !libraryPublished(ctx, lib) {
 			continue
 		}
 		membershipKey := libraryProfileKey(title)
@@ -499,6 +501,107 @@ func (a *App) sessionLocalMovie(ctx context.Context, viewer *core.User, key core
 		}
 	}
 	return nil, nil
+}
+
+// startAllowed asks the rules of the catalogue for a title that is about to play, and for
+// its show. An item of a plugin or of a personal library has none: its library is what
+// admits it. Where no rule hides anything, nothing is read. What a library of folders lists
+// for the viewer starts, and details that are missing are fetched before a title is refused
+// for them. A read that fails allows nothing.
+func (a *App) startAllowed(ctx context.Context, v *core.Viewer, title *core.Title) error {
+	if a.catalog == nil || title.Key.IsPluginKey() || a.isPersonalLocalKey(title.Key) || a.spikeLibrary != nil && title.Key.Kind() == core.KindLocal {
+		return nil
+	}
+	if !title.Adult && a.catalog.HidesNothing(v) {
+		return nil
+	}
+	rules := frontend.Visibility{Policy: startRules{a}, GetTitle: a.catalog.CachedGet}
+	allowed := func(title *core.Title) bool {
+		return rules.Playable(ctx, v, title) || a.foldersList(ctx, v, title)
+	}
+	if allowed(title) {
+		return nil
+	}
+	judged := title.Key // the rules know films and shows
+	if title.ShowKey != 0 {
+		judged = title.ShowKey
+	}
+	if !a.catalog.FetchMissingDetails(ctx, judged) {
+		return core.ErrNotFound
+	}
+	if known, err := a.catalog.CachedGet(ctx, title.Key); err == nil {
+		title = known // an episode has its show's rating
+	}
+	if allowed(title) {
+		return nil
+	}
+	return core.ErrNotFound
+}
+
+// foldersList reports whether a library of folders that the viewer may open lists this film
+// or this show, or has this very episode and lists its show. Such a library asks some of the rules
+// only of what it does not have as a file, so one file does not open the whole show.
+func (a *App) foldersList(ctx context.Context, v *core.Viewer, title *core.Title) bool {
+	if title.Key.Kind() == core.KindMovie {
+		films, err := a.viewerLocalMoviesNow(ctx, v, []core.RatingKey{title.Key})
+		_, ok := films[title.Key]
+		return err == nil && ok
+	}
+	show := title.Key
+	if show.Kind() == core.KindEpisode {
+		show = title.ShowKey
+	}
+	if a.libraries == nil || v == nil || show.Kind() != core.KindShow {
+		return false
+	}
+	libs, err := a.libraries.ListCurrent(ctx)
+	if err != nil {
+		return false
+	}
+	ctx = core.WithCatalogViewer(ctx, v)
+	for _, lib := range libs {
+		if !lib.FolderOnly() || lib.Hidden || lib.RulesBroken || !frontend.SectionAllowed(v, int(lib.ID)) || !libraryPublished(ctx, lib) {
+			continue
+		}
+		if title.Key != show {
+			if ok, err := a.catalog.TitleInFilter(ctx, libraryTitleAccessFilter(lib, title.Key), title.Key); err != nil || !ok {
+				continue
+			}
+		}
+		listed := libraryScopeFilter(lib, core.Filter{MaxContentRating: v.MaxContentRating})
+		if listed.Type != "" && listed.Type != core.TypeShow {
+			continue
+		}
+		listed.Type = core.TypeShow
+		if shows, err := a.catalog.LocalLibraryTitles(ctx, listed, []core.RatingKey{show}); err == nil && len(shows) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// libraryPublished reports whether the app of this request shows the library, or any app
+// where the request names none.
+func libraryPublished(ctx context.Context, lib core.Library) bool {
+	for protocol := range libraryPresentations {
+		if app := core.LiveApp(ctx); app != "" && app != string(protocol) {
+			continue
+		}
+		if _, _, ok := presentLibraryForProtocol(lib.Present, protocol, lib.MediaType); ok {
+			return true
+		}
+	}
+	return false
+}
+
+type startRules struct{ app *App }
+
+func (p startRules) Allowed(v *core.User, t *core.Title) bool {
+	return p.AllowedInContext(context.Background(), v, t)
+}
+
+func (p startRules) AllowedInContext(ctx context.Context, v *core.User, t *core.Title) bool {
+	return p.app.catalog.RulesAllow(ctx, v, t)
 }
 
 // Library publication is evaluated separately from mandatory viewer safety.

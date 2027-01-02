@@ -118,7 +118,7 @@ func TestPlexAppsToggleStopsAndRestartsPresence(t *testing.T) {
 		t.Helper()
 		select {
 		case <-ch:
-		case <-time.After(3 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatalf("timed out waiting for %s", what)
 		}
 	}

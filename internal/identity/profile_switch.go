@@ -284,7 +284,7 @@ func (g *Grants) SwitchProfile(ctx context.Context, req frontend.ProfileSwitchRe
 	if err := g.commitProfiles(tx); err != nil {
 		return frontend.ProfileSwitchResult{}, err
 	}
-	g.notifyProfileRevocations([]string{current.family})
+	g.notifyProfileRevocation(current.family, current.active)
 	g.emitRevoked(current.active, "device", "profile_switch")
 	return result, nil
 }

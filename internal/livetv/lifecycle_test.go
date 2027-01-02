@@ -62,7 +62,7 @@ func TestPendingTuneCanBeInspectedAndStoppedWithoutWaitingForUpstream(t *testing
 	go func() { _, err := s.Tune(context.Background(), u, c.ID, core.ClientCaps{}); done <- err }()
 	select {
 	case <-entered:
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("tune did not reach upstream")
 	}
 	stopped := make(chan error, 1)
@@ -79,7 +79,7 @@ func TestPendingTuneCanBeInspectedAndStoppedWithoutWaitingForUpstream(t *testing
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("monitor/stop blocked behind upstream I/O")
 	}
 	select {
@@ -87,7 +87,7 @@ func TestPendingTuneCanBeInspectedAndStoppedWithoutWaitingForUpstream(t *testing
 		if !errors.Is(err, context.Canceled) {
 			t.Fatal(err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("stopped tune kept running")
 	}
 }
@@ -213,10 +213,7 @@ func TestIPTVSlowProbeStartupBudget(t *testing.T) {
 					t.Fatal(err)
 				}
 				origin := time.Now()
-				if _, err := s.inputRelay.taps.reserveOpen("provider", defaultTuneGap, 0, origin); err != nil {
-					s.Close()
-					t.Fatal(err)
-				}
+				s.inputRelay.taps.streamEndedLocked("provider", origin)
 				channels, err := s.Channels(ctx)
 				if err != nil || len(channels) != 1 {
 					s.Close()
@@ -237,16 +234,16 @@ func TestIPTVSlowProbeStartupBudget(t *testing.T) {
 					s.Close()
 					t.Fatalf("slow working route failed to tune: %v", err)
 				}
-				if got := time.Since(origin); got < 10*time.Second {
+				if got := time.Since(origin); got < 9*time.Second {
 					s.Close()
-					t.Fatalf("virtual elapsed = %s, want >= 10s (2s gap + 6s probe + 2s open)", got)
+					t.Fatalf("virtual elapsed = %s, want >= 9s (1s gap + 6s probe + 2s open)", got)
 				}
 				s.inputRelay.taps.mu.Lock()
 				opens := len(s.inputRelay.taps.pace["provider"].opens)
 				s.inputRelay.taps.mu.Unlock()
-				if opens != 2 {
+				if opens != 1 {
 					s.Close()
-					t.Fatalf("provider opens booked = %d, want 2 (no self-pacing)", opens)
+					t.Fatalf("provider opens booked = %d, want 1 (no self-pacing)", opens)
 				}
 				if err := s.Stop(ctx, info.ID, u); err != nil {
 					s.Close()

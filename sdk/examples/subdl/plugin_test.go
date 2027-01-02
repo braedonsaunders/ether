@@ -12,6 +12,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
+	"github.com/braedonsaunders/ether/sdk/examples/internal/exampletest"
 )
 
 type fixtureHost struct {
@@ -52,18 +53,11 @@ func (h *fixtureHost) HTTPFetch(_ context.Context, req plugins.FetchRequest) (pl
 	return plugins.FetchResponse{Status: 200, Body: b}, err
 }
 func TestHostedSearchAndPick(t *testing.T) {
-	manBytes, err := os.ReadFile("manifest.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	man, err := plugins.ParseManifest(manBytes)
-	if err != nil {
-		t.Fatal(err)
-	}
+	pkg := exampletest.Pack(t, ".")
 	host := &fixtureHost{missingKey: true}
 	eng := wasm.NewEngine(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	defer eng.Close()
-	rt, err := plugins.HostedRuntimeFactory(eng)(plugins.Installed{ID: man.ID, Manifest: man, Host: host, Files: func(path string) ([]byte, bool) { b, e := os.ReadFile(path); return b, e == nil }})
+	rt, err := plugins.HostedRuntimeFactory(eng)(exampletest.Installed(pkg, host))
 	if err != nil {
 		t.Fatal(err)
 	}

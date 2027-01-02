@@ -5,8 +5,6 @@ import (
 	"database/sql"
 	"log/slog"
 	"time"
-
-	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // An account that refused an add because it is full takes none before a time.
@@ -18,15 +16,12 @@ import (
 //
 // Pauses before a send are not kept here. The provider layer knows them, and to
 // ask it again sends nothing.
-const roomStep = 46
-
-func init() {
-	store.Register("keep", roomStep, `
+const roomTables = `
 CREATE TABLE keep_account_full(
  credential_fp TEXT PRIMARY KEY,
  until BIGINT NOT NULL
-);`)
-}
+);
+`
 
 // FullAccounts are those of the accounts with these credentials that are known
 // to be full at now, each with the time until when.
@@ -35,7 +30,7 @@ func (s *Store) FullAccounts(ctx context.Context, credentials []string, now time
 	if len(credentials) == 0 {
 		return out, nil
 	}
-	if ok, err := s.applied(ctx, "keep", roomStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return out, err
 	}
 	return out, s.each(ctx, `SELECT credential_fp,until FROM keep_account_full WHERE until>? AND credential_fp IN (`+marks(len(credentials))+`)`, func(rows *sql.Rows) error {
@@ -80,7 +75,7 @@ func (s *Store) freesRoom(ctx context.Context, d Dispatch, in Settlement) (bool,
 	if !d.Charged || in.Receipt.Outcome != ReceiptNone || in.Reading.Item != ItemUsable && in.Reading.Item != ItemFailed && in.Reading.Item != ItemAbsent {
 		return false, nil
 	}
-	if ok, err := s.applied(ctx, "keep", stallStep, roomStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return false, err
 	}
 	var seen bool
@@ -147,7 +142,7 @@ func (s *Store) wakeForRoom(ctx context.Context, account string) {
 
 // askForAccounts is askAccounts now, in a caller's transaction.
 func (s *Store) askForAccounts(ctx context.Context) error {
-	if ok, err := s.applied(ctx, "keep", seasonTurnStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return err
 	}
 	at, err := s.DatabaseTime(ctx)
@@ -176,7 +171,7 @@ func (s *Store) AccountsEdited(ctx context.Context) (int, error) {
 		if err := st.askForAccounts(ctx); err != nil {
 			return 0, err
 		}
-		if ok, err := st.applied(ctx, "keep", roomStep); err != nil || !ok {
+		if ok, err := st.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 			return n, err
 		}
 		// The leadership before the table (locks.go).

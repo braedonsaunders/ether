@@ -14,8 +14,12 @@ import (
 func (s *Server) liveHomeRows(r *http.Request, limit int) ([]model.Hub, error) {
 	var out []model.Hub
 	pr := FromContext(r.Context())
+	// Events come from plugins, so this row does not need Live TV.
+	if row := s.upcomingEventsHub(r, limit); row != nil {
+		out = append(out, *row)
+	}
 	if !s.liveTVEnabled() {
-		return nil, nil
+		return out, nil
 	}
 	if source, ok := s.svc().liveTV.(frontend.LiveHomeShelves); ok {
 		var kinds []string
@@ -34,7 +38,7 @@ func (s *Server) liveHomeRows(r *http.Request, limit int) ([]model.Hub, error) {
 		}
 		if err != nil {
 			s.log.Warn("Live TV Home rows", "err", err)
-			homeRowLeftOut(r.Context(), homeFailedRowRetry)
+			homeSourceFailed(r.Context(), err)
 		}
 		for _, kind := range kinds {
 			row := rows[kind]
@@ -68,9 +72,16 @@ func (s *Server) liveHomeShelf(r *http.Request, id string, row frontend.LiveHome
 	}
 	now := s.now()
 	items := make([]frontend.LiveTVProgramme, 0, len(row.Channels))
+	known := make(map[string]bool, len(row.Channels))
 	for _, p := range row.Programmes {
+		known[p.ChannelID] = true
 		if !p.Start.After(now) && p.End.After(now) {
 			items = append(items, p)
+		}
+	}
+	for _, c := range row.Channels { // a channel without a guide has its own card
+		if !known[c.ID] {
+			items = append(items, frontend.LiveTVProgramme{ChannelID: c.ID})
 		}
 	}
 	titleKind := id
@@ -87,7 +98,7 @@ func (s *Server) liveHomeShelf(r *http.Request, id string, row frontend.LiveHome
 func (s *Server) handleLiveHomeRow(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "row")
 	source, ok := s.svc().liveTV.(frontend.LiveHomeShelves)
-	if !ok || !frontend.IsLiveHomeSource(id) || !s.liveHomeRowEnabled(r, id) {
+	if !ok || id == frontend.UpcomingEvents || !frontend.IsLiveHomeSource(id) || !s.liveHomeRowEnabled(r, id) {
 		http.NotFound(w, r)
 		return
 	}

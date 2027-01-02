@@ -2,6 +2,7 @@ import { localized, t, tc, tn } from "../i18n";
 import type { AdminsSession } from "./admins";
 import { ApiError, apiFetch, errorMessage } from "./api";
 import { relativeTime } from "./format";
+import { keepShown } from "./keepShown";
 
 /** What becomes of a list's titles (docs/admin-api.md, "Kept lists"). */
 export type KeptListTitleState =
@@ -171,7 +172,7 @@ export function keptListAccess(admins: AdminsSession | null | undefined, source:
   const others = source.startsWith("watchlist:") && source !== `watchlist:${admins?.id}`;
   const may = (what: "view" | "manage") =>
     has("sources", what) && (!others || (has("viewers", what) && has("library", "view")));
-  return { view: may("view"), manage: may("manage") };
+  return { view: keepShown() && may("view"), manage: keepShown() && may("manage") };
 }
 
 /** Collections that are no lists as they are made now: nothing is offered for them. */

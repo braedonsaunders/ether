@@ -2,6 +2,7 @@ package debrid
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -30,8 +31,14 @@ func TestPackOfSeveralShowsGivesTheOwnFile(t *testing.T) {
 			{Path: "Copper.Harbor.S01E03.mkv", Size: small}, {Path: "S01E03.mkv", Size: small}, {Path: "Willow.Station.S01E03.mkv", Size: large}}},
 		{name: "only a group tag in front", want: "[Harbor] S01E03.mkv", files: []File{
 			{Path: "Copper.Harbor.S01E03.mkv", Size: small}, {Path: "[Harbor] S01E03.mkv", Size: large}}},
-		{name: "no own file", want: "Willow.Station.S01E03.mkv", files: []File{
+		{name: "only another show has the episode", files: []File{
 			{Path: "Copper.Harbor.S01E01.mkv", Size: small}, {Path: "Willow.Station.S01E03.mkv", Size: large}}},
+		{name: "two other shows have the episode", files: []File{
+			{Path: "Kupferhafen.S01E01.mkv", Size: small}, {Path: "Willow.Station.S01E03.mkv", Size: large}, {Path: "Amber.Coast.S01E03.mkv", Size: large}}},
+		{name: "no file names the wanted show", want: "Willow.Station.S01E03.mkv", files: []File{
+			{Path: "Willow.Station.S01E01.mkv", Size: small}, {Path: "Willow.Station.S01E03.mkv", Size: large}}},
+		{name: "another show, and a file without one", want: "S01E03.mkv", files: []File{
+			{Path: "Copper.Harbor.S01E01.mkv", Size: small}, {Path: "S01E03.mkv", Size: large}, {Path: "Willow.Station.S01E03.mkv", Size: large}}},
 		{name: "episode named like the show", titles: []string{"Home"}, want: "Home/Season 1/03.Pilot.mkv", files: []File{
 			{Path: "Willow Station/Season 1/03.Home.mkv", Size: small}, {Path: "Home/Season 1/03.Pilot.mkv", Size: large}}},
 		{name: "numbered episode named like the show", titles: []string{"Home"}, want: "Home/S01E03.Pilot.mkv", files: []File{
@@ -52,6 +59,12 @@ func TestPackOfSeveralShowsGivesTheOwnFile(t *testing.T) {
 			}
 			target := &core.ReleaseTarget{Season: 1, Episode: 3, ShowYear: 2019, EpisodeTitle: "Low Tide", Aliases: tc.aliases, PackTitles: titles}
 			got, err := ChooseFile(tc.files, target)
+			if tc.want == "" {
+				if !errors.Is(err, core.ErrWrongContent) {
+					t.Fatalf("got %q, %v, want no file", got.Path, err)
+				}
+				return
+			}
 			if err != nil || got.Path != tc.want {
 				t.Fatalf("got %q, %v, want %q", got.Path, err, tc.want)
 			}

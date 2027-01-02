@@ -66,49 +66,22 @@ func TestDiscReleaseOfferMarkers(t *testing.T) {
 	}
 }
 
-func TestResolveSetAsideSlowRecordsReasonWithoutFailover(t *testing.T) {
-	first := rel("slow-first", "The.Signal.1999.1080p.BluRay.REMUX.AVC.DTS-HD.MA.5.1-GRP", 24000)
-	second := rel("healthy-second", "The.Signal.1999.1080p.WEB-DL.H264.EAC3-GRP", 8000)
-	svc := New(&fakeIndexer{releases: []core.Release{first, second}}, fakeHealth{}, nil, testCfg(), Options{})
+func TestReplacementSkipsThePlayingCopyAndAFailedAlternative(t *testing.T) {
+	releases := continuationReleases(3)
+	current, failed, next := releases[0].ID, releases[1].ID, releases[2].ID
+	health := &continuationHealth{checks: map[string]int{}, failure: map[string]error{failed: core.ErrArticleMissing}}
+	svc := New(&fakeIndexer{releases: releases}, health, nil, testCfg(), Options{HealthTTL: -1})
 	defer svc.Close()
 
-	res, err := svc.Resolve(t.Context(), core.ResolveRequest{
-		Title:        matrixTitle(),
-		Client:       appleTVCaps(),
-		SetAsideSlow: []string{first.ID},
-	})
-	if err != nil {
-		t.Fatal(err)
+	// The player ran dry. A second copy fails the check during the switch.
+	res, err := svc.Resolve(t.Context(), core.ResolveRequest{Title: matrixTitle(), Client: webCaps(), Exclude: []string{current}})
+	if err != nil || played(res) != next {
+		t.Fatalf("replacement = %s, %v, want %s", played(res), err, next)
 	}
-	if res.Release.ID != second.ID {
-		t.Fatalf("resolved %s, want %s", res.Release.ID, second.ID)
-	}
-	if slices.ContainsFunc(res.Alternates, func(r core.Release) bool { return r.ID == first.ID }) {
-		t.Fatalf("set-aside release %s remained in alternates: %+v", first.ID, res.Alternates)
-	}
-	traces := svc.Traces()
-	if len(traces) == 0 {
-		t.Fatal("missing resolution trace")
-	}
-	tr := traces[0]
-	if tr.Failover {
-		t.Fatalf("set-aside slow trace recorded Failover=true: %+v", tr)
-	}
-	var sawSetAside bool
-	for _, c := range tr.Candidates {
-		if c.ReleaseID != first.ID {
-			continue
-		}
-		if !c.Rejected || c.Reason != ReasonSetAsideSlow {
-			t.Fatalf("candidate %s rejected=%v reason=%q, want %q", first.ID, c.Rejected, c.Reason, ReasonSetAsideSlow)
-		}
-		if bucket := rejectionBucket(c); bucket != "delivery" {
-			t.Fatalf("rejectionBucket(%q) = %q, want delivery", c.Reason, bucket)
-		}
-		sawSetAside = true
-	}
-	if !sawSetAside {
-		t.Fatalf("trace omitted set-aside candidate %s: %+v", first.ID, tr.Candidates)
+	health.mu.Lock()
+	defer health.mu.Unlock()
+	if health.checks[current] != 0 || health.checks[failed] != 1 {
+		t.Fatalf("repeated a copy during replacement: %v", health.checks)
 	}
 }
 

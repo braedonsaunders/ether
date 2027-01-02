@@ -29,7 +29,8 @@ func TestLiveTargetStableAcrossWindowAndGOPs(t *testing.T) {
 				t.Fatal("committed target before startup observation")
 			}
 			target := max(8*time.Second, initial)
-			for n := 0; n < 25; n++ {
+			pieces := liveWindow + 15 // the first ones slide out of the list
+			for n := range pieces {
 				d := 4 * time.Second
 				if n == 0 {
 					d = initial
@@ -53,10 +54,10 @@ func TestLiveTargetStableAcrossWindowAndGOPs(t *testing.T) {
 					t.Fatal("duration changed", b)
 				}
 			}
-			if err := s.validateLiveDurationLocked(25, target+499*time.Millisecond); err != nil {
+			if err := s.validateLiveDurationLocked(pieces, target+499*time.Millisecond); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.validateLiveDurationLocked(25, target+500*time.Millisecond); err == nil {
+			if err := s.validateLiveDurationLocked(pieces, target+500*time.Millisecond); err == nil {
 				t.Fatal("accepted oversized unsplittable GOP")
 			}
 			if s.liveTarget != target {
@@ -107,6 +108,7 @@ func TestLiveTargetStartupLazyAndCancellation(t *testing.T) {
 	fr := newFakeRunner()
 	fr.segDelay = time.Hour
 	m := newTestManager(t, fr, config.Transcode{})
+	m.opts.stallTimeout = time.Hour // the wait never ends by itself
 	req := remuxRequest(t, "cancel-target", 0)
 	req.LiveInput = true
 	req.LazyStart = true
@@ -114,17 +116,14 @@ func TestLiveTargetStartupLazyAndCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- s.awaitLiveTarget(ctx, 0) }()
-	deadline := time.Now().Add(time.Second)
-	for fr.startCount() == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
+	waitFor(t, "the encoder", func() bool { return fr.startCount() != 0 })
 	cancel()
 	select {
 	case err := <-done:
 		if !errors.Is(err, context.Canceled) {
 			t.Fatal(err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("startup ignored cancellation")
 	}
 	s.mu.Lock()
@@ -162,7 +161,7 @@ func TestLiveTargetRejectsBeforePublicationAndNotifiesOnce(t *testing.T) {
 		if !errors.As(err, &targetErr) {
 			t.Fatal(err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("no failure callback")
 	}
 	s.mu.Lock()

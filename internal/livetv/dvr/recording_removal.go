@@ -27,7 +27,7 @@ CREATE INDEX livetv_dvr_removals_retry ON livetv_dvr_removals(retry_ms,id);
 // The file remains intact if the transaction fails. If removal fails or the
 // process stops after commit, maintenance can finish it from the queue.
 func (s *Store) DeleteRecordingFile(ctx context.Context, rec Recording, owner bool, policy *RetentionPolicy, remove func() error) (committed bool, err error) {
-	if err := s.commitRecordingRemoval(ctx, rec, owner, policy); err != nil {
+	if err := s.commitRecordingRemoval(ctx, rec, owner, policy, nil, false); err != nil {
 		return false, err
 	}
 	if err := remove(); err != nil {
@@ -36,7 +36,27 @@ func (s *Store) DeleteRecordingFile(ctx context.Context, rec Recording, owner bo
 	return true, s.AckRecordingRemoval(ctx, rec.ID)
 }
 
-func (s *Store) commitRecordingRemoval(ctx context.Context, rec Recording, owner bool, policy *RetentionPolicy) error {
+// RemoveHeldRecording is run on the disk holder. Keep the row locked
+// through local unlink so a failed unlink leaves the recording visible.
+// A lost commit can be retried on the same writer even if the file is gone.
+func (s *Store) RemoveHeldRecording(ctx context.Context, rec Recording, owner bool, policy *RetentionPolicy, unlink func() error) error {
+	return s.commitRecordingRemoval(ctx, rec, owner, policy, unlink, false)
+}
+
+// QueuePeerRemoval keeps ownership with the file when its server is away.
+func (s *Store) QueuePeerRemoval(ctx context.Context, rec Recording) error {
+	return s.commitRecordingRemoval(ctx, rec, true, nil, nil, true)
+}
+
+// A plain absolute path is the old queue format. This structured locator
+// cannot be opened as a local path by an older worker during an upgrade.
+type removalFile struct {
+	Path   string       `json:"path"`
+	Writer string       `json:"writer"`
+	Prefix *MediaPrefix `json:"prefix,omitempty"`
+}
+
+func (s *Store) commitRecordingRemoval(ctx context.Context, rec Recording, owner bool, policy *RetentionPolicy, unlink func() error, peer bool) error {
 	dialect := store.DialectOf(s.db)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -67,10 +87,12 @@ func (s *Store) commitRecordingRemoval(ctx context.Context, rec Recording, owner
 		}
 	}
 
-	q := `DELETE FROM livetv_dvr_recordings WHERE id=? AND path=? AND rule_id=? AND status IN ('completed','partial')`
+	q := `DELETE FROM livetv_dvr_recordings WHERE id=? AND path=? AND rule_id=?`
 	args := []any{rec.ID, rec.Path, rec.RuleID}
-	if !owner {
-		q += ` AND protect=0`
+	if owner {
+		q += ` AND status IN ('completed','partial','failed','interrupted')`
+	} else {
+		q += ` AND protect=0 AND status IN ('completed','partial')`
 	}
 	if policy != nil {
 		switch policy.Keep.Mode {
@@ -95,36 +117,83 @@ ORDER BY ` + retentionNewestSQL + ` LIMIT 1 OFFSET ?)`
 	} else if n == 0 {
 		return core.ErrNotFound
 	}
+	if unlink != nil {
+		if err := unlink(); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	path, retry := rec.Path, s.now().Add(storageRetryDelay).UnixMilli()
+	if peer {
+		raw, err := json.Marshal(removalFile{rec.Path, rec.Writer, rec.MediaPrefix})
+		if err != nil {
+			return err
+		}
+		path, retry = string(raw), 0
+	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO livetv_dvr_removals(id,path,size_bytes,retry_ms) VALUES(?,?,?,?)`,
-		rec.ID, rec.Path, rec.SizeBytes, s.now().Add(storageRetryDelay).UnixMilli())
+		rec.ID, path, rec.SizeBytes, retry)
 	if err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-// PendingRemovalBytes accounts for files still on disk after their rows go.
-func (s *Store) PendingRemovalBytes(ctx context.Context) (int64, error) {
-	var size int64
-	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(size_bytes),0) FROM livetv_dvr_removals`).Scan(&size)
-	return size, err
+func (s *Store) PendingRecordingRemovals(ctx context.Context) ([]Recording, error) {
+	return s.RemovalsFor(ctx, "", nil)
 }
 
-func (s *Store) PendingRecordingRemovals(ctx context.Context) ([]Recording, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,path FROM livetv_dvr_removals WHERE retry_ms<=? ORDER BY retry_ms,id LIMIT ?`, s.now().UnixMilli(), RetentionBatchSize)
+// RemovalCursor belongs to one maintenance worker. Skipping a file on
+// another disk must neither defer it for the holder nor block later files.
+type RemovalCursor struct {
+	retryMS int64
+	id      string
+}
+
+func (s *Store) RemovalsFor(ctx context.Context, node string, after *RemovalCursor) ([]Recording, error) {
+	q := `SELECT id,path,size_bytes,retry_ms FROM livetv_dvr_removals WHERE retry_ms<=?`
+	args := []any{s.now().UnixMilli()}
+	if after != nil && after.id != "" {
+		q += " AND (retry_ms,id)>(?,?)"
+		args = append(args, after.retryMS, after.id)
+	}
+	if node != "" {
+		// Do not let a missing server's batch starve another disk.
+		q += ` AND CASE WHEN substr(path,1,1)='{' THEN ` + store.JSONText(store.DialectOf(s.db), "path", "writer") + ` ELSE '' END IN ('',?)`
+		args = append(args, node)
+	}
+	rows, err := s.db.QueryContext(ctx, q+" ORDER BY retry_ms,id LIMIT ?", append(args, RetentionBatchSize)...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var pending []Recording
+	var last RemovalCursor
 	for rows.Next() {
 		var rec Recording
-		if err := rows.Scan(&rec.ID, &rec.Path); err != nil {
+		if err := rows.Scan(&rec.ID, &rec.Path, &rec.SizeBytes, &last.retryMS); err != nil {
 			return nil, err
 		}
+		if len(rec.Path) > 0 && rec.Path[0] == '{' {
+			var f removalFile
+			if err := json.Unmarshal([]byte(rec.Path), &f); err != nil {
+				return nil, err
+			}
+			rec.Path, rec.Writer, rec.MediaPrefix = f.Path, f.Writer, f.Prefix
+		}
+		last.id = rec.ID
 		pending = append(pending, rec)
 	}
-	return pending, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if after != nil {
+		if len(pending) < RetentionBatchSize {
+			last = RemovalCursor{}
+		}
+		*after = last
+	}
+	return pending, nil
 }
 
 // DeferRecordingRemoval gives one maintenance worker the retry window.

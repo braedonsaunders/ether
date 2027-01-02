@@ -171,6 +171,7 @@ type targetKey struct {
 	Season, Episode                   int
 	CanonicalSeason, CanonicalEpisode int
 	AbsoluteEpisode                   int
+	ThroughNumbered                   bool `json:",omitempty"`
 	Cour, CourEpisode                 int
 	SeasonSplit, Anime                bool
 	EpisodeOrder                      core.EpisodeOrder
@@ -194,12 +195,28 @@ func TargetKeyOf(t *core.ReleaseTarget) string {
 	}
 	b, _ := json.Marshal(targetKey{
 		Season: t.Season, Episode: t.Episode, CanonicalSeason: t.CanonicalSeason, CanonicalEpisode: t.CanonicalEpisode,
-		AbsoluteEpisode: t.AbsoluteEpisode, Cour: t.Cour, CourEpisode: t.CourEpisode, SeasonSplit: t.SeasonSplit, Anime: t.Anime,
+		AbsoluteEpisode: t.AbsoluteEpisode, ThroughNumbered: t.ThroughNumbered,
+		Cour: t.Cour, CourEpisode: t.CourEpisode, SeasonSplit: t.SeasonSplit, Anime: t.Anime,
 		EpisodeOrder: t.EpisodeOrder, Crosswalk: t.CrosswalkPack != nil, PackID: t.PackID, BroadcastDate: t.BroadcastDate,
 		FileIndex: t.FileIndex, MemberIndex: t.MemberIndex, ExactFile: t.ExactFile, Member: t.Member, FileName: t.FileName,
 		FileSelector: t.FileSelector, Track: t.Track, AllowNonVideo: t.AllowNonVideo, MIME: t.MIME,
 		AddonSpecialEpisode: t.AddonSpecialEpisode,
 	})
+	return string(b)
+}
+
+// StoredTarget is t as a candidate choice stores it: JSON without the
+// bounded sibling episode-title list. A dubbed target keeps TitleLanguages as
+// its marker, and the list is rebuilt from the current catalogue when the
+// choice is used; storing it with every dubbed row on a long series would
+// spend the list's 256 KiB budget and cut the candidate rows short.
+func StoredTarget(t *core.ReleaseTarget) string {
+	if t == nil {
+		return ""
+	}
+	stored := *t
+	stored.OtherEpisodeTitles = nil
+	b, _ := json.Marshal(&stored)
 	return string(b)
 }
 
@@ -475,7 +492,7 @@ func (s Service) ClearPick(ctx context.Context, p Principal, key core.RatingKey)
 func (s Service) pickTx(ctx context.Context, key core.RatingKey, clearing bool, fn func(*Store, *sql.Tx, Keep, []Keep, *Job) error) error {
 	return s.Store.personTx(ctx, func(tx *sql.Tx) error {
 		st := s.Store.WithTx(tx)
-		if ok, err := st.applied(ctx, "keep", 22); err != nil || !ok {
+		if ok, err := st.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 			return cmp.Or(err, ErrPending)
 		}
 		k, err := st.lockTitle(ctx, key, ScopeTitle)
@@ -544,7 +561,7 @@ func (s *Store) revokeChoices(ctx context.Context, keepID int64, key core.Rating
 	if _, err := s.db.ExecContext(ctx, `UPDATE keep_candidates SET choices='[]' WHERE keep_id=? AND title_key=? AND choices<>'[]'`, keepID, key); err != nil {
 		return err
 	}
-	if ok, err := s.applied(ctx, "keep", seasonStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return err
 	}
 	_, err := s.db.ExecContext(ctx, `UPDATE keep_season_candidates SET choices='[]' WHERE keep_id=? AND title_key=? AND choices<>'[]'`, keepID, key)

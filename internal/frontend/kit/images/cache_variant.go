@@ -13,14 +13,14 @@ type VariantCache interface {
 
 type cachePolicyKey struct{}
 type cachePolicy struct {
-	noStore atomic.Bool
+	noStore     atomic.Bool
+	provisional atomic.Bool
 
 	mu      sync.Mutex
 	digests []*Digest // cache entries handed to this request (NoteDigest)
 }
 
-// TrackCachePolicy gives a renderer a request-local way to pass an upstream
-// no-store directive through intermediate image transforms.
+// TrackCachePolicy carries cache directives through intermediate image transforms.
 func TrackCachePolicy(ctx context.Context) context.Context {
 	if _, ok := ctx.Value(cachePolicyKey{}).(*cachePolicy); ok {
 		return ctx
@@ -37,6 +37,19 @@ func MarkNoStore(ctx context.Context) {
 func NoStore(ctx context.Context) bool {
 	policy, _ := ctx.Value(cachePolicyKey{}).(*cachePolicy)
 	return policy != nil && policy.noStore.Load()
+}
+
+// MarkProvisional asks clients to retry while allowing reuse by content hash.
+func MarkProvisional(ctx context.Context) {
+	if policy, ok := ctx.Value(cachePolicyKey{}).(*cachePolicy); ok {
+		policy.provisional.Store(true)
+	}
+}
+
+// NoStoreByReference applies to client caches and other caches keyed by an image reference.
+func NoStoreByReference(ctx context.Context) bool {
+	policy, _ := ctx.Value(cachePolicyKey{}).(*cachePolicy)
+	return policy != nil && (policy.noStore.Load() || policy.provisional.Load())
 }
 
 // Digest remembers the hashes of one cache entry's bytes: the SHA-256 that

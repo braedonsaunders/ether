@@ -816,7 +816,7 @@ func (q *MetadataQueue) hashImage(ctx context.Context, job artworkMetadataJob) (
 	if err != nil {
 		return artworkMetadata{}, err
 	}
-	if kitimages.NoStore(ctx) {
+	if kitimages.NoStoreByReference(ctx) {
 		return artworkMetadata{}, errTemporaryArtwork
 	}
 	if len(data) == 0 || len(data) > 15<<20 {

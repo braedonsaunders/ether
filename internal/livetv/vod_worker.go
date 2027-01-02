@@ -62,7 +62,7 @@ func (s *Service) OpenPlacedVOD(r *http.Request, provider, raw string) (*http.Re
 		closeLease()
 		return nil, core.ErrSourceUnavailable
 	}
-	resp.Body = &placedVODBody{ReadCloser: resp.Body, release: closeLease}
+	resp.Body = &placedVODBody{ReadCloser: core.ProviderBody(ctx, resp.Body), release: closeLease}
 	return resp, nil
 }
 

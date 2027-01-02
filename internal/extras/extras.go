@@ -481,11 +481,12 @@ func (s *Service) list(ctx context.Context, parent *core.Title, lang string, req
 		if flight == nil {
 			return nil, ErrListBusy
 		}
-		if !cold || s.coldWait <= 0 {
+		wait := core.ColdDetailWait(ctx, s.coldWait)
+		if !cold || wait <= 0 {
 			core.ReportDetailPending(ctx, parent.Key, "extras")
 			return nil, nil
 		}
-		timer := time.NewTimer(s.coldWait)
+		timer := time.NewTimer(wait)
 		defer timer.Stop()
 		select {
 		case <-flight.done:
@@ -530,17 +531,32 @@ func (s *Service) fetchAndStoreList(ctx context.Context, parent *core.Title, lan
 	var out []Extra
 	sourcesTried := 0
 	sourcesFailed := 0
-	cacheResult := true
+	storeKey := cacheKey
+	// Both are asked at the same time: a first opening waits for them.
+	var videos []tmdb.Video
+	var videosErr error
+	videosDone := make(chan struct{})
+	if cmdOn || clientOnly {
+		go func() {
+			defer close(videosDone)
+			videos, videosErr = s.fetchVideos(ctx, parent, lang)
+		}()
+	}
 	if discoverOn {
 		sourcesTried++
 		var ds []Extra
 		var err error
 		if discover, ok := s.discover.(*PlexDiscover); ok {
 			ds, err = discover.list(ctx, parent, discoverHex)
-			if discover.cachedGUID != nil && discoverHex == "" && len(ds) != 0 {
-				// The first resolution moved this title to a mapped cache key.
-				// Keep its playable item keys, leaving the mapped list to its own fetch.
-				cacheResult = false
+			if discover.cachedGUID != nil && discoverHex == "" {
+				// The lookup may have found which title this is. The next
+				// opening asks for its list under that name.
+				discoverHex = extractDiscoverHex(discover.cachedGUID(ctx, parent.Key))
+				if discoverHex != "" {
+					storeKey = strings.Replace(cacheKey, "|plex=", "|plex="+discoverHex, 1)
+				} else if len(ds) != 0 {
+					storeKey = ""
+				}
 			}
 		} else {
 			ds, err = s.discover.List(ctx, parent)
@@ -553,12 +569,12 @@ func (s *Service) fetchAndStoreList(ctx context.Context, parent *core.Title, lan
 	}
 	if cmdOn || clientOnly {
 		sourcesTried++
-		vs, err := s.fetchVideos(ctx, parent, lang)
-		if err != nil {
+		<-videosDone
+		if videosErr != nil {
 			sourcesFailed++
-			s.log.Debug("tmdb videos", "key", parent.Key, "err", err)
+			s.log.Debug("tmdb videos", "key", parent.Key, "err", videosErr)
 		}
-		out = append(out, videosToExtras(parent, vs, clientOnly)...)
+		out = append(out, videosToExtras(parent, videos, clientOnly)...)
 	}
 	sortExtras(out, iso)
 	out = dedupeExtras(out)
@@ -603,10 +619,8 @@ func (s *Service) fetchAndStoreList(ctx context.Context, parent *core.Title, lan
 		s.mu.Unlock()
 		return out, nil
 	}
-	storeKey := ""
-	if cacheResult {
-		s.putListLocked(cacheKey, out, expires)
-		storeKey = cacheKey
+	if storeKey != "" {
+		s.putListLocked(storeKey, out, expires)
 	}
 	s.mu.Unlock()
 

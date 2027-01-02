@@ -46,6 +46,7 @@ func (r *Runtime) ForwardNeutralControl(ctx context.Context, a frontend.SessionA
 	}
 	ctx, cancel := context.WithTimeout(ctx, coordinationLease+3*r.o.ClockSkew+4*time.Second)
 	defer cancel()
+	delay := 100 * time.Millisecond
 	for {
 		path, handled, err := r.forwardNeutralControlOnce(ctx, a, id, operation, timeline, stream)
 		if !errors.Is(err, core.ErrNotAvailable) || !handled {
@@ -57,11 +58,13 @@ func (r *Runtime) ForwardNeutralControl(ctx context.Context, a frontend.SessionA
 		if !r.clockReady() || r.o.MemberRole(ctx, r.o.Self, config.RoleServer) != nil {
 			return "", true, core.ErrNotAvailable
 		}
-		_ = r.Tick(ctx)
+		// The runtime already renews and adopts coordinators. A waiting
+		// progress report must never sweep all placements on every retry.
 		select {
 		case <-ctx.Done():
 			return "", true, ctx.Err()
-		case <-time.After(50 * time.Millisecond):
+		case <-time.After(delay):
+			delay = min(1*time.Second, 2*delay)
 		}
 	}
 }

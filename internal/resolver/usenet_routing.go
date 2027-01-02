@@ -135,14 +135,31 @@ func (r *usenetRouting) canCompareQuality(ctx context.Context, res *core.Resolut
 	return height > 0 && height < profile.MinHeight
 }
 
-func routedReleases(ctx context.Context, releases []core.Release) []core.Release {
+func (s *Service) routedReleases(ctx context.Context, releases []core.Release) []core.Release {
 	route, _ := ctx.Value(usenetRoutingKey{}).(*usenetRouting)
-	if route == nil {
+	accounts := s.playbackAccounts()
+	if route == nil && accounts.Debrid && accounts.Usenet {
 		return releases
 	}
-	return slices.DeleteFunc(slices.Clone(expandReleaseFallbacks(releases)), func(rel core.Release) bool {
-		return !route.allows(rel)
-	})
+	// Saved searches, pins and prepared choices can predate an account change.
+	rows := expandReleaseFallbacks(releases)
+	if route == nil && !slices.ContainsFunc(rows, func(r core.Release) bool { return !accounts.Allows(r.Protocol) }) {
+		return releases
+	}
+	core.NotePrivate(ctx, releases)
+	out := make([]core.Release, 0, len(rows))
+	for _, r := range rows {
+		if !accounts.Allows(r.Protocol) {
+			var ok bool
+			if r, ok = accounts.Playable(ctx, r); !ok {
+				continue
+			}
+		}
+		if route.allows(r) {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // fallbackHasPlayable ranks the search rows Pass 2 will inherit under its

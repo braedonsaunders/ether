@@ -24,7 +24,8 @@ func TestScoreSourceCandidatesVideoAndNonVideo(t *testing.T) {
 				AllowDolbyVision: true,
 				QualityOrder:     config.ResolutionGroups(2160, 720),
 				CustomFormatScores: map[string]int{
-					"grp-bonus": 250,
+					"grp-bonus":             250,
+					core.AudioFormat("aac"): -12000,
 				},
 			},
 			{
@@ -146,6 +147,12 @@ func TestScoreSourceCandidatesVideoAndNonVideo(t *testing.T) {
 	}
 	if compact[1].Score == nil || compact[0].Score == nil || *compact[1].Score <= *compact[0].Score {
 		t.Fatalf("Compact 1080p scores: remux=%v 1080p=%v, want 1080p > remux", compact[0].Score, compact[1].Score)
+	}
+
+	blockedCodec := rel("aac", "Movie.2024.1080p.WEB-DL.AAC.H.264-BONUS", 3000)
+	codec, err := ScoreSourceCandidates(ctx, svc, "", []core.Release{blockedCodec})
+	if err != nil || len(codec) != 1 || codec[0].Score == nil || *codec[0].Score >= 0 {
+		t.Fatalf("AAC release with a format veto = %+v, err = %v", codec, err)
 	}
 
 	// Unknown profile returns ErrUnknownProfile.

@@ -16,7 +16,7 @@ type firstSync struct {
 	log     *slog.Logger
 	ready   func() bool                         // setup is done and TMDB can be asked
 	key     func() string                       // that TMDB is asked with
-	synced  func(context.Context) (bool, error) // a sync has finished once, ever
+	begin   func(context.Context) (bool, error) // whether a first sync is needed, asked before each try
 	streams func(context.Context) int           // what is being played
 	sync    func(context.Context) error
 }
@@ -25,24 +25,39 @@ type firstSync struct {
 // TMDB refuses, or a server without internet, does not change every quarter of an hour.
 var firstSyncRests = []time.Duration{maintenanceFailureDelay, time.Hour, 6 * time.Hour}
 
+// firstSyncQuiet is how long nothing may play before a sync that stepped aside
+// goes on. Each start asks TMDB and the database for much, just when the next
+// film may begin.
+const firstSyncQuiet = 5 * time.Minute
+
 // run syncs until it has finished once. It steps aside while somebody plays
 // something and then goes on where it stopped. After a failure it rests, longer each
 // time, but not longer than until the key is changed. It reports whether it finished
 // a sync.
 func (f firstSync) run(ctx context.Context) bool {
 	failures, rested, key := 0, time.Time{}, ""
+	var quiet time.Time // when it may go on after it stepped aside
 	for {
+		ready := f.ready()
+		playing := ready && f.streams(ctx) > 0
+		if playing && !quiet.IsZero() {
+			quiet = time.Now().Add(firstSyncQuiet)
+		}
 		if now := f.key(); now != key {
 			failures, rested, key = 0, time.Time{}, now
 		}
-		if !time.Now().Before(rested) && f.ready() && f.streams(ctx) == 0 {
-			synced, err := f.synced(ctx)
-			if synced {
+		if ready && !playing && !time.Now().Before(rested) && !time.Now().Before(quiet) {
+			needed, err := f.begin(ctx)
+			if err == nil && !needed {
 				return false
 			}
 			if err == nil {
 				if err = f.once(ctx); err == nil {
 					return true
+				}
+				if ctx.Err() == nil && errors.Is(err, context.Canceled) {
+					quiet = time.Now().Add(firstSyncQuiet)
+					f.log.Info("first catalogue sync steps aside for playback", "quiet", firstSyncQuiet)
 				}
 			}
 			if ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, catalog.ErrSyncInProgress) {
@@ -96,7 +111,7 @@ func (a *App) runFirstSync(ctx context.Context) {
 		log:     a.log,
 		ready:   func() bool { return a.cfg.Read().SetupComplete && a.catalog.TMDBConfigured() },
 		key:     func() string { return a.cfg.Read().Catalog.TMDBKey },
-		synced:  a.catalog.Synced,
+		begin:   a.catalog.BeginFirstSync,
 		streams: a.maintenanceStreams,
 		sync: func(ctx context.Context) error {
 			if started.IsZero() {

@@ -41,6 +41,7 @@ type frontendControl struct {
 	streamCounts func(context.Context) (map[frontend.Protocol]int, bool)
 	sharedStatus func(frontend.Protocol, *frontend.Status)
 	portChanged  func()
+	inUse        func() bool // a restart would interrupt somebody
 	plexViewer   func(context.Context, int64) (*core.Viewer, error)
 }
 type listenerSettings struct{ Port, Discovery, ServeOnMainPort any }
@@ -317,6 +318,9 @@ func (f *frontendControl) PutSettings(ctx context.Context, id frontend.Protocol,
 			delete(s, "port")
 		}
 		if port, ok := s["port"].(float64); ok && int(port) != oldPort {
+			if f.inUse != nil && f.inUse() {
+				return errors.New(inUse)
+			}
 			ln, err := net.Listen("tcp", net.JoinHostPort(f.config.Get().Server.BindAddress, strconv.Itoa(int(port))))
 			if err != nil {
 				return fmt.Errorf("listening port is unavailable: %w", err)

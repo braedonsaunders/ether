@@ -262,10 +262,6 @@ func refillNumericFacets(ctx context.Context, tx *sql.Tx) error {
 	for _, phase := range numericFacetBackfillPhases(true, "TRUE") {
 		statements = append(statements, phase.sql)
 	}
-	if hasTableTx(ctx, tx, store.Postgres, shelfNumberCountsTable) {
-		tables = append(tables, shelfNumberCountsTable)
-		statements = append(statements, "TRUNCATE "+shelfNumberCountsTable+";", shelfNumberCountBackfill)
-	}
 	return store.RebuildPostgresRestoreTables(ctx, tx, tables, statements...)
 }
 
@@ -604,5 +600,5 @@ UPDATE plugin_facet_number_count SET search_label='' WHERE kind IN ('rating','al
 	}, "plugin_facet_number_member", "plugin_facet_number_count", numericFacetBlockTable,
 		// The PostgreSQL queue is empty after commit. Replaying memberships to
 		// populate these working tables would count the restored items twice.
-		numericFacetPendingTable, numericFacetFlushTable, shelfNumberCountsTable)
+		numericFacetPendingTable, numericFacetFlushTable)
 }

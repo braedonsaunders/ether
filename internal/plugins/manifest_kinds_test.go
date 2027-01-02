@@ -538,6 +538,36 @@ func TestValidateMediaKindsUpgrade(t *testing.T) {
 	}
 }
 
+// Ether before 0.3.30 dropped the launchable flag when it saved a kind. The
+// next version must be able to put it back without replacing the library.
+func TestValidateMediaKindsUpgradeRestoresLostLaunchable(t *testing.T) {
+	kind := func(launchable bool) []MediaKindMeta {
+		return []MediaKindMeta{{Key: "games", Levels: []KindLevel{
+			{Key: "system", Container: true},
+			{Key: "game", Launchable: launchable},
+		}}}
+	}
+	if err := ValidateMediaKindsUpgrade(kind(false), kind(true)); err != nil {
+		t.Fatalf("restoring a lost launchable flag: %v", err)
+	}
+	if err := ValidateMediaKindsUpgrade(kind(true), kind(false)); err == nil {
+		t.Fatal("dropping launch must still be refused")
+	}
+	playable := kind(false)
+	playable[0].Levels[1].Playable = true
+	if err := ValidateMediaKindsUpgrade(playable, kind(true)); err == nil {
+		t.Fatal("turning a playable level into a launchable one must still be refused")
+	}
+	if err := ValidateMediaKindsUpgrade(kind(false), playable); err == nil {
+		t.Fatal("a saved kind without launch must not become playable")
+	}
+	metadata := kind(false)
+	metadata[0].MetadataOnly = true
+	if err := ValidateMediaKindsUpgrade(metadata, kind(true)); err == nil {
+		t.Fatal("a metadata-only kind must not become launchable in place")
+	}
+}
+
 func TestContentPermissionSheet(t *testing.T) {
 	m := contentManifest()
 	lines, _, _ := PermissionSheet(m)
@@ -1132,5 +1162,24 @@ func TestKindLevelPresentationValidation(t *testing.T) {
 		if !fields["ether.contributes.mediaKinds[0].levels[1].presentation."+path] {
 			t.Errorf("%s missing from validation errors: %+v", path, invalid.Fields)
 		}
+	}
+}
+
+// A video kind may present as a home-videos library: a folder per group and
+// plain Video items, with no series, season or episode.
+func TestContentManifestAllowsHomeVideoFolders(t *testing.T) {
+	m := contentManifest()
+	k := &m.Ether.Contributes.MediaKinds[0]
+	k.Media = "video"
+	k.Levels = []KindLevel{
+		{Key: "playlist", Label: "Playlist", Role: "collection"},
+		{Key: "video", Label: "Video", Role: "item", Playable: true},
+	}
+	k.Present = core.Presentations{MediaBrowser: &core.MediaBrowserPresentation{
+		CollectionType: "homevideos",
+		ItemTypes:      map[string]string{"playlist": "Folder", "video": "Video"},
+	}}
+	if err := m.Validate(); err != nil {
+		t.Fatalf("home videos kind: %v", err)
 	}
 }

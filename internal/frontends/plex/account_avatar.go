@@ -3,7 +3,6 @@ package plex
 import (
 	"context"
 	"crypto/hmac"
-	"image/color"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -11,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
-	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
 	"github.com/go-chi/chi/v5"
 )
 
@@ -151,16 +149,7 @@ func (s *Server) transformAccountAvatar(r *http.Request, data []byte, contentTyp
 	if r.URL.Path != "/photo/:/transcode" {
 		return s.transformPhoto(r, data, contentType)
 	}
-	q := r.URL.Query()
-	blur, _ := strconv.Atoi(photoQueryValue(q, "blur"))
-	filters := kitimages.RasterFilters{Blur: max(0, min(blur, 100))}
-	if background := photoQueryValue(q, "background"); q.Has("opacity") && len(background) == 6 {
-		if rgb, err := strconv.ParseUint(background, 16, 24); err == nil {
-			opacity, _ := strconv.Atoi(photoQueryValue(q, "opacity"))
-			filters.Opacity = max(0, min(opacity, 100))
-			filters.Background = color.RGBA{R: uint8(rgb >> 16), G: uint8(rgb >> 8), B: uint8(rgb), A: 255}
-		}
-	}
+	filters := photoFilters(r)
 	format := androidPhotoOutputFormat(r)
 	width, height := photoDimensions(r)
 	if format == "" && (width > 0 || height > 0 || filters.Blur > 0 || filters.Background.A != 0) {

@@ -33,7 +33,6 @@ func TestRootSearchOrderBeforeAndAfterSnapshotPublication(t *testing.T) {
 	if err := c.upsertMany(ctx, titles, upsertOpts{browsable: true}); err != nil {
 		t.Fatal(err)
 	}
-	c.RunPostgresStoredLexicon(ctx)
 	if ready, err := c.StoredSearchReady(ctx); err != nil || !ready {
 		t.Fatal("stored search is still pending")
 	}

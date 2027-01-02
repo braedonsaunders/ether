@@ -191,7 +191,7 @@ func (p *searchPreparation) discoveryHandoffReady(round *sourceRound, lead candi
 		return true
 	}
 	if elapsed < discoveryWindow || window != rankedSourceGrace || lead.identityWeak || lead.audioUnverified ||
-		lead.bandwidth < 0 || lead.keys.sourceBand != 0 || lead.keys.addonOrder != 0 ||
+		lead.bandwidth < 0 || lead.overPreferred || lead.keys.sourceBand != 0 || lead.keys.addonOrder != 0 ||
 		core.IsSpeculative(p.ctx) || core.SpeculativeIndexerWork(p.ctx) || core.IsBackgroundCheck(p.ctx) ||
 		!p.foregroundLeadReady(lead, core.PlaybackAudioSearch(p.ctx)) {
 		return false

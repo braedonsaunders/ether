@@ -27,15 +27,13 @@ import (
 // torrent was sent, when that last began, until when it is not tried again and
 // why are read from it alone. It begins anew, but for started, when a reading
 // sees the torrent on the account again.
-const lossStep = 42
-
-func init() {
-	// at 0: lost before the server wrote this down, found_at says when it did. times: which loss of the title
-	// this is within LossWindow. due null: it waits for work that is under way.
-	// why is what it rests for or, with ended, how it ended. There is no foreign
-	// key: it would lock the title after the routes (locks.go). A row says no title
-	// key, which a renumbering can change.
-	store.Register("keep", lossStep, `
+//
+// at 0: lost before the server wrote this down, found_at says when it did. times: which loss of the title
+// this is within LossWindow. due null: it waits for work that is under way.
+// why is what it rests for or, with ended, how it ended. There is no foreign
+// key: it would lock the title after the routes (locks.go). A row says no title
+// key, which a renumbering can change.
+const lossTables = `
 CREATE TABLE keep_losses(
  id INTEGER PRIMARY KEY AUTOINCREMENT,
  keep_id INTEGER NOT NULL,
@@ -64,8 +62,7 @@ CREATE TABLE keep_repairs(
  PRIMARY KEY(content_key,account_fp)
 );
 CREATE INDEX keep_repairs_started ON keep_repairs(account_fp,started);
-`)
-}
+`
 
 // What became of the last copy.
 const (
@@ -230,7 +227,7 @@ func (s *Store) lossRoutes(ctx context.Context, holds []int64) (map[int64][]loss
 }
 
 func (s *Store) lossesKnown(ctx context.Context) (bool, error) {
-	return s.applied(ctx, "keep", failedAtStep, lossStep)
+	return s.applied(ctx, "keep", SchemaStep)
 }
 
 // openLoss is an open row of keep_losses. at is zero for one from before, found is

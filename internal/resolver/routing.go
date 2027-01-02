@@ -1,7 +1,6 @@
 package resolver
 
 import (
-	"context"
 	"fmt"
 	"slices"
 	"sort"
@@ -566,10 +565,6 @@ type PlayableRouteCandidate struct {
 // stall demotion (delivery.go) and source routing (routing.go: auto/usenet/
 // debrid, measured startup, known-cached debrid, and Usenet backoff).
 func (s *Service) RoutePlayableTier(items []PlayableRouteCandidate, title *core.Title) []int {
-	return s.RoutePlayableTierContext(context.Background(), items, title)
-}
-
-func (s *Service) RoutePlayableTierContext(ctx context.Context, items []PlayableRouteCandidate, title *core.Title) []int {
 	if len(items) < 2 {
 		out := make([]int, len(items))
 		for i := range items {
@@ -577,21 +572,12 @@ func (s *Service) RoutePlayableTierContext(ctx context.Context, items []Playable
 		}
 		return out
 	}
-	var history slowPlaybackHistory
-	if title != nil {
-		releases := make([]core.Release, len(items))
-		for i, item := range items {
-			releases[i] = item.Release
-		}
-		history = s.slowPlaybackHistory(ctx, title.Key, releases, s.now())
-	}
 	cands := make([]candidate, len(items))
 	for i, item := range items {
 		bw, deliv, _ := s.deliveryFitReason(item.Release, core.ClientCaps{}, title)
 		if bw == 0 && deliv == 0 && (item.Release.Size <= 0 || title == nil || title.Runtime <= 0) && s.hasRecentStall(item.Release) {
 			bw, deliv = -1, -1
 		}
-		slowness := history.penalty(item.Release)
 		// Within one plugin tier the plugin has already declared all items
 		// interchangeable; zero movie/TV-specific quality/score fields so
 		// routeSources treats every item in the tier as same-quality while
@@ -600,18 +586,14 @@ func (s *Service) RoutePlayableTierContext(ctx context.Context, items []Playable
 		rel.Info = core.ReleaseInfo{}
 		rel.Score = 0
 		cands[i] = candidate{
-			rel:              rel,
-			playbackSlowness: slowness,
-			trace:            i,
-			bandwidth:        bw,
-			delivery:         deliv,
-			knownCachedHint:  item.KnownCached && rel.Protocol == core.ProtocolTorrent,
+			rel:             rel,
+			trace:           i,
+			bandwidth:       bw,
+			delivery:        deliv,
+			knownCachedHint: item.KnownCached && rel.Protocol == core.ProtocolTorrent,
 		}
 	}
 	sort.SliceStable(cands, func(i, j int) bool {
-		if cands[i].playbackSlowness != cands[j].playbackSlowness {
-			return cands[i].playbackSlowness < cands[j].playbackSlowness
-		}
 		if cands[i].bandwidth != cands[j].bandwidth {
 			return cands[i].bandwidth > cands[j].bandwidth
 		}

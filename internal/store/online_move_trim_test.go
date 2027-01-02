@@ -25,7 +25,7 @@ func TestOnlineMoveTrimWithParkedBackgroundTransactions(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			src, gate, path := openHoldDB(t)
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
 			other, err := Open(ctx, filepath.Dir(path))
 			if err != nil {

@@ -342,6 +342,9 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 		}
 		s.reportBrokerTimeline(ctx, pr, key, offset, duration, "stopped", sanitizeSessionID(q.Get("session")), true)
 	}
+	// A report is one play's. It reaches that play's encoders: what a second
+	// play has of this title is not paused or stopped by it.
+	own := s.playTranscodes(user.ID, pr.ClientID, key, pr.SessionID)
 	if !pauseExpired {
 		for _, id := range tids {
 			if e, ok := s.transcodes.get(id); ok {
@@ -359,6 +362,9 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 					s.dropTranscode(id)
 					continue
 				}
+			}
+			if !slices.Contains(own, id) {
+				continue
 			}
 			s.transcodes.touch(id, s.now())
 			frontend.NotifyTranscodeActivity(s.transcoder(), id, state)
@@ -392,14 +398,14 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 			e.offset = offset
 			s.notifyPlaying(e, "stopped")
 			s.cl.pokeContext(ctx)
-		} else if s.cl != nil && ps == nil && len(tids) == 0 {
+		} else if s.cl != nil && ps == nil && len(own) == 0 {
 			// The client switched nodes mid-play: the node serving it ends it.
 			s.cl.forwardStop(r.Context(), tid, offset, key)
 		}
 		if ps != nil {
 			s.cancelTrickplayIfIdle(ps)
 		}
-		for _, id := range tids {
+		for _, id := range own {
 			unlock, err := s.lockEncoder(ctx, id)
 			if err != nil {
 				return
@@ -422,7 +428,7 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 		client.User = nil
 		fresh := !s.sessions.has(tid)
 		if fresh && s.cl != nil {
-			s.sessions.ensure(tid, s.cl.allocSessionKey())
+			s.sessions.ensure(tid, s.filmSessionKey(ctx, pr, owner.Generation))
 		}
 		armed := s.decisionArmed(pr, 0)
 		var changed bool
@@ -460,7 +466,7 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 			changed = fresh || prevKey != key || prevState != state || prevTranscodeID != nextTranscodeID || wasAway != isAway
 		})
 		if frontend.PausedSessionAway(e.state, e.lastActionAt, now) || s.isAwaySessionEntry(e, now) {
-			s.releaseAwayPlexTranscodes(e, tids)
+			s.releaseAwayPlexTranscodes(e, own)
 		}
 		if !s.isAwaySessionEntry(e, now) || becameAway {
 			s.notifyPlaying(e, state)
@@ -639,7 +645,7 @@ func (s *Server) scrobble(w http.ResponseWriter, r *http.Request, watched bool) 
 	// Containers mark every episode.
 	keys := []frontend.RatingKey{key}
 	if key.Kind() == frontend.KindShow || key.Kind() == frontend.KindSeason || (s.isExpKindKey(key) && title != nil && !s.isSpokenAlbum(ctx, title) && (title.Type == frontend.TypeShow || title.Type == frontend.TypeSeason)) {
-		episodes, err := s.expandKey(noExpandCtx, pr, key)
+		episodes, err := s.expandKey(frontend.WithUnlistedEpisodes(noExpandCtx, key), pr, key)
 		if err != nil {
 			if errors.Is(err, frontend.ErrDetailPending) && errors.Is(err, frontend.ErrNotAvailable) {
 				s.writePendingDetail(w, r, err)
@@ -1021,7 +1027,7 @@ func (s *Server) terminateLocal(sid, reason string) bool {
 			}
 
 			s.setOwnerTermination(e.id, reason)
-			tids := s.transcodes.forClient(e.user.ID, e.client.ClientID, e.key)
+			tids := s.playTranscodes(e.user.ID, e.client.ClientID, e.key, e.client.SessionID)
 			if e.transcodeID != "" && !slices.Contains(tids, e.transcodeID) {
 				tids = append(tids, e.transcodeID)
 			}
@@ -1041,7 +1047,7 @@ func (s *Server) terminateLocal(sid, reason string) bool {
 			pr := &Request{User: &e.user, ClientID: e.client.ClientID, SessionID: e.client.SessionID}
 			if rt, b := s.brokerRuntime(), s.broker(); rt != nil && b != nil {
 				stopped := false
-				if pb := s.playback(); pb != nil {
+				if pb := s.playback(); pb != nil && !s.anotherPlay(e.user.ID, e.client.ClientID, e.key, e.client.SessionID) {
 					if ps, ok := pb.SessionFor(e.user.ID, e.client.ClientID, e.key); ok && ps != nil {
 						stopped = rt.StopPlayback(s.ctx, ps.ID)
 					}
@@ -1050,11 +1056,11 @@ func (s *Server) terminateLocal(sid, reason string) bool {
 					access := s.plexAccess(pr)
 					access.Item = e.key
 					id, err := rt.PlexSessionForPlayback(s.ctx, access, e.key, pr.SessionID, e.transcodeID)
-					if id == "" {
+					if id == "" && !s.anotherPlay(e.user.ID, e.client.ClientID, e.key, e.client.SessionID) {
 						id = s.adoptBrokerTimeline(s.ctx, pr, e.key)
 					}
 					if id != "" {
-						err = b.Stop(s.ctx, access, id)
+						err = b.Stop(frontend.ByViewer(s.ctx), access, id) // the owner ends it
 					}
 					if err != nil && !errors.Is(err, frontend.ErrNotFound) {
 						s.log.Warn("stop Plex playback", "err", err)

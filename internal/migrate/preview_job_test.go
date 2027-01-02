@@ -272,6 +272,10 @@ func TestPreviewJobReportsPMSError(t *testing.T) {
 	if done.Status != "error" || !strings.Contains(done.Error, "HTTP 500") {
 		t.Fatalf("status %+v", done)
 	}
+	// The job has its answer a moment before the log has its line.
+	for end := time.Now().Add(time.Minute); !strings.Contains(logs.String(), "plex preview failed") && time.Now().Before(end); {
+		time.Sleep(time.Millisecond)
+	}
 	if !strings.Contains(logs.String(), "plex preview failed") || !strings.Contains(logs.String(), "HTTP 500") {
 		t.Fatalf("log %s", logs.String())
 	}

@@ -75,12 +75,13 @@ type OnDemandRefreshKind interface {
 
 // KindRegistry holds the Live TV source kinds. Safe for concurrent use.
 type KindRegistry struct {
-	mu              sync.RWMutex
-	kinds           map[string]SourceKind
-	order           []string
-	streamAuthorize streamURLAuthorizer
-	streamOpener    func(ctx context.Context, c Channel, src StreamSource) (OpenedStream, error)
-	streamExpander  func(ctx context.Context, s *Service, c Channel, src StreamSource) ([]StreamSource, map[string]Programme, *Programme, bool, error)
+	mu                     sync.RWMutex
+	kinds                  map[string]SourceKind
+	order                  []string
+	streamAuthorize        streamURLAuthorizer
+	pluginLiveTVAuthorizer func(ctx context.Context, pluginID, sourceID string) (allowed bool, includeAdult bool)
+	streamOpener           func(ctx context.Context, c Channel, src StreamSource) (OpenedStream, error)
+	streamExpander         func(ctx context.Context, s *Service, c Channel, src StreamSource) ([]StreamSource, map[string]Programme, *Programme, bool, error)
 }
 
 // NewKindRegistry returns a registry holding the built-in kinds.
@@ -217,6 +218,15 @@ func (s *Service) SetPluginStreamURLAuthorizer(fn streamURLAuthorizer) {
 	r.mu.Unlock()
 }
 
+// SetPluginLiveTVAuthorizer installs the live grant check for livetv-ref://
+// stream inputs owned by a plugin source.
+func (s *Service) SetPluginLiveTVAuthorizer(fn func(ctx context.Context, pluginID, sourceID string) (allowed bool, includeAdult bool)) {
+	r := s.kindRegistry()
+	r.mu.Lock()
+	r.pluginLiveTVAuthorizer = fn
+	r.mu.Unlock()
+}
+
 // SetStreamExpander installs a tune-time expander for lazy multi-candidate
 // plugin:// inputs (such as event-based add-on channels whose live events
 // each provide ordered streams to try before failing over to the next live
@@ -348,7 +358,6 @@ func fetchPlaylistGuide(ctx context.Context, s *Service, src *Source, withChanne
 		src.Playlist, playlistBase, err = s.readURLWith(ctx, src.PlaylistURL, maxPlaylistBytes, src.Auth.header(), "playlist")
 		if err != nil {
 			if len(src.Logins) > 0 && withChannels {
-				src.Account = &ProviderAccount{Status: "Disabled", Inferred: true, CheckedAt: s.o.Now()}
 				return s.cachedPrimaryLineup(ctx, src, fmt.Errorf("playlist: %w", err))
 			}
 			return Fetched{}, fmt.Errorf("playlist: %w", err)

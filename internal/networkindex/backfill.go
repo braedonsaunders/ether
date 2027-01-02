@@ -3,9 +3,11 @@ package networkindex
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"strings"
 	"sync"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -25,7 +27,7 @@ import (
 
 const (
 	membersBackfill = "network_index_members_backfill"
-	// backfillTitles is the most catalogue titles one member chunk covers.
+	// backfillTitles is the most series one member chunk covers.
 	backfillTitles = 2000
 	// backfillLinks is the most membership rows one link chunk covers.
 	backfillLinks = 2000
@@ -37,6 +39,8 @@ var backfills = struct {
 }{components: []string{membersBackfill}}
 
 func init() {
+	// 0.4.1 has no networks: nobody misses them until they are complete.
+	store.RegisterOnlinePlace(membersBackfill, store.OnlineLast)
 	store.RegisterBackfill(membersBackfill, "network_index", 1, memberChunk(store.SQLite), memberChunk(store.Postgres))
 }
 
@@ -49,13 +53,19 @@ func Ready(ctx context.Context, db *sql.DB) bool {
 	return err == nil && ready
 }
 
+func seriesKeys(key string) string {
+	return fmt.Sprintf("%[1]s>=%[2]d AND %[1]s<%[3]d", key, int64(core.ShowKey(0)), int64(core.SeasonKey(0, 0)))
+}
+
 // memberChunk inserts the member rows of the next range of catalogue keys.
 func memberChunk(d store.Dialect) store.BackfillChunk {
 	return func(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
-		r, err := store.NextKeyRange(ctx, tx, "catalog_titles", "t", "key", cursor, backfillTitles)
+		// Only series are members, and their keys lie together.
+		r, err := store.NextKeyRange(ctx, tx, "(SELECT key FROM catalog_titles"+store.ByRowid(ctx)+" WHERE "+seriesKeys("key")+") AS series", "t", "key", cursor, backfillTitles)
 		if err != nil {
 			return "", false, err
 		}
+		r.Where += " AND " + seriesKeys("t.key")
 		if d == store.Postgres {
 			// The member triggers lock a show's title row before they write
 			// its members. Hold the range's rows the same way, so no write
@@ -100,5 +110,6 @@ func registerScopeBackfill(component, name, table, order, insert string) {
 			return r.Next, r.Last, nil
 		}
 	}
+	store.RegisterOnlinePlace(component, store.OnlineLast)
 	store.RegisterBackfill(component, name, 1, chunk(store.SQLite), chunk(store.Postgres))
 }

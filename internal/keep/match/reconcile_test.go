@@ -554,10 +554,10 @@ func TestAccountsPerPass(t *testing.T) {
 		// the settlement records Q on the row and clears A (keep's
 		// TestSettleLookupFollowsReplacement). Pass two holds no reading: Q
 		// is asked, A never again, and the add is not closed.
-		f := &fakeAccounts{answers: map[string]debrid.KeepLookup{"A": {Answer: debrid.KeepGone}, "Q": {Answer: debrid.KeepPresent, Hash: rcHash, State: debrid.ObservedTransfer, Phase: debrid.KeepPhaseWaits, Progress: -1}}}
+		f := &fakeAccounts{answers: map[string]debrid.KeepLookup{"A": {Answer: debrid.KeepGone}, "Q": {Answer: debrid.KeepPresent, Hash: rcHash, State: debrid.ObservedTransfer, Phase: debrid.KeepPhaseQueued, Progress: -1}}}
 		d := onAccount("a", "ca", func(d *keep.Dispatch) { d.QueueID, d.State = "Q", keep.DispatchPending })
 		r := Reduce(d, f.sources().NewAccounts().Evidence(ctx, d)).Reading
-		if want := (keep.Reading{State: keep.ReadLookup, At: rcAt, Item: keep.ItemTransfer, QueueID: "Q", Motion: keep.Motion{State: keep.MotionWaiting}}); r != want || fmt.Sprint(f.lookups) != "[a/Q]" || f.observe != 0 {
+		if want := (keep.Reading{State: keep.ReadLookup, At: rcAt, Item: keep.ItemTransfer, QueueID: "Q", Motion: keep.Motion{State: keep.MotionQueued}}); r != want || fmt.Sprint(f.lookups) != "[a/Q]" || f.observe != 0 {
 			t.Errorf("%+v, lookups %v, observed %d", r, f.lookups, f.observe)
 		}
 	})

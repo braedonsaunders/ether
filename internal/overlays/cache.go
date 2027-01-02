@@ -8,10 +8,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"image/jpeg"
 	"io"
+	"log/slog"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -180,6 +183,22 @@ func (s *Service) DiskUsage() (bytes int64, count int) {
 	return c.diskBytes, len(c.disk)
 }
 
+// memoryIdle is how long a finished poster stays in memory without being asked for.
+const memoryIdle = 30 * time.Minute
+
+// DropUnused gives back the memory of posters nothing asked for lately. They are read
+// from disk again.
+func (s *Service) DropUnused() {
+	c := s.generated
+	if c.dir == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.memory.RemoveUnused(memoryIdle)
+	c.decoded.RemoveUnused(memoryIdle)
+}
+
 func (s *Service) CacheStats() CacheStats { return s.generated.stats() }
 func (s *Service) ClearCache()            { s.generated.clear() }
 func (c *posterCache) stats() CacheStats {
@@ -300,6 +319,37 @@ func (c *posterCache) run(ctx context.Context, key, previousKey string, f *poste
 	c.mu.Unlock()
 }
 
+// panicked holds where a picture has panicked, so that each fault in the code is
+// logged once and not again with every poster it hits.
+var panicked sync.Map
+
+// drawSafely turns a panic into an error of this one picture. Pictures are drawn
+// on goroutines of their own, where a panic would end the whole server.
+func drawSafely(ctx context.Context, work func(context.Context) ([]byte, error)) (data []byte, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			at := panicSite()
+			if _, known := panicked.LoadOrStore(at, true); !known {
+				slog.Error("overlays: drawing a picture panicked", "panic", r, "at", at, "stack", string(debug.Stack()))
+			}
+			data, err = nil, fmt.Errorf("drawing the picture panicked at %s: %v", at, r)
+		}
+	}()
+	return work(ctx)
+}
+
+// panicSite is the line that panicked, for the function that recovers it.
+func panicSite() string {
+	var pcs [32]uintptr
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(3, pcs[:])])
+	for {
+		f, more := frames.Next()
+		if !strings.HasPrefix(f.Function, "runtime.") || !more {
+			return fmt.Sprintf("%s:%d", f.Function, f.Line)
+		}
+	}
+}
+
 // During local encoding, admit one poster render at a time. Running renders
 // finish normally and release their slots before more work is admitted.
 func (c *posterCache) render(ctx context.Context, work func(context.Context) ([]byte, error)) ([]byte, error) {
@@ -332,12 +382,12 @@ func (c *posterCache) render(ctx context.Context, work func(context.Context) ([]
 				group.Go(func() {
 					runtime.LockOSThread()
 					hoststat.LowerWorkerPriority()
-					data, err = work(ctx)
+					data, err = drawSafely(ctx, work)
 				})
 				group.Wait()
 				return data, err
 			}
-			return work(ctx)
+			return drawSafely(ctx, work)
 		}
 		changed := c.renderChanged
 		c.mu.Unlock()

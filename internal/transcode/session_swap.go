@@ -232,6 +232,7 @@ func (s *Session) swapInput(ctx context.Context, inputURL string, info core.Medi
 	s.replayKey, s.replaySegments = [32]byte{}, nil
 	s.openingSource = ""
 	s.input = inputURL
+	s.soundEnd = soundEnd{}
 	clear(s.ladderSpeeds)
 	s.info = info
 	s.decision = next
@@ -239,7 +240,7 @@ func (s *Session) swapInput(ctx context.Context, inputURL string, info core.Medi
 	s.swapSeekAt = s.recoverySeekAt
 	s.failures = 0
 	s.failErr = nil
-	s.inputFailed = false
+	s.inputFailed, s.goneInput = false, nil
 	s.headerRecovering = false
 	s.headerFallbackPending = ""
 	s.headerCopyDecision = nil
@@ -629,6 +630,7 @@ func (s *Session) SkipDamagedSegment(ctx context.Context, inputURL string, info 
 			s.openingSource = ""
 			s.releaseID = core.ReplacementRelease(ctx)
 			s.input = inputURL
+			s.soundEnd = soundEnd{}
 			clear(s.ladderSpeeds)
 			s.info = info
 			s.decision = nextDecision
@@ -651,7 +653,7 @@ func (s *Session) SkipDamagedSegment(ctx context.Context, inputURL string, info 
 		s.resumeAt = -1
 		s.failures = 0
 		s.failErr = nil
-		s.inputFailed = false
+		s.inputFailed, s.goneInput = false, nil
 		s.headerRecovering = false
 		s.headerFallbackPending = ""
 		s.retryRecovering = false
@@ -796,7 +798,7 @@ func (s *Session) CheckSwap(info core.MediaInfo) error {
 			return errCopyRecoveryHardware
 		}
 	}
-	return s.m.admitReplacementDecisionFor(hw, info, next, s.hardwareSessionID())
+	return s.m.admitDecisionFor(hw, info, next)
 }
 
 func copyRecoveryNeedsHardware(spec runSpec) bool {
@@ -880,7 +882,7 @@ func adaptDecision(old core.Decision, oldInfo, newInfo core.MediaInfo, container
 		if d.VideoCopy {
 			sameRange := oldRange == dynamicRange(newV) ||
 				(dynamicRange(newV) == rangeDV && rangeOfDVBase(newV) == oldRange)
-			if newV.Codec != oldV.Codec || newV.Height > oldV.Height || !sameRange || d.BurnSubtitles {
+			if newV.HEVCFieldSequence || newV.Codec != oldV.Codec || newV.Height > oldV.Height || !sameRange || d.BurnSubtitles {
 				d.Kind = core.DecisionTranscode
 				d.VideoCopy = false
 				d.VideoCodec = oldV.Codec

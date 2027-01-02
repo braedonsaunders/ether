@@ -180,6 +180,9 @@ func (i *instance) readFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	viewer, err := entry.access.currentViewer(r.Context(), i.host.Identity)
+	if frontend.SignInUnanswered(w, err) {
+		return
+	}
 	if err != nil {
 		http.NotFound(w, r)
 		return

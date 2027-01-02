@@ -1,7 +1,7 @@
 package segcache
 
 // AdmissibleRoom estimates how many bytes fit below budget eviction and
-// within the measured free-space cap. It deducts resident segments, writes
+// within the measured free-space cap. It deducts played segments, writes
 // still reserved, the dropped bytes still waiting to be unlinked and, with a
 // file pool attached, the whole-file bytes its last admission saw. It is
 // conservative: eviction candidates earn no credit, and a file removed since
@@ -47,6 +47,10 @@ func (c *Cache) publishRoomLocked() {
 }
 
 func (c *Cache) roomLocked(limit int64) int64 {
+	return c.roomForLocked(limit, c.used-c.previewUsed.Load())
+}
+
+func (c *Cache) roomForLocked(limit, resident int64) int64 {
 	if c.closed || c.passThrough || c.shared != nil || c.policy.Mode == "off" || !c.indexed.Load() ||
 		(c.files != nil && !c.filesKnown) || c.admissionFailed || c.floorFailed || c.floorEnabled && !c.floorOKSnap && !c.measuredFloor.valid {
 		return 0 // includes a floor with no measurement yet
@@ -60,11 +64,32 @@ func (c *Cache) roomLocked(limit int64) int64 {
 	} else {
 		limit = highWatermark(limit) - 1
 	}
-	used := c.used + c.segmentReserved + c.roomUnlinkBytes
+	return max(0, limit-c.accountedForLocked(resident))
+}
+
+// WithinLocalBudget reports whether the local cache is within its configured
+// share. A lowered budget can leave pinned bytes in place until playback ends.
+func (c *Cache) WithinLocalBudget() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.shared != nil || c.budget <= 0 {
+		return true
+	}
+	return c.indexed.Load() && (c.files == nil || c.filesKnown) && c.accountedBytesLocked() <= c.budget
+}
+
+// accountedBytesLocked is all that is on this disk, unused previews and those
+// being written included. Playback's room leaves them out, they give way to it.
+func (c *Cache) accountedBytesLocked() int64 {
+	return c.accountedForLocked(c.used + c.previewPending)
+}
+
+func (c *Cache) accountedForLocked(resident int64) int64 {
+	used := resident + c.segmentReserved + c.roomUnlinkBytes
 	if c.files != nil {
 		// Conservative against the segment volume floor when whole files
 		// live on a separate disk. Both still count against the budget.
 		used += c.fileAccounted
 	}
-	return max(0, limit-used)
+	return used
 }

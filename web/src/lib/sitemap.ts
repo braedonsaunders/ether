@@ -38,6 +38,16 @@ const PAGES = localized<PageDef[]>(() => [
         keywords: searchTerms(msg("storage readiness policy")),
       },
       {
+        key: "libraries",
+        title: t("Libraries"),
+        keywords: searchTerms(msg("Space used")),
+      },
+      {
+        key: "releases",
+        title: t("Releases"),
+        keywords: searchTerms(msg("saved releases nzb torrent import health")),
+      },
+      {
         key: "explorer",
         title: t("Explorer"),
         keywords: searchTerms(msg("retained media releases pins")),
@@ -46,6 +56,11 @@ const PAGES = localized<PageDef[]>(() => [
         key: "preloading",
         title: t("Preloading"),
         keywords: searchTerms(msg("household selection popular movies tv warm arrivals")),
+      },
+      {
+        key: "artwork",
+        title: t("Artwork"),
+        keywords: searchTerms(msg("Artwork budget")),
       },
     ],
     keywords: searchTerms(msg("disk budget storage retention prefetch warming next episode")),

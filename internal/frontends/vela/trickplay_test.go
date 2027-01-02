@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -11,6 +12,7 @@ import (
 	"image/jpeg"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -127,6 +129,81 @@ func solidJPEG(t *testing.T, w, h int, c color.RGBA) []byte {
 	return buf.Bytes()
 }
 
+type allSessions = frontend.Sessions
+
+type sheetReads struct {
+	allSessions
+	frontend.PlayingReleaseReader
+	made []bool
+	slot []int
+	err  error
+}
+
+func (s *sheetReads) SessionTrickplayOffer(ctx context.Context, a frontend.SessionAccess, id string) (frontend.TrickplayOffer, error) {
+	return s.allSessions.(frontend.SessionTrickplay).SessionTrickplayOffer(ctx, a, id)
+}
+
+func (s *sheetReads) SessionTrickplaySheet(ctx context.Context, a frontend.SessionAccess, id string, width, index int, made bool, slot int, unchanged func(frontend.TrickplayOffer) bool) (frontend.TrickplaySheetResult, error) {
+	s.made, s.slot = append(s.made, made), append(s.slot, slot)
+	if s.err != nil {
+		return frontend.TrickplaySheetResult{}, s.err
+	}
+	return s.allSessions.(frontend.SessionTrickplay).SessionTrickplaySheet(ctx, a, id, width, index, made, slot, unchanged)
+}
+
+// The thumbnail somebody points at is told at once, the others at intervals.
+func TestTrickplayPointedIsToldAtOnce(t *testing.T) {
+	now := time.Now()
+	key := func(revision uint64, slots ...byte) trickplayOfferKey {
+		return trickplayOfferKey{present: true, revision: revision, slots: base64.StdEncoding.EncodeToString(slots)}
+	}
+	for _, c := range []struct {
+		name      string
+		pointed   int
+		told, now trickplayOfferKey
+		want      bool
+	}{
+		{"it is there", 9, key(1, 1), key(2, 1, 2), true},
+		{"the first place", 0, key(1, 2), key(2, 3), true},
+		{"another one is there", 9, key(1, 1), key(2, 1, 4), false},
+		{"it was told, more is there", 9, key(2, 1, 2), key(3, 1, 6), false},
+		{"nobody points", -1, key(1), key(2, 1), false},
+		{"nothing is there", 9, key(1), key(2), false},
+	} {
+		s := &playSession{trickplayPointed: c.pointed + 1, trickplayPublished: c.told, trickplayCurrent: c.now, trickplayLastPublish: now}
+		if got := s.shouldPublishTrickplayLocked(true, true, now.Add(time.Second), time.Minute); got != c.want {
+			t.Errorf("%s: %v", c.name, got)
+		}
+	}
+}
+
+// It is told so at most every five seconds, however often somebody asks.
+func TestTrickplayPointedKeepsAPace(t *testing.T) {
+	now := time.Now()
+	slots := func(n byte) trickplayOfferKey {
+		return trickplayOfferKey{present: true, revision: uint64(n), slots: base64.StdEncoding.EncodeToString([]byte{n})}
+	}
+	s := &playSession{plan: object{"sessionId": "s"}, signal: make(chan struct{}), trickplayPublished: slots(1), trickplayLastPublish: now, trickplayCurrent: slots(3), trickplayPointed: 2}
+	tell := func(after time.Duration) bool {
+		return s.shouldPublishTrickplayLocked(true, true, s.trickplayLastPublish.Add(after), time.Minute)
+	}
+	if !tell(0) {
+		t.Error("the first is not told")
+	}
+	s.publishPlanState("plan")
+	if s.trickplayPointed != 0 || s.trickplayPointedTold.IsZero() || s.trickplayPublished != slots(3) {
+		t.Errorf("told, but %d is still noted", s.trickplayPointed)
+	}
+	s.trickplayPointed, s.trickplayCurrent = 3, slots(7)
+	if tell(4*time.Second) || !tell(5*time.Second) {
+		t.Error("the second is not told after five seconds")
+	}
+	s.resetTrickplayForSourceLocked()
+	if s.trickplayPointed != 0 || !s.trickplayPointedTold.IsZero() {
+		t.Error("another source inherits it")
+	}
+}
+
 func TestVelaTrickplayPlanAndSheetRoute(t *testing.T) {
 	ctx := context.Background()
 	const thumbW, thumbH = 32, 18
@@ -147,17 +224,20 @@ func TestVelaTrickplayPlanAndSheetRoute(t *testing.T) {
 	keyCold := core.MovieKey(101)
 	keyUnknownDur := core.MovieKey(102)
 	keyReady := core.MovieKey(103)
+	keyWide := core.MovieKey(104)
 
 	pb := &tpBrokerPlaybackFake{
 		durations: map[core.RatingKey]time.Duration{
 			keyCold:       25 * time.Second,
 			keyUnknownDur: 0,
 			keyReady:      25 * time.Second,
+			keyWide:       110 * time.Second,
 		},
 		releases: map[core.RatingKey]string{
 			keyCold:       "rel-cold",
 			keyUnknownDur: "rel-nodur",
 			keyReady:      "rel-ready",
+			keyWide:       "rel-wide",
 		},
 	}
 
@@ -192,10 +272,15 @@ func TestVelaTrickplayPlanAndSheetRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	bound := sessions.BindSurface(broker, "vela")
+	sheets := &sheetReads{
+		allSessions:          bound,
+		PlayingReleaseReader: bound.(frontend.PlayingReleaseReader),
+	}
 	host := frontend.Host{
 		Identity:     mvMultiIdentityFake{},
 		Experience:   frontendtest.Experience{},
-		Sessions:     sessions.BindSurface(broker, "vela"),
+		Sessions:     sheets,
 		Capabilities: frontendtest.Capabilities{},
 	}
 	inst, err := (Frontend{DB: db, ReplayKey: make([]byte, 32)}).Mount(ctx, host)
@@ -320,6 +405,9 @@ func TestVelaTrickplayPlanAndSheetRoute(t *testing.T) {
 	wantInt(tp, "cols", 5)
 	wantInt(tp, "rows", 2)
 	wantInt(tp, "coverageUntilMs", 0)
+	if _, there := tp["slots"]; there || tp["onDemand"] != nil {
+		t.Fatalf("a still of the title counts as a frame, or this server makes frames when asked: %v", tp)
+	}
 	initialRev, _ := tp["revision"].(float64)
 	if initialRev < 1 {
 		t.Fatalf("expected positive revision, got %v", tp["revision"])
@@ -452,6 +540,9 @@ func TestVelaTrickplayPlanAndSheetRoute(t *testing.T) {
 	}
 	tp2 := snap2["plan"].(map[string]any)["trickplay"].(map[string]any)
 	wantInt(tp2, "coverageUntilMs", 25000)
+	if tp2["slots"] != "Bw==" { // the lowest three bits
+		t.Fatalf("slots = %v, want all three", tp2["slots"])
+	}
 	if rev2, _ := tp2["revision"].(float64); rev2 <= initialRev {
 		t.Fatalf("expected monotonic revision > %v, got %v", initialRev, rev2)
 	}
@@ -471,6 +562,98 @@ func TestVelaTrickplayPlanAndSheetRoute(t *testing.T) {
 	if res304New := getSheet("tok-1", "dev-1", sheetURL, etag2); res304New.Code != http.StatusNotModified || res304New.Header().Get("X-Ether-Trickplay-Fallback") != "false" {
 		t.Fatalf("new ETag conditional status=%d fb=%q", res304New.Code, res304New.Header().Get("X-Ether-Trickplay-Fallback"))
 	}
+
+	t.Run("a frame in sheet B preserves the tag for sheet A", func(t *testing.T) {
+		const duration = 110 * time.Second
+		key := core.TrickplayCacheKey(&core.PlaySession{Key: keyWide, Resolution: &core.Resolution{Release: core.Release{ID: "rel-wide"}}})
+		thumbs.SetTrickplayFallback(key, fallbackJPG)
+		w, plan := callJSON("tok-1", "dev-wide", "POST", "/vela/v0/playback", object{
+			"titleId": ids.RatingKeyGUID(keyWide),
+			"client":  clientPayload("dev-wide"),
+		})
+		if w.Code != http.StatusOK {
+			t.Fatalf("playback plan: %d %s", w.Code, w.Body.String())
+		}
+		url := func(sheet int) string {
+			return fmt.Sprintf("/vela/v0/sessions/%s/trickplay/%d/%d.jpg", plan["sessionId"], thumbW, sheet)
+		}
+		build := func(until time.Duration) {
+			thumbs.EnsureTrickplay(ctx, core.TrickplaySource{
+				ReleaseID: key, InputURL: "fixture", Info: core.MediaInfo{Duration: duration}, AvailableUntil: until,
+			})
+			for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+				state, ok := thumbs.TrickplayState(key, duration)
+				if ok && state.CoverageUntil == until+10*time.Second && !state.Generating {
+					return
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("coverage after extraction through %v: got %v, generating %v", until, state.CoverageUntil, state.Generating)
+				}
+			}
+		}
+		for _, seconds := range []time.Duration{20, 50, 80, 90} {
+			build(seconds * time.Second)
+		}
+		a, b := getSheet("tok-1", "dev-wide", url(0), ""), getSheet("tok-1", "dev-wide", url(1), "")
+		if a.Code != http.StatusOK || b.Code != http.StatusOK ||
+			a.Header().Get("X-Ether-Trickplay-Fallback") != "false" || b.Header().Get("X-Ether-Trickplay-Fallback") != "true" {
+			t.Fatalf("starting sheets: A %d %v, B %d %v", a.Code, a.Header(), b.Code, b.Header())
+		}
+		build(100 * time.Second)
+		tagA, tagB := a.Header().Get("ETag"), b.Header().Get("ETag")
+		if changed := getSheet("tok-1", "dev-wide", url(0), tagA); changed.Code != http.StatusNotModified || changed.Header().Get("ETag") != tagA {
+			t.Errorf("sheet A changed: %d %v", changed.Code, changed.Header())
+		}
+		if changed := getSheet("tok-1", "dev-wide", url(1), tagB); changed.Code != http.StatusOK ||
+			changed.Header().Get("ETag") == tagB || changed.Header().Get("X-Ether-Trickplay-Fallback") != "false" {
+			t.Errorf("sheet B did not change: %d %v", changed.Code, changed.Header())
+		}
+	})
+
+	// A sheet can be read without asking for what it lacks. It is the same one.
+	sheets.made, sheets.slot = nil, nil
+	for _, query := range []string{"", "?made=1", "?slot=2", "?slot=-2", "?made=1&slot=1"} {
+		if w := getSheet("tok-1", "dev-1", sheetURL+query, ""); w.Code != http.StatusOK || w.Header().Get("ETag") != etag2 {
+			t.Fatalf("%q: status=%d, ETag %s, want %s", query, w.Code, w.Header().Get("ETag"), etag2)
+		}
+	}
+	if !slices.Equal(sheets.made, []bool{false, true, false, false, true}) || !slices.Equal(sheets.slot, []int{-1, -1, 2, -1, 1}) {
+		t.Fatalf("read with made = %v, slot = %v", sheets.made, sheets.slot)
+	}
+	// The place in a request counts only when the request does.
+	velaInst.mu.Lock()
+	playing := velaInst.sessions[sessionID]
+	velaInst.mu.Unlock()
+	if playing == nil {
+		t.Fatal("missing session for the sheet")
+	}
+	for _, c := range []struct {
+		name, device, path string
+		err                error
+		want               int
+	}{
+		{"a place of the sheet", "dev-1", sheetURL + "?slot=2", nil, 3},
+		{"one that is not there yet", "dev-1", sheetURL + "?slot=2", frontend.ErrNotAvailable, 3},
+		{"only what is there", "dev-1", sheetURL + "?made=1&slot=2", nil, 0},
+		{"past the end of the film", "dev-1", sheetURL + "?slot=3", nil, 0},
+		{"of another sheet", "dev-1", strings.Replace(sheetURL, "/0.jpg", "/1.jpg", 1) + "?slot=2", frontend.ErrNotAvailable, 0},
+		{"a huge number", "dev-1", sheetURL + "?slot=9223372036854775807", nil, 0},
+		{"another device", "dev-9", sheetURL + "?slot=2", nil, 0},
+		{"not allowed", "dev-1", sheetURL + "?slot=2", frontend.ErrForbidden, 0},
+	} {
+		sheets.err = c.err
+		playing.mu.Lock()
+		playing.trickplayPointed = 0
+		playing.mu.Unlock()
+		response := getSheet("tok-1", c.device, c.path, "")
+		playing.mu.Lock()
+		pointed := playing.trickplayPointed
+		playing.mu.Unlock()
+		if pointed != c.want {
+			t.Errorf("%s: noted %d, want %d (status %d)", c.name, pointed, c.want, response.Code)
+		}
+	}
+	sheets.err = nil
 
 	// 8. Stopping the session invalidates the route even with a matching If-None-Match.
 	w, _ = callJSON("tok-1", "dev-1", "POST", "/vela/v0/sessions/"+sessionID+"/commands", object{

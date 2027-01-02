@@ -10,13 +10,13 @@ import (
 	"net/http"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/httpclient"
+	"github.com/braedonsaunders/ether/internal/keypause"
 	"github.com/braedonsaunders/ether/internal/retryafter"
 	"golang.org/x/sync/singleflight"
 )
@@ -51,7 +51,8 @@ type transport struct {
 	inFlight chan struct{}
 	dispatch chan struct{}
 	next     time.Time // guarded by dispatch
-	cooldown atomic.Int64
+
+	pauses keypause.Pauses
 }
 
 var upstream = newTransport()
@@ -62,15 +63,15 @@ func newTransport() *transport {
 	return &transport{http: c, inFlight: make(chan struct{}, 4), dispatch: make(chan struct{}, 1)}
 }
 
-func (t *transport) pace(ctx context.Context) error {
+func (t *transport) pace(ctx context.Context, fp keypause.Key) error {
 	select {
 	case t.dispatch <- struct{}{}:
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 	defer func() { <-t.dispatch }()
-	if t.cooldown.Load() > time.Now().Unix() {
-		return ErrRateLimited
+	if err := t.pauses.Check(ctx, fp); err != nil {
+		return err
 	}
 	if delay := time.Until(t.next); delay > 0 {
 		timer := time.NewTimer(delay)
@@ -81,14 +82,26 @@ func (t *transport) pace(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
-	if t.cooldown.Load() > time.Now().Unix() {
-		return ErrRateLimited
+	if err := t.pauses.Check(ctx, fp); err != nil {
+		return err
 	}
 	t.next = time.Now().Add(125 * time.Millisecond)
 	return nil
 }
 
-func (t *transport) request(ctx context.Context, method, path, token string, body []byte, out any) error {
+// Only two title 401s separated by a token refresh confirm a refusal.
+// A 403 can trigger the same refresh without counting against the key.
+var errRefreshBearer = errors.New("refresh TheTVDB bearer")
+
+type authAttempt int
+
+const (
+	ordinary authAttempt = iota
+	firstBearer
+	afterUnauthorized
+)
+
+func (t *transport) request(ctx context.Context, method, path, token, key string, attempt authAttempt, body []byte, out any) error {
 	base := strings.TrimRight(t.baseURL, "/")
 	if base == "" {
 		base = EffectiveBaseURL()
@@ -105,15 +118,21 @@ func (t *transport) request(ctx context.Context, method, path, token string, bod
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
+	fp := keypause.For(key)
+	if err := t.pauses.Check(ctx, fp); err != nil {
+		return err
+	}
 	select {
 	case t.inFlight <- struct{}{}:
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 	defer func() { <-t.inFlight }()
-	if err := t.pace(ctx); err != nil {
+
+	if err := t.pace(ctx, fp); err != nil {
 		return err
 	}
+	sent := time.Now()
 	res, err := t.http.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -125,18 +144,26 @@ func (t *transport) request(ctx context.Context, method, path, token string, bod
 	switch res.StatusCode {
 	case http.StatusOK:
 	case http.StatusUnauthorized, http.StatusForbidden:
+		if res.StatusCode == http.StatusUnauthorized {
+			switch attempt {
+			case firstBearer:
+				return errRefreshBearer
+			case afterUnauthorized:
+				t.pauses.RefusedAfterRefresh(fp, sent, ErrUnauthorized)
+			default:
+				t.pauses.Refused(fp, sent, ErrUnauthorized)
+			}
+		}
 		return ErrUnauthorized
 	case http.StatusNotFound:
+		t.pauses.Accepted(fp, sent)
 		return core.ErrNotFound
 	case http.StatusTooManyRequests:
-		now := time.Now()
-		delay, ok := retryafter.Parse(res.Header.Get("Retry-After"), now, 0)
+		delay, ok := retryafter.Parse(res.Header.Get("Retry-After"), time.Now(), 0)
 		if !ok {
 			delay = time.Minute
 		}
-		until := now.Add(max(time.Second, delay)).Unix() + 1
-		for old := t.cooldown.Load(); until > old && !t.cooldown.CompareAndSwap(old, until); old = t.cooldown.Load() {
-		}
+		t.pauses.Wait(fp, delay, ErrRateLimited)
 		return ErrRateLimited
 	default:
 		return ErrUnavailable
@@ -145,6 +172,7 @@ func (t *transport) request(ctx context.Context, method, path, token string, bod
 	if err != nil || len(raw) > maxResponse || json.Unmarshal(raw, out) != nil {
 		return ErrInvalidResponse
 	}
+	t.pauses.Accepted(fp, sent)
 	return nil
 }
 
@@ -159,7 +187,7 @@ func (t *transport) login(ctx context.Context, key string) (string, error) {
 		} `json:"data"`
 		Status string `json:"status"`
 	}
-	if err := t.request(ctx, http.MethodPost, "/login", "", body, &res); err != nil {
+	if err := t.request(ctx, http.MethodPost, "/login", "", key, ordinary, body, &res); err != nil {
 		return "", err
 	}
 	if res.Status != "success" || strings.TrimSpace(res.Data.Token) == "" {
@@ -170,7 +198,7 @@ func (t *transport) login(ctx context.Context, key string) (string, error) {
 
 // Test verifies a key without writing it or changing catalogue membership.
 func Test(ctx context.Context, key string) error {
-	_, err := upstream.login(ctx, strings.TrimSpace(key))
+	_, err := upstream.login(keypause.Testing(ctx), strings.TrimSpace(key))
 	return err
 }
 
@@ -285,8 +313,12 @@ func (c *Client) fetchResponse(ctx context.Context, path string) (response, erro
 	if err != nil {
 		return res, err
 	}
-	err = c.transport.request(ctx, http.MethodGet, path, auth.token, nil, &res)
-	if errors.Is(err, ErrUnauthorized) {
+	err = c.transport.request(ctx, http.MethodGet, path, auth.token, key, firstBearer, nil, &res)
+	if err == errRefreshBearer || errors.Is(err, ErrUnauthorized) {
+		retry := ordinary
+		if err == errRefreshBearer {
+			retry = afterUnauthorized
+		}
 		c.authMu.Lock()
 		if c.auth == auth {
 			c.auth = bearer{}
@@ -294,7 +326,7 @@ func (c *Client) fetchResponse(ctx context.Context, path string) (response, erro
 		c.authMu.Unlock()
 		if auth, err = c.token(ctx, key, operator); err == nil {
 			res = response{}
-			err = c.transport.request(ctx, http.MethodGet, path, auth.token, nil, &res)
+			err = c.transport.request(ctx, http.MethodGet, path, auth.token, key, retry, nil, &res)
 		}
 	}
 	if err == nil && (res.Status != "success" || len(res.Data) == 0) {

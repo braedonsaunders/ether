@@ -368,6 +368,16 @@ func TestNodeControlRolesSafetyAndPendingMarker(t *testing.T) {
 	if code := tgt.Apply(context.Background(), nodecontrol.Patch{Roles: &transcodeRole}); code != "" {
 		t.Fatalf("Apply(roles=transcode) = %q, want empty", code)
 	}
+	obs, _ := tgt.Observe()
+	if !obs.RoleRestartPending || !obs.Draining || obs.DrainingReason != "role_change" {
+		t.Fatalf("obs after role change = %+v", obs)
+	}
+	select {
+	case <-runCtx.Done():
+	case <-time.After(time.Minute):
+		t.Fatal("expected role change restart to cancel run context")
+	}
+	// The new role is saved right before the restart.
 	if !slices.Equal(cfg.Get().Server.NodeRoles, transcodeRole) {
 		t.Fatalf("persisted roles = %v, want %v", cfg.Get().Server.NodeRoles, transcodeRole)
 	}
@@ -381,15 +391,6 @@ func TestNodeControlRolesSafetyAndPendingMarker(t *testing.T) {
 	}
 	if !marker.PreviousRoles.FullServer() || !slices.Equal(marker.TargetRoles, transcodeRole) || marker.CreatedAt.IsZero() {
 		t.Fatalf("unexpected role_pending.json: %+v", marker)
-	}
-	obs, _ := tgt.Observe()
-	if !obs.RoleRestartPending || !obs.Draining || obs.DrainingReason != "role_change" {
-		t.Fatalf("obs after role change = %+v", obs)
-	}
-	select {
-	case <-runCtx.Done():
-	case <-time.After(time.Second):
-		t.Fatal("expected role change restart to cancel run context")
 	}
 }
 

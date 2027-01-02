@@ -25,7 +25,6 @@ import (
 	"image"
 	"image/color"
 	"image/draw"
-	"image/png"
 	"net/url"
 	"slices"
 	"strings"
@@ -34,8 +33,9 @@ import (
 )
 
 const (
-	legacyPosterRendererVersion = "compositor-v7"
-	studioPosterRendererVersion = "compositor-studio-v11"
+	legacyPosterRendererVersion = "compositor-v8"
+	studioPosterRendererVersion = "compositor-studio-v13"
+	wideLookRendererVersion     = "landscape-look-v3"
 	statusFrameRendererVersion  = "status-frame-v2"
 )
 
@@ -100,19 +100,25 @@ type Variant struct {
 	Tags     []string `json:"tags,omitempty"`
 }
 type Artwork struct {
-	Posters        []Variant `json:"posters"`
-	Stills         []Variant `json:"stills,omitempty"`
-	PinnedStill    string    `json:"pinnedStill,omitempty"`
-	Backdrops      []Variant `json:"backdrops"`
+	Posters     []Variant `json:"posters"`
+	Stills      []Variant `json:"stills,omitempty"`
+	PinnedStill string    `json:"pinnedStill,omitempty"`
+	Backdrops   []Variant `json:"backdrops"`
+	// Logos are the title logos the metadata source offers. They are read with
+	// the other variants and never saved.
+	Logos          []Variant `json:"-"`
 	PinnedPoster   string    `json:"pinnedPoster,omitempty"`
 	PinnedBackdrop string    `json:"pinnedBackdrop,omitempty"`
 }
 type Facts struct {
 	credits     *core.CreditsEvidence
+	sash        SashEvidence
+	release     frameEvidence
 	NewEpisode  bool
 	NewSeason   bool
 	Returning   bool
 	LastChance  time.Time
+	Highlight   Highlight
 	Width       int
 	Height      int
 	HDR         bool
@@ -151,14 +157,18 @@ type Options struct {
 	// BackgroundDisk indexes and writes on a worker owned by Service.Close.
 	BackgroundDisk bool
 	// RenderConcurrency bounds cold work (default half the usable CPUs, 2–16).
-	RenderConcurrency         int
-	PlaybackBusy              func() bool
-	Images                    ImageSource
-	Allowed                   func(context.Context, *core.User, *core.Title) bool
-	Facts                     func(context.Context, *core.User, *core.Title) Facts
-	FactsFor                  func(context.Context, *core.User, *core.Title, bool, bool) Facts
-	ReleaseEvidence           func(context.Context, []core.Title) (map[core.RatingKey]bool, map[core.RatingKey]bool)
-	PreparePage               func(context.Context, *core.User, []core.Title, bool, bool) context.Context
+	RenderConcurrency int
+	PlaybackBusy      func() bool
+	Images            ImageSource
+	Allowed           func(context.Context, *core.User, *core.Title) bool
+	Facts             func(context.Context, *core.User, *core.Title) Facts
+	FactsFor          func(context.Context, *core.User, *core.Title, bool, bool) Facts
+	ReleaseEvidence   func(context.Context, []core.Title) (map[core.RatingKey]bool, map[core.RatingKey]bool)
+	SashEvidence      func(context.Context, []core.Title, time.Time) map[core.RatingKey]SashEvidence
+	PreparePage       func(context.Context, *core.User, []core.Title, bool, bool) context.Context
+	// Highlights reads what the badge of each title can say, from what is
+	// stored: it asks no provider.
+	Highlights                func(context.Context, []core.Title) map[core.RatingKey]Highlight
 	PosterSources             func(context.Context) PosterSources
 	OwnerPosterVersion        func(*core.Title) string
 	OwnerPosterVersionContext func(context.Context, *core.Title) string
@@ -359,15 +369,20 @@ func (s *Service) WithTitlePage(ctx context.Context, viewer *core.User, titles [
 	if !cfg.Enabled {
 		return ctx, nil
 	}
-	ctx = s.withFrameEvidence(ctx, titles)
+	// A design's wide card can show facts its poster does not.
+	wide := cfg.forLandscape()
+	ctx = s.withFrameEvidence(ctx, titles, cfg.StatusFrame.active() || needsFilmReleaseEvidence(cfg.badgeFacts()) || needsFilmReleaseEvidence(wide.badgeFacts()))
+	ctx = s.withSashEvidence(ctx, titles, needsSashEvidence(cfg.badgeFacts()) || needsSashEvidence(wide.badgeFacts()), s.o.Now())
 	ctx = s.withPluginBadgesForTitles(ctx, cfg, titles)
-	needRatings := cfg.Ratings || (cfg.Status && cfg.RibbonTrigger == RibbonTriggerTopRated)
-	if needRatings && s.o.Ratings != nil {
+	status := cfg.Status || wide.Status
+	needRatings := cfg.Ratings || wide.Ratings || (status && cfg.RibbonTrigger == RibbonTriggerTopRated)
+	if (needRatings || cfg.wantsAwards() || wide.wantsAwards()) && s.o.Ratings != nil {
 		ctx = s.o.Ratings.WithPage(ctx, titles)
 	}
-	needQuality := cfg.Quality || (cfg.Status && cfg.RibbonTrigger == RibbonTriggerQuality)
-	if (cfg.Status || needQuality) && s.o.PreparePage != nil {
-		ctx = s.o.PreparePage(ctx, viewer, titles, cfg.Status, needQuality)
+	ctx = s.withHighlights(ctx, cfg, titles)
+	needQuality := cfg.Quality || (status && cfg.RibbonTrigger == RibbonTriggerQuality)
+	if (status || needQuality) && s.o.PreparePage != nil {
+		ctx = s.o.PreparePage(ctx, viewer, titles, status, needQuality)
 	}
 	return ctx, nil
 }
@@ -483,6 +498,20 @@ func (s *Service) SaveArtwork(ctx context.Context, key core.RatingKey, v Artwork
 	_, e = s.db.ExecContext(ctx, `INSERT INTO overlays_artwork(item_key,value) VALUES(?,?) ON CONFLICT(item_key) DO UPDATE SET value=excluded.value`, key, string(raw))
 	return e
 }
+
+// tasteDecides reports whether a viewer's taste can change what choose picks:
+// it only breaks a tie between two saved images, by their tags.
+func tasteDecides(variants []Variant, pinned string) bool {
+	return pinned == "" && len(variants) > 1 && slices.ContainsFunc(variants, func(v Variant) bool { return len(v.Tags) > 0 })
+}
+
+func (s *Service) tasteFor(ctx context.Context, u *core.User, cfg Settings, decides bool) []string {
+	if !decides || !cfg.Personalize || s.o.Taste == nil {
+		return nil
+	}
+	return s.o.Taste(ctx, u)
+}
+
 func choose(variants []Variant, pinned, fallback string, pref selection.Preference, taste []string) string {
 	path, _ := selection.Pick(pref, variants, pinned, fallback, func(v Variant) (string, string, int) {
 		score := 0
@@ -575,6 +604,8 @@ type resolvedArtwork struct {
 	BackdropPinned   bool
 	PosterTextless   bool
 	BackdropTextless bool
+	// Logos came along if the source was asked for textless art.
+	Logos []Variant
 }
 
 func (s *Service) providerVariants(ctx context.Context, t *core.Title, lang string) (Artwork, error) {
@@ -597,15 +628,12 @@ func (s *Service) resolveArtwork(ctx context.Context, u *core.User, t *core.Titl
 	if e != nil {
 		return res
 	}
-	var taste []string
-	if cfg.Personalize && s.o.Taste != nil {
-		taste = s.o.Taste(ctx, u)
-	}
 	var pref selection.Preference
 	if cfg.Localize {
 		pref = selection.New(lang, t.Language)
 	}
 	posters, backdrops := automaticSavedVariants(v.Posters), automaticSavedVariants(v.Backdrops)
+	taste := s.tasteFor(ctx, u, cfg, tasteDecides(posters, v.PinnedPoster) || tasteDecides(backdrops, v.PinnedBackdrop))
 	chosenPoster := choose(posters, v.PinnedPoster, t.PosterPath, pref, taste)
 	chosenBackdrop := choose(backdrops, v.PinnedBackdrop, t.BackdropPath, pref, taste)
 	res.Poster = chosenPoster
@@ -631,8 +659,9 @@ func (s *Service) resolveArtwork(ctx context.Context, u *core.User, t *core.Titl
 			provLoaded = true
 			provArt, provErr = s.providerVariants(ctx, t, lang)
 			if provErr != nil && !errors.Is(provErr, core.ErrNotAvailable) && !errors.Is(provErr, core.ErrNotFound) && !errors.Is(provErr, core.ErrUnsupported) {
-				kitimages.MarkNoStore(ctx)
+				kitimages.MarkProvisional(ctx)
 			}
+			res.Logos = provArt.Logos
 		}
 		return provArt, provErr
 	}
@@ -786,20 +815,70 @@ func clearlogoPath(t *core.Title) string {
 	return t.LogoPath
 }
 
-func (s *Service) loadClearlogo(ctx context.Context, t *core.Title) []byte {
+// loadClearlogo reads the title's logo at a size that suits a picture width
+// pixels wide. A title that has only been listed so far has no logo of its own
+// on record, and one on record can be gone: both take the best of offered, the
+// logos the source gave with the artwork. It is never asked again for them.
+func (s *Service) loadClearlogo(ctx context.Context, t *core.Title, offered []Variant, lang string, width int) []byte {
 	if t != nil && t.ManualArtwork&core.ManualLogo != 0 {
 		if data, _, err := s.ownerArtwork(ctx, t, "logo"); err == nil && validClearlogo(data) {
 			return data
 		}
 	}
-	if t == nil || t.LogoPath == "" || t.Type == core.TypeEpisode {
+	if t == nil || t.Type == core.TypeEpisode {
 		return nil
 	}
-	raw, _, err := s.metadataImage(ctx, t, clearlogoPath(t), 500)
-	if err != nil || !validClearlogo(raw) {
+	size := 500
+	if width >= 1000 {
+		size = 1280
+	}
+	failed := false
+	read := func(path string) []byte {
+		raw, _, err := s.metadataImage(ctx, t, path, size)
+		if err == nil && validClearlogo(raw) {
+			return raw
+		}
+		failed = failed || err != nil && !errors.Is(err, core.ErrNotFound) && !errors.Is(err, artwork.ErrNotFound)
 		return nil
 	}
-	return raw
+	known := clearlogoPath(t)
+	if known != "" {
+		if raw := read(known); raw != nil {
+			return raw
+		}
+	}
+	if path := pickLogo(offered, lang, t.Language); path != "" && path != known {
+		if raw := read(path); raw != nil {
+			return raw
+		}
+	}
+	if failed {
+		kitimages.MarkProvisional(ctx)
+	}
+	return nil
+}
+
+// pickLogo prefers a logo in the viewer's language, then English, then one
+// without a language.
+func pickLogo(logos []Variant, lang, original string) string {
+	path := func(v Variant) (string, string, int) {
+		return clearlogoPath(&core.Title{LogoPath: v.Path}), v.Language, 0
+	}
+	pref := selection.New(lang, original)
+	if best, i := selection.Pick(pref, logos, "", "", path); i >= 0 && pref.Rank(logos[i].Language) > pref.Rank("") {
+		return best
+	}
+	for _, want := range []string{"en", ""} {
+		for _, v := range logos {
+			if v.Language == want {
+				return clearlogoPath(&core.Title{LogoPath: v.Path})
+			}
+		}
+	}
+	if len(logos) > 0 {
+		return clearlogoPath(&core.Title{LogoPath: logos[0].Path})
+	}
+	return ""
 }
 
 // Paths returns owner-approved variants, selected by language and actual tags.
@@ -833,9 +912,24 @@ func (s *Service) Version(ctx context.Context, u *core.User, t *core.Title, lang
 // VersionWithReleaseLabel shares the evaluated frame with row metadata.
 func (s *Service) VersionWithReleaseLabel(ctx context.Context, u *core.User, t *core.Title, lang string) (string, string) {
 	cfg, _ := s.resolvedSettings(ctx)
+	return s.artworkVersion(ctx, u, t, cfg, lang)
+}
+
+// WideCardVersion identifies the saved design's picture of the title's wide
+// card. It is empty when the design has none.
+func (s *Service) WideCardVersion(ctx context.Context, u *core.User, t *core.Title, lang string) string {
+	cfg, err := s.resolvedSettings(ctx)
+	if err != nil || !cfg.hasWideCard(t) {
+		return ""
+	}
+	version, _ := s.artworkVersion(ctx, u, t, cfg.forLandscape(), lang)
+	return version
+}
+
+func (s *Service) artworkVersion(ctx context.Context, u *core.User, t *core.Title, cfg Settings, lang string) (string, string) {
 	ctx = context.WithValue(ctx, previewSettingsKey{}, cfg)
 	p, b := s.Paths(ctx, u, t, lang)
-	ownerStamp := s.OwnerArtworkVersion(ctx, t, studioArtworkKind(t, false))
+	ownerStamp := s.OwnerArtworkVersion(ctx, t, studioArtworkKind(t, cfg.landscapeTarget))
 	if t.Type == core.TypeEpisode && !cfg.BadgesOnEpisodes() {
 		raw, _ := json.Marshal([]string{s.stillPath(ctx, t), b, clearlogoPath(t), ownerStamp})
 		hash := sha256.Sum256(raw)
@@ -868,6 +962,9 @@ func (s *Service) VersionWithReleaseLabel(ctx context.Context, u *core.User, t *
 		}
 		if len(plan.Elements.ratingIcons) > 0 {
 			parts = append(parts, plan.Elements.ratingIcons)
+		}
+		if cfg.usesLandscapeLook() {
+			parts = append(parts, wideLookRendererVersion)
 		}
 	} else if len(plan.Elements.ratingIcons) > 0 {
 		parts = append(parts, plan.legacyMarks())
@@ -985,7 +1082,7 @@ func (s *Service) PosterSized(ctx context.Context, u *core.User, t *core.Title, 
 		}
 
 		if wantStudio && evalCfg.ArtworkMode == ArtworkModeTextless && posterIsTextless {
-			logoBytes = s.loadClearlogo(ctx, t)
+			logoBytes = s.loadClearlogo(ctx, t, art.Logos, lang, width)
 			if len(logoBytes) == 0 && !evalCfg.wantsStudioTitle(t) {
 				path = art.FallbackPoster
 				posterIsTextless = false
@@ -1098,10 +1195,7 @@ func (s *Service) compositeStudioSized(ctx context.Context, data []byte, element
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
-	mime := "image/jpeg"
-	if settings.usesLandscapeLook() {
-		mime = "image/png"
-	}
+	const mime = "image/jpeg"
 	if preview, _ := ctx.Value(canvasPreviewKey{}).(*canvasPreview); preview != nil || kitimages.NoStore(ctx) {
 		result, err := s.generated.render(ctx, func(ctx context.Context) ([]byte, error) {
 			return s.renderStudioPoster(ctx, data, elements, labels, logoBytes, settings, width)
@@ -1116,7 +1210,7 @@ func (s *Service) compositeStudioSized(ctx context.Context, data []byte, element
 	}
 	parts := []any{elements, elements.titleFallback, labels, len(logoBytes) > 0, pixelStyle(settings, len(labels) > 0), studioPixelStyle(settings), studioPosterRendererVersion, width}
 	if settings.usesLandscapeLook() {
-		parts = append(parts, "landscape-look-v1")
+		parts = append(parts, wideLookRendererVersion)
 		if settings.containArtwork {
 			parts = append(parts, "contain-artwork")
 		}
@@ -1182,7 +1276,11 @@ func studioPixelStyle(v Settings) []any {
 	return style
 }
 
-func (s *Service) decodeAndScale(ctx context.Context, data []byte, width int) (*image.RGBA, error) {
+// decodeAndScale decodes a title's artwork at width. Poster cards are 2:3 and
+// cut away what overflows, overlays at the edges included, so with card set a
+// source that is nearly 2:3 fills exactly that shape before overlays are drawn:
+// the artwork loses a few percent at two sides, the overlays nothing.
+func (s *Service) decodeAndScale(ctx context.Context, data []byte, width int, card bool) (*image.RGBA, error) {
 	cfg, _, e := image.DecodeConfig(bytes.NewReader(data))
 	if e != nil || cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > 20_000_000 {
 		return nil, errors.New("poster dimensions invalid")
@@ -1199,17 +1297,32 @@ func (s *Service) decodeAndScale(ctx context.Context, data []byte, width int) (*
 	}
 	w := max(1, min(width, cfg.Width, 4000*cfg.Width/cfg.Height))
 	h := max(1, min(cfg.Height*w/cfg.Width, 4000))
+	art := src.Bounds()
+	if card && nearlyPosterShape(cfg.Width, cfg.Height) {
+		w = min(w, 2666)
+		h = max(1, (w*3+1)/2)
+		aw, ah := min(art.Dx(), (art.Dy()*2+1)/3), min(art.Dy(), (art.Dx()*3+1)/2)
+		art = image.Rect(0, 0, aw, ah).Add(art.Min).Add(image.Pt((art.Dx()-aw)/2, (art.Dy()-ah)/2))
+	}
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
-	if src.Bounds().Dx() == w && src.Bounds().Dy() == h {
-		draw.Draw(dst, dst.Bounds(), src, src.Bounds().Min, draw.Src)
+	if art.Dx() == w && art.Dy() == h {
+		draw.Draw(dst, dst.Bounds(), src, art.Min, draw.Src)
 	} else {
-		scalePoster(dst, dst.Bounds(), src, src.Bounds(), draw.Src)
+		scalePoster(dst, dst.Bounds(), src, art, draw.Src)
 	}
 	return dst, ctx.Err()
 }
 
+// nearlyPosterShape reports a source within 7% of 2:3, which loses little by
+// being cut to it. Fanart.tv's 1000x1426 is 5% off; TVDB and TMDB have posters
+// up to 6% off. A square or 3:4 picture keeps its shape.
+func nearlyPosterShape(width, height int) bool {
+	off := 3*width - 2*height
+	return max(off, -off) <= 14*height/100
+}
+
 func (s *Service) renderPoster(ctx context.Context, data []byte, labels []string, settings Settings, width int, marks legacyRatingMarks) ([]byte, error) {
-	dst, e := s.decodeAndScale(ctx, data, width)
+	dst, e := s.decodeAndScale(ctx, data, width, true)
 	if e != nil {
 		return nil, e
 	}
@@ -1224,7 +1337,7 @@ func (s *Service) renderPoster(ctx context.Context, data []byte, labels []string
 
 func (s *Service) renderStudioPoster(ctx context.Context, data []byte, elements PosterElements, labels []string, logoBytes []byte, settings Settings, width int) ([]byte, error) {
 	preview, _ := ctx.Value(canvasPreviewKey{}).(*canvasPreview)
-	dst, e := s.decodeAndScale(ctx, data, width)
+	dst, e := s.decodeAndScale(ctx, data, width, !settings.usesLandscapeLook())
 	if e != nil {
 		if preview == nil || ctx.Err() != nil {
 			return nil, e
@@ -1281,20 +1394,78 @@ func (s *Service) renderStudioPoster(ctx context.Context, data []byte, elements 
 	if e = ctx.Err(); e != nil {
 		return nil, e
 	}
-	if settings.usesLandscapeLook() {
-		var output bytes.Buffer
-		err := png.Encode(&output, dst)
-		return output.Bytes(), err
-	}
 	return encodePosterJPEG(dst)
 }
 
-// LandscapeCard renders a 16:9 backdrop card (falling back to the title poster
-// when no backdrop is available) composited with the active studio overlay.
+// hasWideShade reports whether the wide card has a shade at its foot or top.
+func (v Settings) hasWideShade() bool {
+	if !v.usesLandscapeLook() {
+		return false
+	}
+	look := v.Canvas.LandscapeLook
+	on := func(tone string) bool { return tone == "black" || tone == "colored" }
+	return on(look.Shade) || on(look.TopShade)
+}
+
+// hasWideCard reports whether the design draws the title's wide card.
+func (v Settings) hasWideCard(t *core.Title) bool {
+	return v.Enabled && v.Canvas != nil && v.Canvas.LandscapeLook != nil &&
+		t != nil && (t.Type == core.TypeMovie || t.Type == core.TypeShow)
+}
+
+// HasWideCard reports whether the saved design draws the title's wide card,
+// in place of the plain artwork and logo.
+func (s *Service) HasWideCard(ctx context.Context, t *core.Title) bool {
+	if s == nil {
+		return false
+	}
+	cfg, err := s.resolvedSettings(ctx)
+	return err == nil && cfg.hasWideCard(t)
+}
+
+// forLandscape is the design as its wide card draws it: the wide look's own
+// choices in place of the poster's.
+func (v Settings) forLandscape() Settings {
+	v.landscapeTarget = true
+	if !v.usesLandscapeLook() {
+		return v
+	}
+	look := v.Canvas.LandscapeLook
+	if look.Artwork != "" {
+		v.ArtworkMode = look.Artwork
+		if look.NoLogo {
+			v.ArtworkMode = ArtworkModeTextlessOnly
+		}
+	}
+	switch {
+	case look.Badge == "off":
+		v.Status = false
+	case look.Badge == "on":
+		v.Status = true
+		if v.RibbonShape == RibbonShapeOff {
+			v.RibbonShape = RibbonShapePill
+		}
+		if len(look.BadgeLabels) > 0 || len(look.BadgeFacts) > 0 {
+			v.RibbonTrigger = RibbonTriggerAutomatic
+		}
+	}
+	if look.Details != nil {
+		v.Details = slices.Contains(look.Details, "genre") || slices.Contains(look.Details, "year")
+		v.Ratings = slices.Contains(look.Details, "score")
+		if v.Ratings || v.Details {
+			v.RatingLayout = RatingLayoutMinimalist
+			v.RatingStyle = "combined"
+		}
+	}
+	return v
+}
+
 func (v Settings) usesLandscapeLook() bool {
 	return v.landscapeTarget && v.Canvas != nil && v.Canvas.LandscapeLook != nil
 }
 
+// LandscapeCard renders a 16:9 backdrop card (falling back to the title poster
+// when no backdrop is available) composited with the active studio overlay.
 func (s *Service) LandscapeCard(ctx context.Context, u *core.User, t *core.Title, lang string, width int) ([]byte, string, error) {
 	width = min(max(640, width), 4000)
 	if s.o.Images == nil {
@@ -1305,7 +1476,7 @@ func (s *Service) LandscapeCard(ctx context.Context, u *core.User, t *core.Title
 		return nil, "", err
 	}
 	preview, _ := ctx.Value(canvasPreviewKey{}).(*canvasPreview)
-	cfg.landscapeTarget = true
+	cfg = cfg.forLandscape()
 	ctx = context.WithValue(ctx, previewSettingsKey{}, cfg)
 	evalCfg := cfg
 	if preview != nil && cfg.Canvas != nil {
@@ -1364,7 +1535,7 @@ func (s *Service) LandscapeCard(ctx context.Context, u *core.User, t *core.Title
 	}
 
 	if len(data) == 0 && wantStudio && evalCfg.ArtworkMode == ArtworkModeTextless && artworkIsTextless {
-		logoBytes = s.loadClearlogo(ctx, t)
+		logoBytes = s.loadClearlogo(ctx, t, art.Logos, lang, width)
 		if len(logoBytes) == 0 && fallbackPath != "" && !evalCfg.wantsStudioTitle(t) {
 			path = fallbackPath
 			artworkIsTextless = false
@@ -1385,6 +1556,10 @@ func (s *Service) LandscapeCard(ctx context.Context, u *core.User, t *core.Title
 		artworkIsTextless = false
 		if s.skipTitleLayers(ctx, t, ownerKind) {
 			cfg = withoutTitleLayers(cfg)
+		} else if wantStudio && evalCfg.usesLandscapeLook() && ownerKind == "backdrop" && !logoHidden && evalCfg.ArtworkMode == ArtworkModeTextless {
+			// A backdrop of the owner's own takes the title, as on the plain card.
+			artworkIsTextless = true
+			logoBytes = s.loadClearlogo(ctx, t, art.Logos, lang, width)
 		}
 	}
 	if err != nil && artworkIsTextless && fallbackPath != "" && fallbackPath != path {

@@ -34,7 +34,7 @@ func (m *Manager) onAirOptionsFor(st *hardwareState, enc string, w, h int) ([]st
 // ReserveOnAirEncoder holds the same device budget as playback while a
 // background master render owns FFmpeg. A nil release requests software. brief
 // says that the render is over in a moment, so that a 4K channel waits for it.
-func (m *Manager) ReserveOnAirEncoder(ctx context.Context, w, h int, input, video []string, brief bool) (func(error), error) {
+func (m *Manager) ReserveOnAirEncoder(ctx context.Context, w, h int, input, video []string, brief bool) (func(), error) {
 	r, ok := m.runner.(hardwareRunner)
 	if !ok {
 		return nil, nil
@@ -48,10 +48,5 @@ func (m *Manager) ReserveOnAirEncoder(ctx context.Context, w, h int, input, vide
 	if err != nil || res == nil {
 		return nil, err
 	}
-	return func(err error) {
-		if err != nil && ctx.Err() != context.Canceled {
-			res.coolDown()
-		}
-		res.release()
-	}, nil
+	return res.release, nil
 }

@@ -123,19 +123,21 @@ func (r *Runtime) evidenceOperation(ctx context.Context, peer nodewire.Identity,
 		}
 		r.mu.Lock()
 		source := r.sources[sourceKey(q.Fence, route.SourceGeneration)]
-		if source == nil || source.route != route || !source.sealed || !source.retiring || source.binding || source.issuing || source.operations != 0 || source.life == nil || source.size <= 0 {
+		if source == nil || source.route != route || !source.sealed || !source.retiring || source.binding || source.issuing || source.operations != 0 || source.life == nil && !source.released || source.size <= 0 {
 			r.mu.Unlock()
 			return evidenceReply{}, ErrPending
 		}
-		life, size := source.life, source.size
+		life, size, released := source.life, source.size, source.released
 		r.mu.Unlock()
-		select {
-		case <-life.Done():
-			if life.Err() != nil {
+		if !released {
+			select {
+			case <-life.Done():
+				if life.Err() != nil {
+					return evidenceReply{}, ErrPending
+				}
+			default:
 				return evidenceReply{}, ErrPending
 			}
-		default:
-			return evidenceReply{}, ErrPending
 		}
 		if r.bytes.Pending(scopeForRoute(route)) != 0 {
 			return evidenceReply{}, ErrPending

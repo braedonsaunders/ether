@@ -20,6 +20,19 @@ func forVersionMenu(ctx context.Context) context.Context {
 	return context.WithValue(ctx, versionMenuKey{}, true)
 }
 
+type playOrderKey struct{}
+
+// inPlayOrder makes a page or a warm-up rank as the Play that follows it, which
+// does not put a copy back because this device would have to convert it.
+func inPlayOrder(ctx context.Context) context.Context {
+	return context.WithValue(context.WithValue(ctx, versionMenuKey{}, false), playOrderKey{}, true)
+}
+
+func ranksAsPlay(ctx context.Context) bool {
+	marked, _ := ctx.Value(playOrderKey{}).(bool)
+	return marked || playbackSearch(ctx)
+}
+
 // Soft source ranking considers decoder capabilities, not delivery policy.
 // Owner quality rules and app bitrate presets are output targets: choosing a
 // source that needs an encode for one of those targets is deliberate and must
@@ -237,7 +250,7 @@ const (
 )
 
 func foregroundVideoCopy(ctx context.Context, req core.ResolveRequest, mode string) bool {
-	if req.Client.NoDeviceFit || mode != "only" || !playbackSearch(ctx) || !core.IsAutoVersionSelector(req.Prefer) ||
+	if req.Client.NoDeviceFit || mode != "only" || !ranksAsPlay(ctx) || !core.IsAutoVersionSelector(req.Prefer) ||
 		req.PreferredOnly || req.Client.Download || req.Client.BroadcastBitrateKbps > 0 ||
 		core.DiscNavigation(ctx) || channelAvailabilityCheck(ctx) {
 		return false

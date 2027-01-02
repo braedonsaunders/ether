@@ -143,11 +143,11 @@ func (p *providerBroadcastPlanner) refillInput() {
 	}
 }
 
-const slowDecodeWindow = 3 * time.Second
+const slowDecodeWindow = 6 * time.Second
 
 // observeDecodeRate measures complete A/V pairs on the output clock. A slow
 // window only counts if the decoded queue stayed thin and upstream had media
-// ready. A hardware trial can prove real-time throughput with a fuller queue.
+// ready. A decoder can prove real-time throughput with a fuller queue.
 func (d *providerBroadcastDecoder) observeDecodeRate(now time.Time, decodedAhead time.Duration) {
 	if d.inputHealth == nil {
 		return

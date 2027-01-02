@@ -52,7 +52,7 @@ Every supported global value is listed below. Kubernetes-native objects accept t
 | `disruptionBudget.maxUnavailable` | `1` | Integer or percentage unavailable during voluntary evictions. |
 | `service.type` | `"ClusterIP"` | ClusterIP, LoadBalancer or NodePort for full-only public pools; mixed server/delivery pools require ClusterIP behind Ingress. |
 | `service.port` | `32400` | Public service port; target always 32400. |
-| `service.annotations` | `{}` | Controller/provider annotations. |
+| `service.annotations` | `{}` | Controller/provider annotations. With two or more full/server pods, set your controller's cookie affinity here; see [Keep each viewer on one pod](kubernetes.md#keep-each-viewer-on-one-pod). |
 | `ingress.canonicalHLSLabOnly` | `false` | Temporary explicit acknowledgement for isolated canonical-HLS mixed-role staging. Required when server/delivery pools are enabled. Writer-derived URL/auth fixtures, real same-origin controller and protocol capability acceptance remain required; this is not final mixed-client parity. |
 | `ingress.enabled` | `false` | Expose one shared public origin; required for server/delivery pools, with fixed API/media Prefix routing. |
 | `ingress.className` | `""` | Ingress controller class. |

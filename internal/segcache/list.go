@@ -1,8 +1,8 @@
 package segcache
 
 // entry is one cached segment. It is an intrusive node of exactly one lruList
-// (Cache.lru or Cache.parked) while it is in the index. All fields are guarded
-// by Cache.mu.
+// (ordinary, parked or a film's previews) while in the index.
+// Cache.mu guards all fields.
 type entry struct {
 	prev, next       *entry
 	relPrev, relNext *entry
@@ -12,6 +12,7 @@ type entry struct {
 	lastUsed         int64 // unix nanos; drives LRU order
 	touched          int64 // unix nanos of the last mtime update on disk
 	unverified       bool  // startup accounting has only checked the file size
+	preview          bool  // unused by playback
 	parked           bool  // true while in Cache.parked instead of Cache.lru
 }
 

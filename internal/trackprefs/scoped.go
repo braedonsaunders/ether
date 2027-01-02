@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/reqmemo"
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -346,17 +347,7 @@ func (s *Service) loadScopedRows(ctx context.Context, generation uint64, user in
 	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), `SELECT field,value FROM trackprefs_scoped
 		WHERE user_id=? AND scope=? AND scope_id=?
 		AND field IN ('audio','subtitle','subtitle_mode','appearance','bitrate','height')`, user, kind, id)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []scopedRow
-	for rows.Next() {
-		var row scopedRow
-		if err := rows.Scan(&row.field, &row.raw); err != nil {
-			return nil, err
-		}
-		out = append(out, row)
-	}
-	return out, rows.Err()
+	return rowset.Collect(rows, err, func(row *scopedRow) error {
+		return rows.Scan(&row.field, &row.raw)
+	})
 }

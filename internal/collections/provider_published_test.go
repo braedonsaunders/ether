@@ -31,16 +31,16 @@ func TestProviderPublicationFollowsResolvedRegion(t *testing.T) {
 		providerOutput{Fingerprint: fingerprint, Keys: map[core.RatingKey]bool{title: true}}); err != nil {
 		t.Fatal(err)
 	}
-	if keys, have := svc.publishedProviderSet(ctx, spec, 0, r, true, nil); !have || !keys[title] {
-		t.Fatalf("region %s could not serve publication: %v, %t", region, keys, have)
+	if keys, err := svc.publishedProviderSet(ctx, spec, 0, r, true, nil); err != nil || !keys[title] {
+		t.Fatalf("region %s could not serve publication: %v, %v", region, keys, err)
 	}
 	region = "gb"
-	if _, have := svc.publishedProviderSet(ctx, spec, 0, r, true, nil); have {
-		t.Fatal("a regionless rule reused a publication from the former default region")
+	if _, err := svc.publishedProviderSet(ctx, spec, 0, r, true, nil); !errors.Is(err, errIncompleteBuild) {
+		t.Fatalf("publication for the former default region: %v", err)
 	}
 	r.region = "ca"
-	if keys, have := svc.publishedProviderSet(ctx, spec, 0, r, true, nil); !have || !keys[title] {
-		t.Fatalf("explicit region did not retain its publication: %v, %t", keys, have)
+	if keys, err := svc.publishedProviderSet(ctx, spec, 0, r, true, nil); err != nil || !keys[title] {
+		t.Fatalf("explicit region did not retain its publication: %v, %v", keys, err)
 	}
 }
 
@@ -71,8 +71,8 @@ func TestFailedProviderRefreshRetainsPublishedSet(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if keys, have := svc.publishedProviderSet(ctx, spec, 0, rule, true, nil); !have || !keys[title] {
-		t.Fatalf("stale set missing while refresh was queued: %v, %t", keys, have)
+	if keys, err := svc.publishedProviderSet(ctx, spec, 0, rule, true, nil); err != nil || !keys[title] {
+		t.Fatalf("stale set missing while refresh was queued: %v, %v", keys, err)
 	}
 	if drained := background.Idle(); drained != nil {
 		select {

@@ -27,6 +27,27 @@ type capabilityRetry struct {
 	attempts int
 }
 
+type expiredHardwareFailure struct {
+	reason string
+	retry  capabilityRetry
+}
+
+// Retain the last measurement for display while playback treats it as unknown.
+// Called under mu, or while restoring a device before it is published.
+func (c *decodeProbeCache) keepExpiredFailure(k decodeKey, reason string, retry capabilityRetry) {
+	if _, known := c.results[k]; known || len(c.expiredFailures) >= maxDecodeVerdicts {
+		return
+	}
+	if c.expiredFailures == nil {
+		c.expiredFailures = make(map[decodeKey]expiredHardwareFailure)
+	}
+	c.expiredFailures[k] = expiredHardwareFailure{reason: reason, retry: retry}
+}
+
+func (r capabilityRetry) delay() time.Duration {
+	return time.Minute << (r.attempts - 1)
+}
+
 // Build bytes distinguish differently patched FFmpeg
 // binaries with the same version.
 func (c *decodeProbeCache) identifyBuild() {
@@ -65,9 +86,9 @@ func capabilityBinaryHash(path string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// Version 4 retires all results written by the runtime-rejection logic.
+// Version 5 retires the results that a driver's own words had turned into a no.
 // Keep the measurement version independent of Ether releases and key formats.
-const decodeProbeVersion = 4
+const decodeProbeVersion = 5
 const capabilityKeyFormat = "hardware"
 
 func (c *decodeProbeCache) storeKey(k decodeKey) string {
@@ -133,13 +154,13 @@ func (c *decodeProbeCache) logResult(k decodeKey, ok bool, reason string) {
 			message = "hardware tone-map capability"
 			if k.accel == AccelQSV && !ok {
 				c.log.Warn("QSV hardware HDR tone-mapping unavailable; keeping software tone-mapping",
-					"device", k.device, "reason", reason, "ffmpegBuild", c.build)
+					"device", k.device, "variant", k.variant, "reason", reason, "ffmpegBuild", c.build)
 				return
 			}
 		}
 		c.log.Info(message, "enabled", ok, "reason", reason,
 			"accel", k.accel, "device", k.device, "codec", k.codec, "profile", k.profile,
-			"pixelFormat", k.pixel, "bitDepth", k.depth, "ffmpegBuild", c.build)
+			"pixelFormat", k.pixel, "bitDepth", k.depth, "variant", k.variant, "ffmpegBuild", c.build)
 	}
 }
 

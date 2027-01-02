@@ -482,7 +482,18 @@ func (s *Session) collectDASH(r *run, exited bool) {
 				segs = append(segs, segPub{t: st, mt: t, out: o})
 			}
 		}
-		if exited {
+	}
+	s.mu.Lock()
+	hadSoundEnd := s.soundEnd
+	soundless := s.noteSoundEndLocked(r, eof)
+	soundEnded := s.soundEnd != hadSoundEnd
+	s.mu.Unlock()
+	if exited {
+		for t, tr := range dr.tracks {
+			st := t
+			if t < len(dr.sessionTrack) {
+				st = dr.sessionTrack[t]
+			}
 			for _, o := range tr.sl.flush(eof) {
 				segs = append(segs, segPub{t: st, mt: t, out: o})
 			}
@@ -630,6 +641,14 @@ func (s *Session) collectDASH(r *run, exited bool) {
 		s.broadcastLocked()
 	} else if s.cur == r {
 		s.throttleLocked()
+		if soundEnded {
+			s.chainOrHoldLocked(r)
+		}
+	}
+	if soundless && s.cur == r {
+		if err := s.startRunForLocked(r.startSeg, false, "the sound is over"); err != nil {
+			s.failErr = err
+		}
 	}
 }
 

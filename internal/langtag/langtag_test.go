@@ -141,6 +141,7 @@ func TestParseLanguagesAndEffectiveLanguages(t *testing.T) {
 		{"Serbian (Cyrillic)", []string{"sr-Cyrl"}},
 		{"Director's Commentary with it and no language", nil},
 		{"EN / DE Stereo 2.0", []string{"en", "de"}},
+		{"English subtitles", []string{"en"}},
 	}
 	for _, c := range cases {
 		got := ParseLanguages(c.title)

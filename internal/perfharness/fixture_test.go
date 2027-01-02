@@ -272,12 +272,6 @@ func TestGenerateMatchesLiveTriggers(t *testing.T) {
 	delete(tables, "catalog_show_version")
 	// A series' rating that no episode carries any more keeps a zero row.
 	tables["catalog_show_episode_ratings"] = `SELECT * FROM catalog_show_episode_ratings WHERE known<>0`
-	// A search name's ID only orders it among its title's names (which
-	// alternate titles make the search name limit). The rebuild numbers
-	// names as their rows were written and a live write numbers its names
-	// when it commits, so compare the order each gives a title's names.
-	tables["catalog_search_lexemes"] = `SELECT key,field,name,words,ROW_NUMBER() OVER (PARTITION BY key ORDER BY field,id)
-		FROM catalog_search_lexemes`
 	// The search indexes hold the same terms.
 	for name, q := range map[string]string{
 		"catalog_titles_fts":       `SELECT rowid FROM catalog_titles_fts WHERE title LIKE '%pisode%'`,

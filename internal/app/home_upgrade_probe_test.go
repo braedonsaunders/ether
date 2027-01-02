@@ -306,6 +306,11 @@ func (f *homeUpgradeFixture) read(t *testing.T, route homeUpgradeRoute) homeUpgr
 	route.h.ServeHTTP(w, r)
 	took := time.Since(started)
 	partial := w.Header().Get("X-Ether-Home-Partial") != ""
+	if partial && strings.HasPrefix(route.name, "plex") {
+		// The whole page is made behind the answer, once that one is ready, and what it reads
+		// is counted here, too. Counted now, that would be as much as this machine had done.
+		awaitPlexHomes(t, f.a)
+	}
 	out := homeUpgradeRead{code: w.Code, partial: partial, stmts: qs.Queries(), rows: qs.Rows(),
 		cacheHit: cacheHit.Load(), body: w.Body.Bytes(), statements: qs.Statements(), pageCosts: map[string]int64{}, took: took}
 	for q, c := range store.SQLiteWork(f.path) {

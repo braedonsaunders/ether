@@ -196,6 +196,17 @@ func (c *Cache) Get(key Key) any {
 	return e.value
 }
 
+// Peek is Get without refreshing the entry's recency.
+func (c *Cache) Peek(key Key) any {
+	if c == nil || c.requested.Load() == 0 {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, _ := c.items.Peek(key)
+	return e.value
+}
+
 // Has reports residency without refreshing the entry's recency.
 func (c *Cache) Has(key Key) bool {
 	if c == nil || c.requested.Load() == 0 {

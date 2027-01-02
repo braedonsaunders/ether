@@ -1,6 +1,7 @@
 package livetv
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -17,6 +18,13 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
+type countedBody struct {
+	io.ReadCloser
+	closed func()
+}
+
+func (b *countedBody) Close() error { b.closed(); return b.ReadCloser.Close() }
+
 // A provider sold by the connection sees one connection per playing
 // channel: the sniff, the probe, ffmpeg and every other viewer of that
 // channel share it, the account's limit refuses a further channel, and
@@ -29,11 +37,9 @@ func TestOneProviderConnectionPerChannel(t *testing.T) {
 			return
 		}
 		total.Add(1)
-		open.Add(1)
-		defer open.Add(-1)
 		w.Header().Set("Content-Type", "video/mp2t")
 		for i := 0; ; i++ {
-			if _, err := fmt.Fprintf(w, "PKT%05d", i); err != nil {
+			if _, err := fmt.Fprintf(w, "PKT\x00%04d", i); err != nil {
 				return
 			}
 			w.(http.Flusher).Flush()
@@ -46,7 +52,16 @@ func TestOneProviderConnectionPerChannel(t *testing.T) {
 	}))
 	defer up.Close()
 	tc := &fakeTranscoder{}
-	s := testService(t, Options{Transcoder: tc, HTTPClient: up.Client()})
+	// Open is what Ether holds open. The provider hears of a closed connection later.
+	client := &http.Client{Transport: lifecycleTransport(func(r *http.Request) (*http.Response, error) {
+		res, err := up.Client().Transport.RoundTrip(r)
+		if err == nil && res.Header.Get("Content-Type") == "video/mp2t" {
+			open.Add(1)
+			res.Body = &countedBody{ReadCloser: res.Body, closed: sync.OnceFunc(func() { open.Add(-1) })}
+		}
+		return res, err
+	})}
+	s := testService(t, Options{Transcoder: tc, HTTPClient: client})
 	ctx := context.Background()
 	playlist := "#EXTM3U\n#EXTINF:-1 tvg-id=\"one\",One\n" + up.URL + "/live/1.ts\n#EXTINF:-1 tvg-id=\"two\",Two\n" + up.URL + "/live/2.ts\n"
 	if _, err := s.ImportSource(ctx, Source{ID: "provider", Name: "Provider", Auth: relayAuth(), Playlist: playlist}); err != nil {
@@ -76,7 +91,7 @@ func TestOneProviderConnectionPerChannel(t *testing.T) {
 		head := make([]byte, 8)
 		_, err = io.ReadFull(res.Body, head)
 		res.Body.Close()
-		if err != nil || string(head) != "PKT00000" {
+		if err != nil || string(head) != "PKT\x000000" {
 			t.Fatalf("reader started at %q: %v", head, err)
 		}
 	}
@@ -116,12 +131,8 @@ func TestOneProviderConnectionPerChannel(t *testing.T) {
 	if s.inputRelay.taps.open("provider") != 0 {
 		t.Fatal("the connection outlived its last viewer")
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for open.Load() != 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if open.Load() != 0 {
-		t.Fatal("provider connection still open after the last viewer stopped")
+	if n := open.Load(); n != 0 {
+		t.Fatalf("%d provider connections still open after the last viewer stopped", n)
 	}
 	third, err := s.Tune(ctx, &core.User{ID: 3}, two.ID, core.ClientCaps{})
 	if err != nil {
@@ -133,23 +144,39 @@ func TestOneProviderConnectionPerChannel(t *testing.T) {
 	}
 }
 
-// New provider streams are spaced by the gap and capped per hour.
-func TestTapPacesNewProviderStreams(t *testing.T) {
+// New provider streams are capped per hour.
+func TestTapCapsNewProviderStreamsPerHour(t *testing.T) {
 	var r tapRegistry
 	now := time.Unix(1_000_000, 0)
-	for i, want := range []time.Duration{0, 2 * time.Second, 4 * time.Second} {
-		if wait, err := r.reserveOpen("p", 2*time.Second, 3, now); err != nil || wait != want {
-			t.Fatalf("open %d: wait %v err %v", i, wait, err)
+	for i := range 3 {
+		if err := r.reserveOpen("p", 3, now, now); err != nil {
+			t.Fatalf("open %d: %v", i, err)
 		}
 	}
-	if _, err := r.reserveOpen("p", 2*time.Second, 3, now.Add(time.Minute)); !errors.Is(err, ErrProviderPaced) {
+	if err := r.reserveOpen("p", 3, now.Add(time.Minute), now.Add(time.Minute)); !errors.Is(err, ErrProviderPaced) {
 		t.Fatalf("fourth open in the hour: %v", err)
 	}
-	if wait, err := r.reserveOpen("p", 2*time.Second, 3, now.Add(time.Hour+5*time.Second)); err != nil || wait != 0 {
-		t.Fatalf("after the hour: %v %v", wait, err)
+	if err := r.reserveOpen("p", 3, now.Add(time.Hour+5*time.Second), now.Add(time.Hour+5*time.Second)); err != nil {
+		t.Fatalf("after the hour: %v", err)
 	}
-	if wait, err := r.reserveOpen("other", 0, 0, now); err != nil || wait != 0 {
-		t.Fatalf("unpaced source: %v %v", wait, err)
+}
+
+// A booking that is given back leaves the hour as it was: the start of almost an hour ago
+// still counts until its hour is over.
+func TestABookingGivenBackForgetsNoEarlierStart(t *testing.T) {
+	var r tapRegistry
+	now := time.Now()
+	for _, ago := range []time.Duration{time.Hour - 5*time.Second, time.Minute} {
+		if err := r.reserveOpen("p", 2, now.Add(-ago), now.Add(-ago)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	later := now.Add(10 * time.Second)
+	if err := r.reserveOpen("p", 2, now, later); err == nil {
+		r.giveBack("p", later, now)
+	}
+	if err := r.reserveOpen("p", 2, now, now); !errors.Is(err, ErrProviderPaced) {
+		t.Fatalf("a third start within the hour: %v", err)
 	}
 }
 
@@ -302,12 +329,13 @@ func TestTapBurstPauseRecovery(t *testing.T) {
 		{name: "learned short rhythm with runway", depth: 8 * time.Second, deadline: tapStallDeadline, learned: 5 * time.Second},
 		{name: "learned short rhythm at floor", depth: 6 * time.Second, deadline: 5 * time.Second, learned: 5 * time.Second},
 		{name: "deep reserve", depth: 17 * time.Second},
+		{name: "unknown rhythm with runway", depth: 17 * time.Second, deadline: tapStallDeadline, learned: tapStallAfter},
 		{name: "shallow reader", depth: time.Second, deadline: tapStallMax},
 		{name: "empty reserve", deadline: tapStallMax},
 		{name: "runway above floor", depth: 7 * time.Second, deadline: tapStallDeadline},
 		{name: "runway at floor", depth: 6 * time.Second, deadline: tapStallMax},
 		{name: "paced runway drains to the floor", depth: 5 * time.Second, paceAhead: 3 * time.Second, deadline: tapStallMax},
-		{name: "hard deadline", depth: 17 * time.Second, deadline: 12 * time.Second},
+		{name: "hard deadline", depth: 17 * time.Second, deadline: tapStallDeadline},
 		{name: "no bytes on new socket", depth: 17 * time.Second, deadline: tapStallMax, noBytes: true},
 		{name: "dead socket", depth: 17 * time.Second, disconnect: true},
 	} {
@@ -441,5 +469,84 @@ func TestConcurrentTapReadersDoNotSharePaceAnchor(t *testing.T) {
 
 	if rd2.pace.anchored || !rd1.pace.anchored {
 		t.Fatalf("after refill, first reader anchored = %v, isolated reader anchored = %v", rd1.pace.anchored, rd2.pace.anchored)
+	}
+}
+
+// A reader more than a minute behind catches up at a keyframe. While the source
+// has sent none for that long, it reads on instead of starting over.
+func TestALateReaderNeverGoesBack(t *testing.T) {
+	const second = 188
+	tap := &upstreamTap{active: map[*tapReader]struct{}{}, ring: make([]byte, 200*second), ts: &tsSplicer{clock: 100 * tsClockHz}, written: 100 * second}
+	tap.cond = sync.NewCond(&tap.mu)
+	for i := range int64(100) {
+		tap.marks = append(tap.marks, tsMark{off: i * second, entry: i * second, clock: i * tsClockHz, key: i == 5})
+	}
+	rd := &tapReader{g: &inputGrant{steady: true}}
+	buf := make([]byte, 10*second)
+	off := int64(5 * second)
+	for range 3 {
+		_, next, err := tap.readAs(t.Context(), rd, off, buf)
+		if err != nil || next != off+int64(len(buf)) {
+			t.Fatalf("read at %d went on at %d, %v", off, next, err)
+		}
+		off = next
+	}
+	tap.marks[90].key = true
+	if _, next, _ := tap.readAs(t.Context(), rd, off, buf); next != 100*second {
+		t.Fatalf("with a keyframe near the live edge it went on at %d", next)
+	}
+}
+
+// A burst larger than the buffer pushes out nothing a reader has still to get. One that
+// fell too far behind gets no room, and neither does a buffer nobody reads.
+func TestTapMakesRoomForABurst(t *testing.T) {
+	for name, tc := range map[string]struct {
+		behind time.Duration
+		reads  bool
+		want   bool
+	}{
+		"reader keeps up": {behind: 20 * time.Second, reads: true, want: true},
+		"reader doesn't":  {behind: 2 * tapUnreadMax, reads: true},
+		"nobody reads":    {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tap := &upstreamTap{ts: newTSSplicer(), active: map[*tapReader]struct{}{}}
+			tap.allocRingLocked(100 * tsPacket)
+			defer func() { tapRingInUse.Add(-tap.ringBytes) }()
+			tap.writeLocked(bytes.Repeat([]byte{1}, 90*tsPacket))
+			tap.ts.clock = int64(tc.behind/time.Second) * tsClockHz
+			tap.marks = []tsMark{{}, {off: 89 * tsPacket, entry: 89 * tsPacket, clock: tap.ts.clock}}
+			if tc.reads {
+				tap.active[&tapReader{g: &inputGrant{}}] = struct{}{}
+			}
+			burst := bytes.Repeat([]byte{2}, 150*tsPacket)
+			tap.roomLocked(len(burst))
+			tap.writeLocked(burst)
+			if kept := tap.ringStartLocked() == 0; kept != tc.want {
+				t.Fatalf("kept everything = %v with %d bytes, want %v", kept, len(tap.ring), tc.want)
+			}
+			if tc.want && (tap.ring[0] != 1 || tap.ring[90*tsPacket-1] != 1 || tap.ring[90*tsPacket] != 2) {
+				t.Fatal("the bytes moved")
+			}
+		})
+	}
+}
+
+// A larger buffer doesn't bring back what was pushed out before it grew: a reader that
+// had missed it skips forward, and is never given empty bytes.
+func TestTapGrowthKeepsWhatIsGone(t *testing.T) {
+	tap := &upstreamTap{ts: newTSSplicer(), active: map[*tapReader]struct{}{}}
+	tap.cond = sync.NewCond(&tap.mu)
+	tap.allocRingLocked(100 * tsPacket)
+	defer func() { tapRingInUse.Add(-tap.ringBytes) }()
+	tap.writeLocked(bytes.Repeat([]byte{1}, 150*tsPacket))
+	tap.enlargeLocked(400 * tsPacket)
+	if start := tap.ringStartLocked(); start != 50*tsPacket {
+		t.Fatalf("the buffer begins at packet %d, want 50", start/tsPacket)
+	}
+	p := make([]byte, 4*tsPacket)
+	n, _, err := tap.read(context.Background(), 10*tsPacket, p)
+	if err != nil || n == 0 || bytes.IndexByte(p[:n], 0) >= 0 {
+		t.Fatalf("read %d bytes with empty ones among them, error %v", n, err)
 	}
 }

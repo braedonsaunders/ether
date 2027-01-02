@@ -3,6 +3,7 @@ package pluginitems
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -45,12 +46,9 @@ func (s *Service) FieldValues(ctx context.Context, q FieldValuesQuery) (FieldVal
 	if q.LibraryID <= 0 || fieldKey == "" {
 		return FieldValuesPage{}, fmt.Errorf("pluginitems: library_id and field_key are required")
 	}
-	limit := q.Limit
+	limit := min(q.Limit, maxFieldValuesLimit)
 	if limit <= 0 {
 		limit = defaultFieldValuesLimit
-	}
-	if limit > maxFieldValuesLimit {
-		limit = maxFieldValuesLimit
 	}
 	offset := max(q.Offset, 0)
 	level := strings.TrimSpace(q.Level)
@@ -61,7 +59,8 @@ func (s *Service) FieldValues(ctx context.Context, q FieldValuesQuery) (FieldVal
 		declared     []string
 		pickerValues []string
 	)
-	if rec, err := s.GetKindByLibrary(ctx, q.LibraryID); err == nil {
+	rec, err := s.GetKindByLibrary(ctx, q.LibraryID)
+	if err == nil {
 		for _, fd := range rec.Decl.Fields {
 			if fd.Key != fieldKey {
 				continue
@@ -83,6 +82,20 @@ func (s *Service) FieldValues(ctx context.Context, q FieldValuesQuery) (FieldVal
 
 	trimmedQ := strings.TrimSpace(q.Query)
 	terms := foldQueryTerms(trimmedQ)
+	if own, err := s.own(ctx, q.LibraryID); err != nil {
+		return FieldValuesPage{}, err
+	} else if own {
+		rows, _, err := s.limitedFacet(ctx, rec, viewerFacet{kept: true, field: fieldKey, level: level, people: isPeople, terms: terms}, true, "", nil)
+		if orderByName {
+			slices.SortStableFunc(rows, viewerFacetValue.byName)
+		}
+		rows = rows[min(offset, len(rows)):]
+		out := FieldValuesPage{More: len(rows) > limit}
+		for _, v := range rows[:min(limit, len(rows))] {
+			out.Values = append(out.Values, FacetCount{Value: v.text, Count: v.count})
+		}
+		return out, err
+	}
 
 	isPG := store.DialectOf(s.db) == store.Postgres
 	table := "plugin_item_field_tally"

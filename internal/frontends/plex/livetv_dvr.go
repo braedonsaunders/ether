@@ -46,7 +46,7 @@ type liveGUIDHintCache struct {
 }
 
 func (c *liveGUIDHintCache) note(p frontend.LiveTVProgramme) {
-	if p.ID == "" {
+	if p.GuideGap || p.ID == "" {
 		return
 	}
 	c.mu.Lock()
@@ -185,7 +185,7 @@ func firstCSV(v string) string {
 // retain the signed-in viewer's policy.
 func (s *Server) dvrAiring(r *http.Request, q url.Values) (frontend.LiveTVProgramme, error) {
 	live := s.svc().liveTV
-	ctx, u := r.Context(), FromContext(r.Context()).User
+	ctx, u := frontend.WithProviderAirings(r.Context()), FromContext(r.Context()).User
 	guid := cmp.Or(q.Get("guid"), q.Get("hints[guid]"), q.Get("hints[grandparentGuid]"))
 	rawKey := q.Get("key")
 	if strings.HasPrefix(rawKey, liveProviderPath+"/metadata/") {
@@ -204,7 +204,7 @@ func (s *Server) dvrAiring(r *http.Request, q url.Values) (frontend.LiveTVProgra
 	now := s.now()
 	horizon := now.Add(6 * 24 * time.Hour)
 	match := func(p frontend.LiveTVProgramme) bool {
-		return p.End.After(now) && p.Start.Before(horizon)
+		return !p.GuideGap && p.End.After(now) && p.Start.Before(horizon)
 	}
 	lookupByID := func(candidate string) (frontend.LiveTVProgramme, bool, error) {
 		cut := strings.LastIndexByte(candidate, '-')

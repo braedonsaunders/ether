@@ -42,6 +42,7 @@ func (c *Catalog) arrLibrarySQL() (source, condition string) {
 func (c *Catalog) RefreshLibraryMembership(ctx context.Context, source string) error {
 	err := c.reloadLibraryMembership(ctx, source)
 	c.libraryMembership.bus.Load().Notify(source)
+	c.KeptChanged()
 	return err
 }
 
@@ -218,7 +219,14 @@ func (c *Catalog) bindLibraryMembership(id core.LibraryID, op string) (string, [
 		localMember = "NOT " + localMember
 	}
 	sqlCond := "EXISTS (SELECT 1 FROM libraries l WHERE l.id=? AND ((" + library + " AND " + arrMember + ") OR (l.deleted=0 AND EXISTS(SELECT 1 FROM local_roots lr WHERE lr.library_id=l.id) AND " + localMember + ")))"
-	return sqlCond, []any{id, localSourceKey}, func(ctx context.Context, t *core.Title) bool {
+	args := []any{id, localSourceKey}
+	if op == core.RuleFieldOwnFolders {
+		// The canonical library owns its own roots. Read their keys once,
+		// including for broad counts, instead of probing per catalogue row.
+		sqlCond = "t.key IN (SELECT key FROM libraries_catalogue_members WHERE source_id=?)"
+		args = []any{localSourceKey}
+	}
+	return sqlCond, args, func(ctx context.Context, t *core.Title) bool {
 		if t == nil {
 			return false
 		}
@@ -239,6 +247,9 @@ func (c *Catalog) bindLibraryMembership(id core.LibraryID, op string) (string, [
 		}
 		set, exists := (*sets)[id]
 		kind, member := set.keys[t.Key]
+		if op == core.RuleFieldOwnFolders {
+			return member && kind == t.Type
+		}
 		return exists && (member && kind == t.Type) == (op == "is")
 	}
 }

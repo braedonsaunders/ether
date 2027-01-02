@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -24,9 +25,21 @@ var ErrUncertain = errors.New("remotetranscode: execution responsibility require
 
 // Capabilities must be consulted by placement before choosing this adapter.
 // Segment seeks use the backend's ordinary ServeSegment behavior. Source swaps,
-// probe, subtitles, DASH, HTTP Matroska, ABR and optional session controls are not supported.
+// probe, subtitles, DASH, ABR and optional session controls are not supported.
 type Capabilities struct {
 	HLS, SegmentSeek, DASH, HTTP, Probe, SourceSwap, Subtitles, ABR, SoftSubtitles, Controls, Observations, Keyframes bool
+	// MuxedSubtitles: the worker writes a selected text subtitle from the source
+	// file into the Matroska segments itself.
+	MuxedSubtitles bool `json:",omitempty"`
+	// BurnSubtitles: the worker draws a selected track of the source file into
+	// the picture, reading it from the same input.
+	BurnSubtitles bool `json:",omitempty"`
+	// TextRenditions: the worker writes text tracks of the source file beside
+	// the picture and answers for them piece by piece.
+	TextRenditions bool `json:",omitempty"`
+	// KeyframeTimes: the worker takes the source's keyframe times, which it
+	// needs to burn in a picture subtitle from the middle of a film.
+	KeyframeTimes bool `json:",omitempty"`
 	// RecoveryStart negotiates instruction transport only, never successful recovery.
 	CopyTimeline  bool `json:",omitempty"`
 	AuthoredRamp  bool `json:",omitempty"`
@@ -45,7 +58,7 @@ func NormalizeCapabilities(c Capabilities) (Capabilities, error) {
 	return c, nil
 }
 
-func Supported() Capabilities { return Capabilities{HLS: true, SegmentSeek: true} }
+func Supported() Capabilities { return Capabilities{HLS: true, SegmentSeek: true, HTTP: true} }
 
 // Identity is assigned by trusted placement, never by a public request decoder.
 // Controller and Worker are boot-scoped identities, not stable node names alone.
@@ -65,6 +78,7 @@ type Start struct {
 	RecoveryStart      *core.RecoveryStart  `json:",omitempty"`
 	Keyframes          []core.KeyframePoint `json:",omitempty"`
 	SoftSubtitleStream *int                 `json:",omitempty"`
+	Text               *TextTracks          `json:",omitempty"`
 	Protocol           string               `json:",omitempty"`
 	ReleaseID          string
 	Identity           Identity
@@ -125,6 +139,8 @@ type message struct {
 	Representation int      `json:",omitempty"`
 	State          string   `json:",omitempty"`
 	Subtitle       int      `json:",omitempty"`
+	From           int64    `json:",omitempty"` // of a text-cues window, in nanoseconds
+	To             int64    `json:",omitempty"`
 }
 type status struct {
 	IndependentSegments bool           `json:",omitempty"`
@@ -202,10 +218,21 @@ func supported(r core.HLSRequest) bool { return SupportsRequest(r, Supported()) 
 // SupportsRequest is side-effect-free and shared with placement preflight.
 func SupportsRequest(r core.HLSRequest, c Capabilities) bool { return UnsupportedReason(r, c) == "" }
 
+// forWorker returns r as it goes to a worker with capabilities c. A worker
+// refuses a message with a field it doesn't know.
+func forWorker(r core.HLSRequest, c Capabilities) core.HLSRequest {
+	r = transcode.ForAnotherNode(r)
+	if !c.KeyframeTimes {
+		r.Info.KeyframeTimes = nil
+	}
+	return r
+}
+
 // UnsupportedReason names the first rule that keeps r from a remote encoder
 // with capabilities c, or returns "" when r is supported. The names are
 // short, stable log values.
 func UnsupportedReason(r core.HLSRequest, c Capabilities) string {
+	r = forWorker(r, c)
 	if !transcode.ValidDistributedRamp(r) {
 		return "startup ramp"
 	}
@@ -252,13 +279,27 @@ func UnsupportedReason(r core.HLSRequest, c Capabilities) string {
 			return "soft subtitles"
 		}
 	}
-	b, err := json.Marshal(Start{MediaGeneration: r.MediaGeneration, Ramp: r.Ramp, Resume: cloneResume(r.Resume), RecoveryStart: core.CloneRecoveryStart(r.RecoveryStart), Keyframes: r.Info.Keyframes, ReleaseID: r.ReleaseID, Info: r.Info, Decision: r.Decision, Offset: r.StartOffset, SegmentDuration: r.SegmentDuration, QualityPinned: r.QualityPinned, PMSDASH: r.PMSDASH, JoinAudioFragments: r.JoinAudioFragments, IndependentProof: r.RequireIndependentProof})
+	carried := textTracks(r)
+	if carried != nil && (!c.TextRenditions || r.Protocol == core.ProtocolHTTP || !carried.valid(r.Info)) {
+		return "text subtitles"
+	}
+	b, err := json.Marshal(Start{Text: carried, MediaGeneration: r.MediaGeneration, Ramp: r.Ramp, Resume: cloneResume(r.Resume), RecoveryStart: core.CloneRecoveryStart(r.RecoveryStart), Keyframes: r.Info.Keyframes, ReleaseID: r.ReleaseID, Info: r.Info, Decision: r.Decision, Offset: r.StartOffset, SegmentDuration: r.SegmentDuration, QualityPinned: r.QualityPinned, PMSDASH: r.PMSDASH, JoinAudioFragments: r.JoinAudioFragments, IndependentProof: r.RequireIndependentProof})
 	if err != nil || len(b) > MaxMessage-8192 {
 		return "start message size"
 	}
 	decision := r.Decision
+	if decision.BurnSubtitles {
+		if !c.BurnSubtitles || r.SoftSubtitleStream != nil || !transcode.BurnedSourceSubtitle(r.Info, decision) {
+			return "burned subtitles"
+		}
+		decision.BurnSubtitles, decision.SubtitleStream = false, -1
+	}
 	if decision.SubtitleStream >= 0 {
-		if r.SoftSubtitleStream == nil || *r.SoftSubtitleStream != decision.SubtitleStream {
+		soft := r.SoftSubtitleStream != nil && *r.SoftSubtitleStream == decision.SubtitleStream
+		muxed := c.MuxedSubtitles && r.SoftSubtitleStream == nil && transcode.MuxedSourceSubtitle(r.Info, decision, r.Protocol)
+		text := textTracks(r)
+		rendition := text != nil && c.TextRenditions && slices.Contains(text.Streams, decision.SubtitleStream)
+		if !soft && !muxed && !rendition {
 			return "subtitle selection"
 		}
 		decision.SubtitleStream = -1 // Selection is validated above; retain original DTO on wire/backend.

@@ -28,13 +28,15 @@ func (b timedRangeBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-type timedBlockCache struct {
+// heldBlockCache stores nothing before the run is over: the disk has no part in the
+// speed of an account.
+type heldBlockCache struct {
 	*memCache
-	clock *testClock
+	over chan struct{}
 }
 
-func (c timedBlockCache) Put(id string, block int, data []byte) error {
-	c.clock.add(time.Second)
+func (c heldBlockCache) Put(id string, block int, data []byte) error {
+	<-c.over
 	return c.memCache.Put(id, block, data)
 }
 
@@ -62,7 +64,11 @@ func TestAccountThroughputSamplesSustainedPlaybackBodyOnly(t *testing.T) {
 			r := newEngineRig(t, tc.size, -1)
 			clock := newClock()
 			r.eng.now = clock.now
-			r.eng.cache = timedBlockCache{r.cache, clock}
+			over := make(chan struct{})
+			r.eng.cache = heldBlockCache{r.cache, over}
+			if tc.mode == fetchDurable { // waits for the disk
+				close(over)
+			}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			caller := ctx
@@ -95,6 +101,9 @@ func TestAccountThroughputSamplesSustainedPlaybackBodyOnly(t *testing.T) {
 			}
 			// fetchRun drops published flights from the slice it is given.
 			f.fetchRun(withAccountSample(ctx, caller), 0, slices.Clone(flights), tc.mode, false)
+			if tc.mode != fetchDurable {
+				close(over)
+			}
 			for _, fl := range flights {
 				if fl.err != nil || len(fl.data) != testBlock {
 					t.Fatalf("range failed: bytes=%d err=%v", len(fl.data), fl.err)

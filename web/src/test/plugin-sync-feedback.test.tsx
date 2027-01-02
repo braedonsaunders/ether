@@ -1,3 +1,4 @@
+import { jsonResponse } from "./jsonResponse";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -5,13 +6,6 @@ import type { Library } from "../pages/libraries/api";
 import { PluginActivity } from "../pages/plugins/drawer/PluginActivity";
 import { PluginCatalogueSettings } from "../pages/plugins/drawer/PluginCatalogueSettings";
 import type { PluginDetail } from "../pages/plugins/types";
-
-function jsonResponse(body: unknown, status = 200) {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
-}
 
 function makeBookLibrary(overrides: Partial<Library> = {}): Library {
   return {

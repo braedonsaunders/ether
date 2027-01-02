@@ -310,6 +310,11 @@ func (r *Runner) fallbackAttempts(req core.SearchRequest, movieCats, tvCats []in
 	if req.EnglishTitle != "" {
 		addTitle(req.EnglishTitle)
 	}
+	if req.GermanSpelling {
+		for _, title := range []string{req.Title, req.OriginalTitle, req.EnglishTitle} {
+			addTitle(releaseparse.GermanSpelling(title))
+		}
+	}
 	for _, a := range releaseparse.TitleAliases(req.Title) {
 		addTitle(a)
 	}
@@ -743,13 +748,15 @@ func (r *Runner) readResponse(resp *response, p SearchPath, v vars) ([]found, er
 		// The indexer client pauses the site until Retry-After.
 		return nil, &newznab.RateLimitError{RetryAfter: resp.header.Get("Retry-After"), Err: fmt.Errorf("%s: the site is rate limiting requests (HTTP 429)", r.def.Name)}
 	case resp.status == http.StatusUnauthorized || resp.status == http.StatusForbidden:
-		return nil, fmt.Errorf("%s: %w: HTTP %d", r.def.Name, ErrLogin, resp.status)
+		// The status goes with the refusal: a 403 rests, but no text
+		// downstream may call it a wrong key.
+		return nil, &newznab.AccountRefusedError{Code: resp.status, Err: fmt.Errorf("%s: %w: HTTP %d", r.def.Name, ErrLogin, resp.status)}
 	case resp.redirected():
 		return nil, fmt.Errorf("%s: search was redirected", r.def.Name)
 	case resp.status/100 == 5:
-		return nil, unavailable{fmt.Errorf("%s: search returned HTTP %d", r.def.Name, resp.status)}
+		return nil, unavailable{newznab.StatusError(resp.status, fmt.Errorf("%s: search returned HTTP %d", r.def.Name, resp.status))}
 	case resp.status/100 != 2:
-		return nil, fmt.Errorf("%s: search returned HTTP %d", r.def.Name, resp.status)
+		return nil, newznab.StatusError(resp.status, fmt.Errorf("%s: search returned HTTP %d", r.def.Name, resp.status))
 	}
 	body := r.http.text(resp)
 	if len(r.def.Search.PreprocessingFilters) > 0 {
@@ -770,13 +777,13 @@ func (r *Runner) readResponse(resp *response, p SearchPath, v vars) ([]found, er
 	case "xml":
 		doc, err := parseXMLDocument([]byte(body))
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", r.def.Name, err)
+			return nil, newznab.Unreadable(fmt.Errorf("%s: %w", r.def.Name, err))
 		}
 		return r.parseDocument(doc, resp.url, v)
 	default:
 		doc, err := goquery.NewDocumentFromReader(strings.NewReader(body))
 		if err != nil {
-			return nil, fmt.Errorf("%s: parse page: %w", r.def.Name, err)
+			return nil, newznab.Unreadable(fmt.Errorf("%s: parse page: %w", r.def.Name, err))
 		}
 		if msg := p.Response.NoResultsMessage; msg != "" && strings.Contains(doc.Text(), msg) {
 			return nil, nil
@@ -881,7 +888,7 @@ func (r *Runner) parseDocument(doc *goquery.Document, base *url.URL, v vars) ([]
 		out = append(out, f)
 	}
 	if len(out) == 0 && firstErr != nil {
-		return nil, fmt.Errorf("%s: no result row could be read: %w", r.def.Name, firstErr)
+		return nil, newznab.Unreadable(fmt.Errorf("%s: no result row could be read: %w", r.def.Name, firstErr))
 	}
 	return out, nil
 }
@@ -935,7 +942,7 @@ func (r *Runner) dateHeader(row *goquery.Selection, sel Selector, v vars) (time.
 func (r *Runner) parseJSON(body string, base *url.URL, v vars) ([]found, error) {
 	root, err := decodeJSON([]byte(body))
 	if err != nil {
-		return nil, fmt.Errorf("%s: response is not JSON: %w", r.def.Name, err)
+		return nil, newznab.Unreadable(fmt.Errorf("%s: response is not JSON: %w", r.def.Name, err))
 	}
 	rowsSel := r.def.Search.Rows
 	env := r.env(v)
@@ -958,7 +965,7 @@ func (r *Runner) parseJSON(body string, base *url.URL, v vars) ([]found, error) 
 		if rowsSel.MissingAttributeEqualsNoResults {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("%s: the response has no %q", r.def.Name, sel)
+		return nil, newznab.Unreadable(fmt.Errorf("%s: the response has no %q", r.def.Name, sel))
 	}
 	var out []found
 	var firstErr error
@@ -1004,7 +1011,7 @@ func (r *Runner) parseJSON(body string, base *url.URL, v vars) ([]found, error) 
 		}
 	}
 	if len(out) == 0 && firstErr != nil {
-		return nil, fmt.Errorf("%s: no result row could be read: %w", r.def.Name, firstErr)
+		return nil, newznab.Unreadable(fmt.Errorf("%s: no result row could be read: %w", r.def.Name, firstErr))
 	}
 	return out, nil
 }

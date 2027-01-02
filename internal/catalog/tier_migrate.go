@@ -76,7 +76,7 @@ const (
 	tierPlanPage = 5000
 	// tierBatchMax bounds the rows one removal transaction deletes; the
 	// hold-time rule (nextBatch) shrinks it on a slow disk.
-	tierBatchMax   = 2000
+	tierBatchMax   = titleLockRows
 	tierBatchStart = 500
 	// tierRetry spaces attempts after a failure (a backup that could not be
 	// taken, a database error).
@@ -450,7 +450,7 @@ func (c *Catalog) tierKeepsOwnFacts(r tierRow, minPop float64, minVotes int, now
 	}
 	if r.releasedTS != 0 {
 		rel := time.Unix(r.releasedTS, 0)
-		if !rel.After(now) && now.Sub(rel) <= 45*24*time.Hour {
+		if !rel.After(now) && now.Sub(rel) <= newReleaseWindow {
 			if r.popularity >= math.Max(2.5, minPop*0.6) && r.votes >= max(10, minVotes/5) {
 				return true
 			}

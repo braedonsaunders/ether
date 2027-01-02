@@ -31,13 +31,19 @@ func TestUnsupportedDecodeAdmission(t *testing.T) {
 			t.Fatal("negative verdict leaked across devices")
 		}
 	}
-	f.rememberUnsupportedDecode(nv, &mpeg4)
+	// What is known about one source can be wrong: it alone stays off the card.
+	f.rememberUnsupportedDecode(nv, &mpeg4, "one")
+	f.rememberUnsupportedDecode(nv, &mpeg4, "one")
+	if !f.decodeAllowed(nv, &mpeg4, 0, true) || !f.decodeRefused(nv, &mpeg4, "one") || f.decodeRefused(nv, &mpeg4, "two") {
+		t.Fatal("one refused source must keep only itself off the card")
+	}
+	f.rememberUnsupportedDecode(nv, &mpeg4, "two")
 	for _, live := range []bool{true, false} {
 		if f.decodeAllowed(nv, &mpeg4, 0, live) || !f.decodeAllowed(va, &h264, 0, live) {
 			t.Fatal("runtime rejection must block only the failing device and source format")
 		}
 	}
-	now = now.Add(slowLiveDecodeTTL)
+	now = now.Add(unsupportedDecodeTTL)
 	if !f.decodeAllowed(nv, &mpeg4, 0, true) {
 		t.Fatal("expired runtime rejection still overrides the probe")
 	}

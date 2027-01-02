@@ -23,6 +23,19 @@ export function itemGUID(ratingKey: string): string | undefined {
   return "0000000000000001" + key.toString(16).padStart(16, "0");
 }
 
+/** A player's address resolved against this page, or null when it isn't a plain web address. */
+export function playerURL(raw: unknown): URL | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const url = new URL(raw, window.location.href);
+    return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password
+      ? url
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Opens a player with a one-time web code and an optional title. */
 export async function openWebPlayer(id: WebPlayerID, item?: string): Promise<boolean> {
   let tab: Window | null = null;
@@ -35,13 +48,11 @@ export async function openWebPlayer(id: WebPlayerID, item?: string): Promise<boo
       body: "{}",
     });
     const player = result.players.find((candidate) => candidate.id === id);
-    if (!result.available || typeof player?.url !== "string" || !player.url.trim()) {
+    const target = result.available ? playerURL(player?.url) : null;
+    if (!target) {
       if (result.available === false) window.dispatchEvent(new Event(WEB_PLAYER_CHANGED));
       throw new Error("Player unavailable");
     }
-    const target = new URL(player.url, window.location.href);
-    if (!["http:", "https:"].includes(target.protocol) || target.username || target.password)
-      throw new Error("Invalid player address");
     const args = new URLSearchParams(target.hash.slice(1));
     args.set("console", window.location.origin + "/ether/");
     if (item && id === "jellyfin") args.set("item", item);

@@ -1883,6 +1883,24 @@
           }
         },
         {
+          "key": "libraries",
+          "label": {
+            "source": "Libraries"
+          },
+          "keywords": {
+            "source": "Space used"
+          }
+        },
+        {
+          "key": "releases",
+          "label": {
+            "source": "Releases"
+          },
+          "keywords": {
+            "source": "saved releases nzb torrent import health"
+          }
+        },
+        {
           "key": "explorer",
           "label": {
             "source": "Explorer"
@@ -1898,6 +1916,15 @@
           },
           "keywords": {
             "source": "household selection popular movies tv warm arrivals"
+          }
+        },
+        {
+          "key": "artwork",
+          "label": {
+            "source": "Artwork"
+          },
+          "keywords": {
+            "source": "Artwork budget"
           }
         }
       ]

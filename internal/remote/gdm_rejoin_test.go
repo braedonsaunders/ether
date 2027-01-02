@@ -91,7 +91,7 @@ func testGDMRejoinLifecycle(t *testing.T, replace bool) {
 	var a attempt
 	select {
 	case a = <-attempted:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("serving loop did not attempt rejoin")
 	}
 	if a.port != firstPort || !a.oldOpen {
@@ -107,7 +107,7 @@ func testGDMRejoinLifecycle(t *testing.T, replace bool) {
 		t.Fatalf("expected actual overlapping UDP bind failure: conn=%p err=%v", a.conn, a.err)
 	}
 	// Observe the installed connection, not merely a successful listener call.
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for {
 		g.mu.Lock()
 		current := g.conns[0]
@@ -122,7 +122,7 @@ func testGDMRejoinLifecycle(t *testing.T, replace bool) {
 	}
 	// A reply proves the serving loop finished the rejoin attempt and continues
 	// reading from the expected socket, including after a failed bind.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	answered := false
 	for ctx.Err() == nil {

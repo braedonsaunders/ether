@@ -11,6 +11,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/mcp"
+	"github.com/braedonsaunders/ether/internal/networkindex"
 	"github.com/braedonsaunders/ether/internal/schedule"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -76,6 +77,9 @@ func (a *App) pruners() []pruner {
 	add("client_logs", a.clientLogs != nil, func(context.Context) (int64, error) { return a.clientLogs.Prune() })
 	add("frontend_devices", a.db != nil, func(ctx context.Context) (int64, error) {
 		return store.PruneBatched(ctx, store.BackgroundDB(a.db), `DELETE FROM frontend_clients_seen WHERE (surface,device_hash) IN (SELECT surface,device_hash FROM frontend_clients_seen WHERE last_seen<? ORDER BY last_seen LIMIT ?)`, time.Now().Add(-30*24*time.Hour).Unix())
+	})
+	add("network_facts", a.db != nil, func(ctx context.Context) (int64, error) {
+		return networkindex.PruneFacts(ctx, store.BackgroundDB(a.db))
 	})
 	add("artwork", a.artwork != nil, func(ctx context.Context) (int64, error) { return a.artwork.Prune(ctx) })
 	add("pre-rolls", a.prerolls != nil, func(ctx context.Context) (int64, error) { return 0, a.prerolls.Prune(ctx) })

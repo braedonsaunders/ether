@@ -319,6 +319,12 @@ type selectionPlan struct {
 }
 
 func (m *Manager) selectCandidates(ctx context.Context, cfg config.Cache, pageLimit int, intents ...WarmIntent) (selectionPlan, error) {
+	return m.planTitles(ctx, cfg, pageLimit, false, intents...)
+}
+
+// planTitles ranks what the shelf should hold. With keptOnly it plans the titles
+// that the owner keeps warm and nothing else, and leaves the shown selection alone.
+func (m *Manager) planTitles(ctx context.Context, cfg config.Cache, pageLimit int, keptOnly bool, intents ...WarmIntent) (selectionPlan, error) {
 	s, err := m.learn(ctx, cfg)
 	if err != nil {
 		return selectionPlan{}, err
@@ -338,7 +344,7 @@ func (m *Manager) selectCandidates(ctx context.Context, cfg config.Cache, pageLi
 	}
 	roots := map[core.RatingKey]core.Title{}
 	var catalogueAfter map[core.MediaType]core.RatingKey
-	if cfg.CataloguePreload() && cfg.SpeculativeWarming != "off" && cfg.PreloadEnabled {
+	if !keptOnly && cfg.CataloguePreload() && cfg.SpeculativeWarming != "off" && cfg.PreloadEnabled {
 		pageLimit = max(1, pageLimit)
 		catalogueAfter = make(map[core.MediaType]core.RatingKey, len(types))
 		m.mu.Lock()
@@ -370,7 +376,7 @@ func (m *Manager) selectCandidates(ctx context.Context, cfg config.Cache, pageLi
 		householdKeys[k] = true
 	}
 	for k := range householdKeys {
-		if (!cfg.PreloadEnabled || cfg.SpeculativeWarming == "off") && !s.continuing(k, activeSince) {
+		if keptOnly || (!cfg.PreloadEnabled || cfg.SpeculativeWarming == "off") && !s.continuing(k, activeSince) {
 			continue
 		}
 		if _, ok := roots[k]; ok {
@@ -510,6 +516,9 @@ func (m *Manager) selectCandidates(ctx context.Context, cfg config.Cache, pageLi
 		out = append(out, watchlist...)
 	}
 	sortCandidates(out)
+	if keptOnly {
+		return selectionPlan{Candidates: out, Shows: plannedShows, UnavailableShows: unavailableShows, CompletionError: completionErr}, ctx.Err()
+	}
 	// Preview the highest-ranked entry for each title. Keep the full plan
 	// so coverage requests and each viewer's intent still reach the fill pass.
 	const previewLimit = 12

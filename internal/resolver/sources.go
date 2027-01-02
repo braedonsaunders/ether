@@ -8,9 +8,27 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
+
+// Playback uses the same local account snapshot as indexer search. An
+// indexer with no account layer takes care of its own releases.
+func (s *Service) playbackAccounts() debrid.PlaybackAccounts {
+	if idx, ok := s.indexer.(interface {
+		PlaybackAccounts() debrid.PlaybackAccounts
+	}); ok {
+		return idx.PlaybackAccounts()
+	}
+	return debrid.PlaybackAccounts{Debrid: true, Usenet: true}
+}
+
+// PlaybackAccountAvailable also covers a resume or a prepared source that
+// playback can reopen without running the resolver.
+func (s *Service) PlaybackAccountAvailable(rel core.Release) bool {
+	return s.playbackAccounts().Allows(rel.Protocol)
+}
 
 // ReasonSourceNotAllowed is why a listing is left out that the profile, or Keep,
 // may not use.

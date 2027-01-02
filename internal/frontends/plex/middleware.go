@@ -256,6 +256,7 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 			return
 		}
 		pr := FromContext(r.Context())
+		s.lookupFilm(r, pr)
 		if pr.Token == "" && r.URL.Path == "/photo/:/transcode" {
 			if u, err := url.Parse(photoQueryValue(r.URL.Query(), "url")); err == nil {
 				if signedLiveLogoMatch(u) != nil {
@@ -274,7 +275,7 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 			}
 		}
 		if pr.Token != "" && s.getHost().Identity != nil {
-			u, receipt, err := s.acceptToken(r.Context(), pr.Token)
+			u, receipt, err := s.acceptToken(clientnet.WithCaller(r.Context(), pr.RemoteIP), pr.Token)
 			switch {
 			case err == nil && u != nil:
 				if policy, ok := s.policy().(frontend.UserPolicySource); ok {
@@ -282,6 +283,9 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 				}
 				if id := transcodeSessionID(r.URL.Path); id != "" {
 					e, ok := s.transcodes.get(id)
+					if pr.film != nil {
+						e, ok = filmEntry(pr.film), true
+					}
 					if !ok {
 						// A valid local token is not permission for this stream. Only a
 						// bounded terminal transfer to its exact owner may decide access;
@@ -291,13 +295,15 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 							if receipt.Valid() {
 								checked = r.WithContext(withAcceptance(r.Context(), receipt))
 							}
-							if !s.acceptanceCurrent(checked) {
-								refusePlexSignIn(w, r)
+							if !s.acceptanceStands(w, checked, func() { refusePlexSignIn(w, r) }) {
 								return
 							}
 							if s.forwardPlexMedia(w, checked, id) {
 								return
 							}
+						}
+						if s.answeredByOwner(w, r, id) {
+							return
 						}
 						writeHTTPError(w, http.StatusNotFound)
 						return
@@ -311,12 +317,10 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 				if receipt.Valid() {
 					r = r.WithContext(withAcceptance(r.Context(), receipt))
 				}
-				if !s.acceptanceCurrent(r) {
-					refusePlexSignIn(w, r)
+				if !s.acceptanceStands(w, r, func() { refusePlexSignIn(w, r) }) {
 					return
 				}
-				if !s.forwardedOwnerPolicy(r, pr) {
-					writeHTTPError(w, http.StatusForbidden)
+				if !s.forwardedOwnerPolicy(w, r, pr) {
 					return
 				}
 				// Companion registers devices in its own bounded relay. Do not
@@ -351,12 +355,10 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 			}
 		}
 		if authorized {
-			if !s.acceptanceCurrent(r) {
-				refusePlexSignIn(w, r)
+			if !s.acceptanceStands(w, r, func() { refusePlexSignIn(w, r) }) {
 				return
 			}
-			if !s.forwardedOwnerPolicy(r, pr) {
-				writeHTTPError(w, http.StatusForbidden)
+			if !s.forwardedOwnerPolicy(w, r, pr) {
 				return
 			}
 			if pr.Remote && s.svc().remoteClientSeen != nil {
@@ -379,8 +381,19 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 			frontend.ServeCatalogueViewer(w, withAuthenticatedViewer(r, pr), u.ID, next)
 			return
 		}
+		if pr.policyUnanswered {
+			writePolicyUnanswered(w)
+			return
+		}
 		refusePlexSignIn(w, r)
 	})
+}
+
+// writePolicyUnanswered answers a request whose viewer or rules could not be
+// looked up. The app may ask again, unlike after a 401 or a 403.
+func writePolicyUnanswered(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "2")
+	writeHTTPError(w, http.StatusServiceUnavailable)
 }
 
 func (s *Server) noteAuthenticatedClient(r *http.Request, pr *Request) {
@@ -424,17 +437,38 @@ func (s *Server) acceptToken(ctx context.Context, token string) (*frontend.User,
 	return s.getHost().Identity.Accept(ctx, token)
 }
 
-// acceptanceCurrent rechecks a receipt minted for this request. Requests that
-// did not mint one, including stream grants, stay on their own check.
-func (s *Server) acceptanceCurrent(r *http.Request) bool {
+// acceptance rechecks a receipt minted for this request. Requests that did not
+// mint one, including stream grants, stay on their own check.
+func (s *Server) acceptance(r *http.Request) error {
 	receipt, ok := acceptanceFrom(r.Context())
 	if !ok {
-		return true
+		return nil
 	}
 	if s.getHost().Identity == nil {
-		return false
+		return frontend.ErrUnauthorized
 	}
-	return s.getHost().Identity.ReceiptCurrent(r.Context(), receipt) == nil
+	return s.getHost().Identity.ReceiptCurrent(r.Context(), receipt)
+}
+
+func (s *Server) acceptanceCurrent(r *http.Request) bool { return s.acceptance(r) == nil }
+
+// acceptanceStands rechecks the receipt and answers the request when it does
+// not stand. Only a revoked sign-in is refused: one that could not be looked up
+// is asked for again, so that a running play is not ended.
+func (s *Server) acceptanceStands(w http.ResponseWriter, r *http.Request, refuse func()) bool {
+	return answerAcceptance(w, s.acceptance(r), refuse)
+}
+
+func answerAcceptance(w http.ResponseWriter, err error, refuse func()) bool {
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, frontend.ErrUnauthorized), errors.Is(err, frontend.ErrNotFound):
+		refuse()
+	default:
+		writePolicyUnanswered(w)
+	}
+	return false
 }
 
 func (s *Server) authenticateLiveGrant(r *http.Request, pr *Request) bool {
@@ -448,7 +482,7 @@ func (s *Server) authenticateLiveGrant(r *http.Request, pr *Request) bool {
 	if !ok {
 		return false
 	}
-	u = s.confirmMediaViewer(r.Context(), u, pr.Remote)
+	u = s.confirmMediaViewer(r.Context(), u, pr)
 	if u == nil {
 		return false
 	}

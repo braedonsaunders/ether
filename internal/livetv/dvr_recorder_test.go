@@ -383,7 +383,7 @@ func TestDVRPreflightEvictsForDefaultDiskFloor(t *testing.T) {
 
 	now := nowFn()
 	job := dvr.Job{ID: "next", Programme: dvr.Programme{Start: now, End: now.Add(time.Second)}}
-	if reason := s.recorder.preflight(t.Context(), job); reason != "" {
+	if reason := s.recorder.preflight(t.Context(), job); reason != nil {
 		t.Fatalf("preflight refused the recording: %s", reason)
 	}
 	if _, err := os.Stat(paths[0]); !os.IsNotExist(err) {
@@ -449,7 +449,7 @@ func TestDVRCleanStorageEvictsOldestForSpace(t *testing.T) {
 	}
 	// The disk is nearly full: a job does not start.
 	free = dvrDiskFloor / 2
-	if reason := s.recorder.preflight(t.Context(), dvr.Job{Programme: dvr.Programme{Start: time.Now(), End: time.Now().Add(time.Minute)}}); reason == "" {
+	if reason := s.recorder.preflight(t.Context(), dvr.Job{Programme: dvr.Programme{Start: time.Now(), End: time.Now().Add(time.Minute)}}); reason == nil {
 		t.Fatal("job allowed on a full disk")
 	}
 }

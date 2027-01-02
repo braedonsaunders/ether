@@ -18,7 +18,7 @@ func TestLiveDVRBudgetEvictsOldestAcrossOutputs(t *testing.T) {
 	write := func(store *LiveDVRStore, seq int64) *LiveDVRFile {
 		data := []byte("test")
 		file := &LiveDVRFile{store: store, seq: seq, size: int64(len(data)), order: cache.serial.Add(1)}
-		store.write(liveDVRWrite{file: file, data: data})
+		store.write(liveDVRWrite{file: file, data: storeBody{data}})
 		return file
 	}
 	old := write(first, 7)

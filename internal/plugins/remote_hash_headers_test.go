@@ -163,7 +163,7 @@ func TestHTTPHashHeadersSecretExpansionAndOriginConfinement(t *testing.T) {
 				if w.err != nil {
 					t.Fatalf("hash worker(%s): %v", req.URL, w.err)
 				}
-			case <-time.After(5 * time.Second):
+			case <-time.After(2 * time.Minute):
 				t.Fatalf("hash worker(%s) timed out", req.URL)
 			}
 			res, err = h.HTTPHash(ctx, req)

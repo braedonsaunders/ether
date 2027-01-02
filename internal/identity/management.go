@@ -118,7 +118,7 @@ func (l *Local) upsertPassword(ctx context.Context, viewerID int64, username, pa
 	if n != 1 {
 		return core.ErrUnauthorized
 	}
-	return tx.Commit()
+	return forgetAfter(tx.Commit(), viewerID, l.OnPassword)
 }
 
 func currentPasswordHash(ctx context.Context, q interface {
@@ -141,7 +141,7 @@ func (l *Local) ClearPassword(ctx context.Context, viewerID int64) error {
 		return core.ErrNotFound
 	}
 	_, err := l.db.ExecContext(ctx, `UPDATE identity_links SET password_hash='' WHERE viewer_id=? AND provider='local' AND EXISTS(SELECT 1 FROM auth_users WHERE id=? AND origin<>'dlna_guest')`, viewerID, viewerID)
-	return err
+	return forgetAfter(err, viewerID, l.OnPassword)
 }
 
 // LocalUsername returns the viewer's existing local link subject, or "" if none.

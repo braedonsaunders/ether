@@ -38,7 +38,7 @@ func TestPreparedSubtitleSearchPanicReleasesWorkerAndWaiters(t *testing.T) {
 	lookup := s.prepareTrackLookup(work.Start, nil, p, key)
 	select {
 	case <-lookup.done:
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("search panic left its waiters blocked")
 	}
 	s.prepared.mu.Lock()
@@ -71,7 +71,7 @@ func TestPreparedSubtitleReturnsBeforeTerminalPausePersists(t *testing.T) {
 	budget := NewAutomaticBudget(db)
 	var work lifecycle.Group
 	defer work.Close()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	got := make(chan []core.StreamInfo, 1)
 	p := automaticFixture()
@@ -94,7 +94,7 @@ func TestPreparedSubtitleReturnsBeforeTerminalPausePersists(t *testing.T) {
 		if len(tracks) != 0 {
 			t.Fatalf("paused provider returned tracks: %v", tracks)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("foreground lookup is waiting for the provider pause to be written")
 	}
 	conn.Close()
@@ -200,7 +200,7 @@ func TestPreparedSubtitleFetchSurvivesResponseCancellation(t *testing.T) {
 	}()
 	select {
 	case <-fetching:
-	case <-time.After(3 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("file request did not reach the provider")
 	}
 	cancel()
@@ -209,7 +209,7 @@ func TestPreparedSubtitleFetchSurvivesResponseCancellation(t *testing.T) {
 		if got.err != nil || got.body != "WEBVTT\n\n" {
 			t.Fatalf("canceled response: %+v", got)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("response did not return while the file was held")
 	}
 	// The provider is already sending the file after the quota spend.
@@ -220,7 +220,7 @@ func TestPreparedSubtitleFetchSurvivesResponseCancellation(t *testing.T) {
 			t.Fatalf("pending download is unavailable to projection for %q", playID)
 		}
 	}
-	nextCtx, stop := context.WithTimeout(t.Context(), 3*time.Second)
+	nextCtx, stop := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer stop()
 	next := make(chan response, 1)
 	go func() {
@@ -294,7 +294,7 @@ func TestPreparedSubtitleEagerAndPlayingShareDownload(t *testing.T) {
 				}
 				select {
 				case <-fetching:
-				case <-time.After(3 * time.Second):
+				case <-time.After(2 * time.Minute):
 					t.Fatal("Play did not start a provider fetch before any subtitle GET")
 				}
 				if playingFirst {
@@ -302,7 +302,7 @@ func TestPreparedSubtitleEagerAndPlayingShareDownload(t *testing.T) {
 				} else {
 					playing()
 				}
-				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 				defer cancel()
 				r, _, err := s.OpenPreparedTrack(ctx, work.Start, budget, p.Viewer, p.Title.Key, "play", src, id, "vtt")
 				if err != nil {

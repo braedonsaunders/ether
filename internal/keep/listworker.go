@@ -133,7 +133,7 @@ func (l *listWorker) starting() bool {
 }
 
 func (l *listWorker) refresh(ctx context.Context, s *Store, accounts ListAccounts, full bool, ids []int64) error {
-	if ok, err := s.applied(ctx, "keep", 18, 25); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		if err == nil {
 			err = ErrPending
 		}
@@ -277,7 +277,7 @@ func (s *Store) staleList(ctx context.Context, ids []int64, keeps []Entry, a Lis
 
 // keptShowIDs are the shows somebody keeps, once they can be.
 func (s *Store) keptShowIDs(ctx context.Context) (ids []int64, err error) {
-	if ok, err := s.applied(ctx, "keep", showPassStep, seasonTurnStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return nil, err
 	}
 	shows, err := s.keptShows(ctx)

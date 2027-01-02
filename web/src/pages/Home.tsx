@@ -76,7 +76,17 @@ import { useTitle } from "../lib/titles";
 import type { EtherConfig } from "../lib/types";
 import { useLocale } from "../i18n/react";
 import { streamNodeName } from "./activity/cluster";
-import { PlayDrawer, usePlayParam } from "./activity/PlayDrawer";
+import {
+  activityMedium,
+  activityNow,
+  hasPlaybackFigures,
+  showsDelivery,
+} from "./activity/activity-media";
+import {
+  PlayDrawer,
+  progressLabel as streamProgressLabel,
+  usePlayParam,
+} from "./activity/PlayDrawer";
 import { hoursOf, streamDeliveryReasonLabel } from "./activity/types";
 import { connectDevicePath } from "./setup/connect-path";
 
@@ -400,20 +410,20 @@ function SessionCard({ s, node, onOpen }: { s: NowPlaying; node?: string; onOpen
     );
   }
   const channel = channelLabel(s);
-  const playbackLabel = s.isLive
-    ? t("Live")
-    : s.progress === null
-      ? t("Waiting for playback position")
-      : t("Started {time}", { time: relativeTime(s.startedAt) });
+  const medium = activityMedium(s, s.isLive);
+  const figures = hasPlaybackFigures(medium);
+  const playbackLabel =
+    medium !== "video"
+      ? activityNow(medium)
+      : s.isLive
+        ? t("Live")
+        : s.progress === null
+          ? t("Waiting for playback position")
+          : t("Started {time}", { time: relativeTime(s.startedAt) });
   const progressLabel =
-    s.isLive || s.progress === null
+    !figures || s.isLive || s.progress === null
       ? undefined
-      : s.buffered > s.progress
-        ? t("{watched} watched · {buffered} buffered", {
-            watched: formatPercent(s.progress),
-            buffered: formatPercent(s.buffered),
-          })
-        : t("{percent}% watched", { percent: Math.round(s.progress * 100) });
+      : streamProgressLabel(s.progress, s.buffered, medium === "audio");
   return (
     <li
       onClick={(e) => {
@@ -458,19 +468,21 @@ function SessionCard({ s, node, onOpen }: { s: NowPlaying; node?: string; onOpen
             className="flex gap-1 overflow-x-auto whitespace-nowrap rounded-sm [scrollbar-width:none] focus-visible:outline-1 [&>*]:shrink-0 [&>*]:px-2"
           >
             {isPausedSession(s) ? <Badge variant="warning">{t("Paused")}</Badge> : null}
-            <Badge
-              variant={s.decision === "transcode" ? "warning" : "success"}
-              title={s.decisionReason ? streamDeliveryReasonLabel(s.decisionReason) : undefined}
-            >
-              {reservationLabel(s) ||
-                (s.decision === "transcode"
-                  ? t("Transcoding")
-                  : s.decision === "copy"
-                    ? t("Direct stream")
-                    : s.decision
-                      ? t("Direct play")
-                      : t("Starting"))}
-            </Badge>
+            {showsDelivery(medium, s.decision === "transcode" || reservationLabel(s)) ? (
+              <Badge
+                variant={s.decision === "transcode" ? "warning" : "success"}
+                title={s.decisionReason ? streamDeliveryReasonLabel(s.decisionReason) : undefined}
+              >
+                {reservationLabel(s) ||
+                  (s.decision === "transcode"
+                    ? t("Transcoding")
+                    : s.decision === "copy"
+                      ? t("Direct stream")
+                      : s.decision
+                        ? t("Direct play")
+                        : t("Starting"))}
+              </Badge>
+            ) : null}
             {s.origin ? <Badge variant="secondary">{s.origin}</Badge> : null}
             {s.remote ? <Badge variant="info">{t("Remote")}</Badge> : null}
             {node ? (
@@ -483,13 +495,15 @@ function SessionCard({ s, node, onOpen }: { s: NowPlaying; node?: string; onOpen
                 {tn(s.failovers, "{count} failover", "{count} failovers")}
               </Badge>
             ) : null}
-            {s.speedBps ? <Badge variant="secondary">{formatRate(s.speedBps)}</Badge> : null}
+            {figures && s.speedBps ? (
+              <Badge variant="secondary">{formatRate(s.speedBps)}</Badge>
+            ) : null}
           </div>
           <div
             className="max-w-md [&_span]:truncate"
             title={progressLabel ? `${playbackLabel} · ${progressLabel}` : playbackLabel}
           >
-            {s.isLive || s.progress === null ? (
+            {!figures || s.isLive || s.progress === null ? (
               <p className="truncate text-xs opacity-80">{playbackLabel}</p>
             ) : (
               <Meter

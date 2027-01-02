@@ -124,8 +124,8 @@ func (s *source) recoverDisc(ctx context.Context) (*disc, error) {
 	if d := r.discRecovery.Load(); d != nil {
 		return d, nil
 	}
-	b := builder{e: s.e, rel: r, prio: core.PriorityLive, fo: fetchOpts{cacheID: s.releaseID}}
-	p, err := b.build(ctx)
+	b := &builder{e: s.e, rel: r, prio: core.PriorityLive, fo: fetchOpts{cacheID: s.releaseID}}
+	p, err := r.runBuild(ctx, b)
 	if err != nil {
 		return nil, err
 	}

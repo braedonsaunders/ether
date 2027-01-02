@@ -22,7 +22,7 @@ const historyBatch = 500
 func (i *instance) history(w http.ResponseWriter, r *http.Request) {
 	v, credential, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		refused(w, err)
 		return
 	}
 	src, ok := i.host.Experience.(interface{ StateSource() frontend.State })

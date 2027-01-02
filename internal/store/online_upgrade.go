@@ -115,6 +115,9 @@ type onlineStep struct {
 	backfill upgradeRowProgress
 	// pace sets how many rows each chunk or swap turn takes (ChunkRows).
 	pace chunkPace
+	// left are the indexes that the migration drops and that stay: they can't go in a
+	// moment here (dropOrLeave).
+	left []string
 	// ran is the statement of an index-only migration that the last turn
 	// ran. The schema must show it done by the next turn.
 	ran string
@@ -1045,6 +1048,10 @@ func (p *onlineUpgrade) work(s *onlineStep) onlineUnit {
 			s.backfill.commit(turn.rank, now)
 		}
 		p.mu.Unlock()
+		if done && s.kind != onlineIndexes {
+			// It can have retired a table (DropSQLiteTables).
+			return true, resumeSwaps(ctx, db)
+		}
 		return done, nil
 	}
 }
@@ -1135,6 +1142,9 @@ func (p *onlineUpgrade) chunk(ctx context.Context, tx *sql.Tx, s *onlineStep) (p
 	}
 	if _, err := tx.ExecContext(ctx, `SAVEPOINT online_chunk`); err != nil {
 		return false, err
+	}
+	if note, ok := ctx.Value(chunkPriceKey{}).(*chunkPrice); ok {
+		note.pace = &s.pace
 	}
 	started := time.Now()
 	_, err = migrateSQLiteChunkTx(withChunkPace(context.WithValue(ctx, onlineIndexKey{}, true), &s.pace), tx, s.m, true)
@@ -1271,7 +1281,7 @@ func (p *onlineUpgrade) buildWanted(ctx context.Context, db *sql.DB, s *onlineSt
 // continue from what the database holds, and no statement runs once an index
 // that is not the migration's has one of its names.
 func (p *onlineUpgrade) indexTurn(ctx context.Context, db *sql.DB, s *onlineStep) (bool, error) {
-	done, err := indexOpsDone(ctx, db, s.ops)
+	done, err := s.opsDone(ctx, db)
 	if err != nil {
 		return false, err
 	}
@@ -1313,13 +1323,15 @@ func (p *onlineUpgrade) indexTurn(ctx context.Context, db *sql.DB, s *onlineStep
 		return false, fmt.Errorf("index %s is unchanged by the statement that should have changed it", op.name)
 	}
 	if op.drop {
-		// Dropping an index frees its pages, without reading the table.
-		_, err = runOnlineStep(ctx, db, func(ctx context.Context, tx *sql.Tx) (bool, error) {
-			_, err := tx.ExecContext(ctx, op.sql)
-			return true, err
-		})
+		left, err := dropOrLeave(ctx, db, op.name)
 		if err != nil {
 			return false, err
+		}
+		if left {
+			p.mu.Lock()
+			s.left = append(s.left, op.name)
+			p.mu.Unlock()
+			return false, nil
 		}
 		p.mu.Lock()
 		s.ran = op.name
@@ -1341,12 +1353,21 @@ func (p *onlineUpgrade) indexTurn(ctx context.Context, db *sql.DB, s *onlineStep
 	return false, nil
 }
 
+// opsDone is indexOpsDone, and a drop is done too if the index stays.
+func (s *onlineStep) opsDone(ctx context.Context, q queryer) ([]bool, error) {
+	done, err := indexOpsDone(ctx, q, s.ops)
+	for i := range done {
+		done[i] = done[i] || s.ops[i].drop && slices.Contains(s.left, s.ops[i].name)
+	}
+	return done, err
+}
+
 // recordIndexStep writes the receipt of an index-only migration. It reads
 // the schema again in the transaction that writes it, so the receipt commits
 // only beside every index the migration creates and without those it drops.
 func recordIndexStep(ctx context.Context, db *sql.DB, s *onlineStep) error {
 	_, err := runOnlineStep(ctx, db, func(ctx context.Context, tx *sql.Tx) (bool, error) {
-		done, err := indexOpsDone(ctx, tx, s.ops)
+		done, err := s.opsDone(ctx, tx)
 		if err != nil {
 			return false, err
 		}
@@ -1594,12 +1615,14 @@ func FinishOnlineUpgrade(ctx context.Context, db *sql.DB) error {
 			return err
 		}
 		// A server resumes them itself (ServeOnlineWork).
-		if err := resumeSwaps(ctx, db); err != nil {
-			return err
+		for _, resume := range []OnlineSource{resumeSwaps, resumeRetired} {
+			if err := resume(ctx, db); err != nil {
+				return err
+			}
 		}
 		p := onlineUpgradeOf(ctx, db)
 		if p == nil {
-			return nil
+			return DrainOnlineWork(ctx, db)
 		}
 		p.resume(db)
 		if err := DrainOnlineWork(ctx, db); err != nil {

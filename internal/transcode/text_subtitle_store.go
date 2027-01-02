@@ -340,6 +340,8 @@ func (s *Session) collectTextSubtitles(r *run) {
 				offset := r.spec.Start
 				if r.spec.HasSeekFrom {
 					offset = r.spec.SeekFrom
+				} else if early, _, ok := burnedPictureSeek(r.spec); ok {
+					offset = early
 				}
 				cue.Start += offset
 				cue.End += offset

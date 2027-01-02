@@ -195,7 +195,8 @@ func TestPostgresMovieTitleOffsetPageLiveGrants(t *testing.T) {
 				offset, keys, page.Total, page.TotalExact, want, total)
 		}
 		if len(want) != 0 && !slices.ContainsFunc(stats.Statements(), func(stmt store.StatementStat) bool {
-			return strings.Contains(stmt.SQL, "WITH movie_page AS")
+			// The label marks few films here, and the page starts from them.
+			return strings.Contains(stmt.SQL, " FROM page p ")
 		}) {
 			t.Fatal("missing PostgreSQL restricted movie title page statement")
 		}
@@ -207,5 +208,5 @@ func TestPostgresMovieTitleOffsetPageLiveGrants(t *testing.T) {
 	exec(`UPDATE collections_members SET shared=0 WHERE spec_id=71`)
 	check(jellyfin, 0, 2, movie(1), movie(2))
 	exec(`DELETE FROM catalog_owner_tags WHERE tag='allowed'`)
-	check(plex, 0, 2, movie(1), movie(5))
+	check(plex, 0, 1, movie(1)) // a film without a collection name does not carry the label
 }

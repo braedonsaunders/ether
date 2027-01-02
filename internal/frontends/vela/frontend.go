@@ -269,7 +269,7 @@ func (f Frontend) Mount(ctx context.Context, host frontend.Host) (frontend.Insta
 		}
 	}
 	if f.QueuePlaybackReplays && i.db != nil {
-		i.initPlaybackReplayWrites()
+		i.initLocalReplays()
 	}
 	i.routes()
 	return i, nil
@@ -284,6 +284,7 @@ type replay struct {
 	expires time.Time
 }
 type instance struct {
+	listeners        liveListeners
 	detailBursts     frontend.DetailBurstTracker
 	searchTurns      frontend.SearchTurnTable
 	typeAhead        typeAheadState
@@ -314,37 +315,39 @@ type instance struct {
 	trickplayPollInterval    time.Duration
 	trickplayPublishInterval time.Duration
 
-	host                 frontend.Host
-	attachedSubtitles    AttachedSubtitleReader
-	ctx                  context.Context
-	cancel               context.CancelFunc
-	mux                  *http.ServeMux
-	registered           []frontend.Route
-	assets               string
-	mu                   sync.Mutex
-	previewRates         map[int64]previewRate
-	previewRequests      map[previewRequestKey]previewRequest
-	themes               map[string]themeGrant
-	sessions             map[string]*playSession
-	stallsMu             sync.Mutex // taken with a session's own lock held
-	stalls               map[stallKey][3]time.Time
-	replayMu             sync.Mutex
-	replaySwept          atomic.Int64
-	replays              map[string]*replay
-	publicReplays        map[string]*replay
-	playbackReplayWrites *writequeue.Queue[string, playbackReplayWrite]
-	plexSelMu            sync.Mutex
-	plexSels             map[string]*plexSelection
-	aiMu                 sync.Mutex
-	aiJobs               map[string]*aiSearchJob
-	aiActive             int
-	warmMu               sync.Mutex
-	warmClients          map[string]negotiatedClient
-	warmPending          map[string]bool
-	readMu               sync.Mutex
-	readTickets          map[string]*readTicket
-	downloads            downloadTickets
-	prepared             frontend.PreparedDownloads
+	host              frontend.Host
+	attachedSubtitles AttachedSubtitleReader
+	ctx               context.Context
+	cancel            context.CancelFunc
+	mux               *http.ServeMux
+	registered        []frontend.Route
+	assets            string
+	mu                sync.Mutex
+	previewRates      map[int64]previewRate
+	previewRequests   map[previewRequestKey]previewRequest
+	themes            map[string]themeGrant
+	sessions          map[string]*playSession
+	stallsMu          sync.Mutex // taken with a session's own lock held
+	stalls            map[stallKey][3]time.Time
+	replayMu          sync.Mutex
+	replaySwept       atomic.Int64
+	replays           map[string]*replay
+	livePresses       map[string][]*livePress // starts under way, by device; replayMu
+	publicReplays     map[string]*replay
+	localReplays      *writequeue.Queue[string, localReplayWrite]
+	plexSelMu         sync.Mutex
+	plexSels          map[string]*plexSelection
+	aiMu              sync.Mutex
+	aiJobs            map[string]*aiSearchJob
+	aiActive          int
+	warmMu            sync.Mutex
+	warmClients       map[string]negotiatedClient
+	warmPages         map[string]*warmPage // warmMu; by viewer and device
+	warmPending       map[string]bool
+	readMu            sync.Mutex
+	readTickets       map[string]*readTicket
+	downloads         downloadTickets
+	prepared          frontend.PreparedDownloads
 }
 
 func (i *instance) cursorNonce(domain string, plain []byte) ([]byte, error) {
@@ -462,10 +465,10 @@ func (i *instance) Close(ctx context.Context) error {
 	if i.prepared != nil {
 		i.prepared.Close()
 	}
-	if i.playbackReplayWrites != nil {
+	if i.localReplays != nil {
 		drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		return i.playbackReplayWrites.Close(drain)
+		return i.localReplays.Close(drain)
 	}
 	return nil
 }
@@ -568,7 +571,7 @@ func failWithPolicy(w http.ResponseWriter, policy any, viewer *frontend.Viewer, 
 	}
 	var capErr *frontend.ProviderConnectionCapError
 	if errors.As(err, &capErr) {
-		sendProviderConnectionCap(w, acceptLanguage)
+		sendProviderConnectionCap(w, err, acceptLanguage)
 		return
 	}
 	var bedtime *frontend.ErrBedtime
@@ -618,7 +621,9 @@ func failWithPolicy(w http.ResponseWriter, policy any, viewer *frontend.Viewer, 
 		w.Header().Set("Retry-After", "2")
 		send(w, 409, object{"error": object{"class": "conflict", "code": "authorization_pending", "message": "authorization pending", "retry": object{"allowed": true, "afterSeconds": 2, "maxAttempts": 3}}})
 	case errors.Is(err, frontend.ErrIdentityUnavailable):
-		problem(w, 403, "policy", "identity_unavailable")
+		// Nobody said no: the database could not say whose sign-in it is.
+		w.Header().Set("Retry-After", "2")
+		send(w, http.StatusServiceUnavailable, object{"error": object{"class": "transient", "code": "identity_unavailable", "message": "identity unavailable", "retry": object{"allowed": true, "afterSeconds": 2, "maxAttempts": 3}}})
 	case errors.Is(err, context.Canceled):
 		problem(w, 408, "request", "request_canceled")
 	case errors.Is(err, frontend.ErrJobsBusy):
@@ -651,6 +656,9 @@ func failWithPolicy(w http.ResponseWriter, policy any, viewer *frontend.Viewer, 
 		problem(w, 409, "playback", "seek_unavailable")
 	case errors.Is(err, frontend.ErrRowViewStale), errors.Is(err, frontend.ErrLiveGuideStale):
 		problem(w, 409, "conflict", "cursor_expired")
+	case errors.As(err, new(*frontend.ViewerStreamLimitError)):
+		w.Header().Set("X-Ether-Media-Error", frontend.PlaybackCapacityCode)
+		problemMessage(w, http.StatusServiceUnavailable, "capacity", frontend.PlaybackCapacityCode, frontend.PlaybackStreamLimitMessage(acceptLanguage))
 	case errors.Is(err, frontend.ErrTooManyTranscodes), errors.Is(err, frontend.ErrTranscodeCapacity), errors.Is(err, frontend.ErrStreamLimit), errors.Is(err, frontend.ErrSessionBusy):
 		var delay time.Duration
 		var busy *frontend.SessionBusyError
@@ -786,10 +794,13 @@ type device struct {
 	Name       string `json:"name"`
 	Platform   string `json:"platform"`
 	AppVersion string `json:"appVersion"`
+	// Model is the hardware model. Every Apple TV has the same name and
+	// platform, so only this tells the HD box from a 4K one.
+	Model string `json:"model,omitempty"`
 }
 
 func (d device) neutral() frontend.Device {
-	return frontend.Device{ID: d.ID, DeviceName: d.Name, Platform: d.Platform, Version: d.AppVersion, Client: "Vela", Product: "Vela"}
+	return frontend.Device{ID: d.ID, DeviceName: d.Name, Platform: d.Platform, Version: d.AppVersion, Model: d.Model, Client: "Vela", Product: "Vela"}
 }
 func requestDevice(r *http.Request) frontend.Device {
 	d := device{ID: r.Header.Get("X-Vela-Device-Id"), Name: r.Header.Get("X-Vela-Device-Name"), Platform: r.Header.Get("X-Vela-Platform"), AppVersion: r.Header.Get("X-Vela-Version")}.neutral()
@@ -814,6 +825,9 @@ func (i *instance) resolveViewer(r *http.Request) (*frontend.Viewer, string, err
 		return nil, "", frontend.ErrUnauthorized
 	}
 	v, _, err := resolver.ResolveDevice(r.Context(), token, requestDevice(r))
+	if errors.Is(err, frontend.ErrIdentityUnavailable) {
+		return nil, "", err
+	}
 	if err != nil || v == nil {
 		return nil, "", frontend.ErrUnauthorized
 	}
@@ -859,6 +873,9 @@ func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
 	if (strings.HasPrefix(r.URL.Path, "/vela/v0/") || strings.HasPrefix(r.URL.Path, "/sessions/media/")) && cors(w, r) {
 		return
 	}
+	if i.answeredByOwner(w, r) {
+		return
+	}
 	if strings.HasPrefix(r.URL.Path, "/sessions/media/") {
 		w.Header().Set("Cache-Control", "no-store")
 		// Media elements cannot attach the API bearer/device headers. The
@@ -899,6 +916,11 @@ func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
 	case "GET /vela/v0/live/guide", "POST /vela/v0/live/guide/window":
 		w, r = timeLiveGuide(w, r)
 	}
+	if r.Pattern == "POST /vela/v0/titles/{id}/watch" {
+		var done context.CancelFunc
+		r, done = frontend.KeepSave(r)
+		defer done()
+	}
 	if r.Pattern == "POST /vela/v0/titles/{id}/watch" || r.Pattern == "POST /vela/v0/playback" {
 		r = r.WithContext(context.WithValue(r.Context(), requestReceivedKey{}, received))
 	}
@@ -915,7 +937,10 @@ func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch r.Pattern {
-	case "DELETE /vela/v0/downloads/{job}", "POST /vela/v0/diagnostics":
+	// Reminder mutations always check current rights and revision. A replayed
+	// Watch receipt could authorize a second device after the mark was cleared.
+	case "DELETE /vela/v0/live/reminders/{programmeId}", "PATCH /vela/v0/live/reminders", "POST /vela/v0/live/reminders/{id}/answer",
+		"DELETE /vela/v0/downloads/{job}", "POST /vela/v0/diagnostics":
 		i.mux.ServeHTTP(w, r)
 		return
 	}
@@ -1001,6 +1026,7 @@ func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
 		i.mux.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), bodyKey{}, raw)))
 		return
 	}
+	r = r.WithContext(frontend.WithPressed(r.Context(), time.Now())) // before anything waits
 	if h := strings.TrimSpace(r.Header.Get("Idempotency-Key")); h != "" {
 		// The header wins over body.idempotencyKey when a client sends both.
 		envelope.IdempotencyKey = &h
@@ -1109,6 +1135,7 @@ func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
 	entries[key] = entry
 	i.replayMu.Unlock()
 	var mutationBound time.Duration
+	var pressed *livePressTarget
 	switch {
 	case authRoute:
 		// Finish short identity mutations after a transport disconnect.
@@ -1116,15 +1143,13 @@ func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
 	case recordingDelete || r.Pattern == "POST /vela/v0/live/recording-rules":
 		mutationBound = liveRecordingMutationBound
 	case r.Pattern == "POST /vela/v0/playback":
-		var target struct {
-			ChannelID string
-			catchUpTarget
-		}
+		var target livePressTarget
 		if json.Unmarshal(raw, &target) == nil && target.ChannelID != "" && !target.catchUpTarget.specified() {
 			// A disconnect between tune and stream projection would release the
 			// claim and let the same Play tune again. Finish the receipt so a
 			// reconnect with the same key gets the original session.
 			mutationBound = livePlaybackMutationBound
+			pressed = &target
 		}
 	}
 	if mutationBound > 0 {
@@ -1137,6 +1162,17 @@ func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	r = r.WithContext(ctx)
+	// run is for a request that has no answer yet. One that only fetches the answer to
+	// an earlier press is no new press. ended tells that it was cut short.
+	run := func(w http.ResponseWriter, r *http.Request) (ended bool) {
+		ctx, done := r.Context(), func() {}
+		if pressed != nil {
+			ctx, done = i.pressLive(ctx, scope, *pressed)
+		}
+		defer done()
+		i.mux.ServeHTTP(w, r.WithContext(ctx))
+		return ctx.Err() != nil
+	}
 	out := httptest.NewRecorder()
 	claimed := false
 	defer func() {
@@ -1161,11 +1197,11 @@ func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	if !durable {
-		i.mux.ServeHTTP(out, r)
-	} else if i.playbackReplayWrites != nil && playbackReplayRoute(r.Pattern) {
-		i.serveLocalPlaybackMutation(out, r, replayDevice, key, digest)
+		run(out, r)
+	} else if i.localReplays != nil {
+		i.serveLocalMutation(out, r, replayDevice, key, digest, run)
 	} else {
-		i.serveDurableMutation(out, r, replayDevice, key, digest, &claimed)
+		i.serveDurableMutation(out, r, replayDevice, key, digest, run, &claimed)
 	}
 
 	entry.status = out.Code
@@ -1188,7 +1224,7 @@ func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (i *instance) serveDurableMutation(out *httptest.ResponseRecorder, r *http.Request, replayDevice device, key, digest string, claimed *bool) {
+func (i *instance) serveDurableMutation(out *httptest.ResponseRecorder, r *http.Request, replayDevice device, key, digest string, run func(http.ResponseWriter, *http.Request) bool, claimed *bool) {
 	pctx, pcancel := persistContext(r)
 	persisted, conflict, claimErr := i.claim(pctx, key, digest)
 	pcancel()
@@ -1204,14 +1240,14 @@ func (i *instance) serveDurableMutation(out *httptest.ResponseRecorder, r *http.
 		i.writeMutationReplay(out, r, replayDevice, *persisted)
 	} else {
 		*claimed = true
-		i.mux.ServeHTTP(out, r)
+		ended := run(out, r)
 		// The claim's 5 s bound covers the claim only: a slow handler (a
 		// release still being prepared) outlives it, and releasing or saving
 		// with that expired context left the key pending for the whole lease,
 		// so the protocol retry got 409 mutation_outcome_unknown.
 		sctx, scancel := persistContext(r)
 		defer scancel()
-		if releasable(r, out, r.Context().Err() != nil) {
+		if releasable(r, out, ended) {
 			if err := i.release(sctx, key); err != nil {
 				slog.Warn("vela replay claim not released", "route", r.Pattern, "status", out.Code, "err", err)
 			}
@@ -1224,8 +1260,9 @@ func (i *instance) serveDurableMutation(out *httptest.ResponseRecorder, r *http.
 }
 
 // authMutationBound caps an auth mutation that runs on after its caller
-// disconnected. Well under replayLease.
-const authMutationBound = 15 * time.Second
+// disconnected. An update can hold the database's only writer for half a minute, and nobody
+// can use Ether without signing in. Under replayLease.
+const authMutationBound = 50 * time.Second
 
 // Allow for guide preparation, encoder admission and playback projection while
 // leaving time to save the response before another node can take the claim.
@@ -1371,6 +1408,11 @@ func (i *instance) routes() {
 	i.route("GET", "/live/guide", i.guide)
 	i.route("POST", "/live/guide/window", i.guideWindow)
 	i.route("GET", "/live/stream", i.liveEventsStream)
+	i.route("GET", "/live/reminders", i.liveReminders)
+	i.route("PATCH", "/live/reminders", i.liveReminders)
+	i.route("PUT", "/live/reminders/{programmeId}", i.liveReminders)
+	i.route("DELETE", "/live/reminders/{programmeId}", i.liveReminders)
+	i.route("POST", "/live/reminders/{id}/answer", i.liveReminders)
 	i.route("GET", "/live/recordings", i.liveRecordings)
 	i.route("POST", "/live/recordings", i.recordLive)
 	i.route("POST", "/live/recording-rules", i.createLiveRecordingRule)
@@ -1394,6 +1436,10 @@ func (i *instance) routes() {
 	i.route("POST", "/playlists/import/{id}/save", i.savePlaylistImport)
 	i.route("POST", "/playlists/import/{id}/retry", i.retryPlaylistImport)
 	i.route("GET", "/recent", i.recentPlayContexts)
+	if i.host.AppSettings != nil {
+		i.route("GET", "/app-settings", i.appSettings)
+		i.route("PUT", "/app-settings", i.appSettings)
+	}
 	if i.host.ViewerReports != nil {
 		i.route("GET", "/reports", i.releaseReports)
 		i.route("POST", "/reports", i.releaseReports)
@@ -1518,6 +1564,7 @@ func (i *instance) capabilitiesForLive(live bool) object {
 	caps["features"].(object)["discMenus"] = discFeature
 	caps["features"].(object)["adaptiveHLS"] = object{"available": adaptive, "serverHandoff": adaptive}
 	caps["features"].(object)["releaseReports"] = f(i.host.ViewerReports != nil)
+	caps["features"].(object)["appSettings"] = f(i.host.AppSettings != nil)
 	caps["features"].(object)["notInterested"] = object{"available": preferencesAvailable, "thumbsUp": preferencesAvailable}
 	if plexAvail {
 		caps["plexAccountSignIn"] = true
@@ -1529,6 +1576,9 @@ func (i *instance) capabilitiesForLive(live bool) object {
 		}
 	}
 	if live {
+		if _, ok := i.host.LiveTV.(frontend.LiveReminderService); ok {
+			caps["features"].(object)["liveReminders"] = f(true)
+		}
 		caps["features"].(object)["liveLineupBatch"] = object{"available": true, "maxLimit": maxCompactLiveChannels}
 	}
 	if _, ok := i.liveGuideWindowReader(); ok {
@@ -1693,6 +1743,15 @@ func (i *instance) serveMedia(w http.ResponseWriter, r *http.Request) {
 	s := i.sessions[id]
 	i.mu.Unlock()
 	scopes, has := i.host.Identity.(frontend.GrantScopes)
+	if ok && s == nil && has {
+		grant, rest, _ := strings.Cut(tail, "/")
+		// A redirect's hop carries no grant. After a takeover the play has it.
+		if hops, yes := i.host.Sessions.(hopKeeper); yes && grant == "direct" {
+			token, _, _ := strings.Cut(rest, "/")
+			grant = hops.HopGrant(r.Context(), id, token)
+		}
+		s = i.resumePlan(r.Context(), id, grant, 0, "", "")
+	}
 	if !ok || s == nil || !has {
 		http.NotFound(w, r)
 		return
@@ -1712,6 +1771,9 @@ func (i *instance) serveMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	viewer, err := scopes.GrantScopeCurrent(r.Context(), scope, frontend.Device{ID: deviceID})
+	if frontend.SignInUnanswered(w, err) {
+		return
+	}
 	if err != nil || viewer == nil {
 		http.NotFound(w, r)
 		return

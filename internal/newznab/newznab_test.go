@@ -314,6 +314,68 @@ func TestFetchNZBGzipAndVaultReuse(t *testing.T) {
 	}
 }
 
+// Alert events tell a pause the indexer asked for from a used up allowance,
+// on the refused request and on those held back during the pause.
+func TestEventsNameAPauseTheIndexerAskedFor(t *testing.T) {
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	for name, tc := range map[string]struct {
+		answer     func(http.ResponseWriter)
+		dailyLimit int
+		paused     time.Duration
+	}{
+		"slow down": {paused: 10 * time.Minute, answer: func(w http.ResponseWriter) {
+			w.Header().Set("Retry-After", "600")
+			w.WriteHeader(http.StatusTooManyRequests)
+		}},
+		"limit reached": {answer: func(w http.ResponseWriter) {
+			fmt.Fprint(w, `<error code="500" description="Request limit reached"/>`)
+		}},
+		"own daily limit": {dailyLimit: 2, answer: func(w http.ResponseWriter) {
+			fmt.Fprint(w, `<rss><channel></channel></rss>`)
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("t") == "caps" {
+					fmt.Fprint(w, `<caps><searching><search available="yes" supportedParams="q"/></searching></caps>`)
+					return
+				}
+				tc.answer(w)
+			}))
+			defer server.Close()
+			cfg := testConfig(server.URL)
+			cfg.DailyLimit = tc.dailyLimit
+			var mu sync.Mutex
+			var events []Event
+			clock := &fakeClock{t: now}
+			c := New(cfg, nil, Options{Now: clock.now, SearchCacheTTL: -1, onEvent: func(e Event) {
+				if e.BudgetExhausted || e.RateLimited {
+					mu.Lock()
+					defer mu.Unlock()
+					events = append(events, e)
+				}
+			}})
+			for _, title := range []string{"One", "Two", "Three", "Four"} {
+				_, _ = c.Search(t.Context(), core.SearchRequest{Type: core.TypeMovie, Title: title})
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(events) < 2 {
+				t.Fatalf("refusals = %+v", events)
+			}
+			want := time.Time{}
+			if tc.paused > 0 {
+				want = now.Add(tc.paused)
+			}
+			for _, e := range events {
+				if !e.PausedUntil.Equal(want) {
+					t.Errorf("event %+v: paused until %v, want %v", e, e.PausedUntil, want)
+				}
+			}
+		})
+	}
+}
+
 func TestFetchNZBTooLarge(t *testing.T) {
 	f := newFakeIndexer(t, "")
 	c := New(testConfig(f.server.URL), nil, Options{MaxNZBBytes: 10})

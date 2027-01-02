@@ -49,6 +49,11 @@ func (s *Service) BrowseShelfPages(ctx context.Context, scope string, publish, r
 	if scope == "" || len(queries) == 0 || len(queries) > shelfPublicationMaxRows {
 		return unavailable()
 	}
+	if own, err := s.own(ctx, queries[0].LibraryID); err != nil {
+		return nil, err
+	} else if own {
+		return s.BrowseBatch(ctx, queries)
+	}
 	viewer := queries[0].ViewerID
 	for _, q := range queries {
 		if q.ShelfPolicy == nil || viewer <= 0 || q.ViewerID != viewer || q.Limit <= 0 || q.Limit > shelfPublicationMaxItems || !q.NoTotal || q.CheapTotal ||

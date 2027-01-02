@@ -45,6 +45,8 @@ type continuationAttempt struct {
 
 const (
 	ReasonEncoderBusy = string(core.AutoEncoderBusy)
+	// ReasonEncoderTooSlow is an encode that can't keep up with playback here.
+	ReasonEncoderTooSlow = "encoder_cannot_keep_up"
 
 	lowerQualityForCapacity = "Playing at a lower quality because the graphics processor is busy."
 	lowerQualityForSpeed    = "Playing at a lower quality so the server can keep up."
@@ -52,7 +54,7 @@ const (
 	fasterEncoderSelected   = "Auto selected a faster encoder."
 )
 
-var errEncodeTooSlow = &GraphError{Message: "The server is too busy to play this video smoothly.", Code: "encoder_cannot_keep_up"}
+var errEncodeTooSlow = &GraphError{Message: "The server is too busy to play this video smoothly.", Code: ReasonEncoderTooSlow}
 
 var encodeHeights = [...]int{1440, 1080, 720, 480, 360}
 
@@ -72,7 +74,6 @@ func autoQualityChanged(reason string) bool {
 func lowerEncodeDecision(spec runSpec, height int, reason string) core.Decision {
 	d := spec.Decision
 	d.MaxHeight = height
-	d.ToneMapCalibrationMaxHeight = 0
 	d.BitrateKbps = min(decisionTotalKbps(spec.Info, d), bitrateCeiling(height, d.VideoCodec)+decisionAudioKbps(spec.Info, d))
 	setContinuationQualityReason(&d, reason)
 	return d
@@ -223,8 +224,8 @@ func (m *Manager) reserveContinuation(ctx context.Context, root *hardwareState, 
 	initial, preferMeasured, unmeasured := true, true, false
 	for {
 		allow := func(candidate runSpec, cmd Command) bool {
-			if !smaller {
-				return true
+			if !smaller || candidate.usesHW() {
+				return true // how fast the card was before is not asked
 			}
 			speed := m.measuredEncodeSpeed(candidate, cmd)
 			switch {
@@ -325,7 +326,7 @@ func (m *Manager) reserveContinuation(ctx context.Context, root *hardwareState, 
 				}
 				rejection(continuationPlan(picked, reason))
 			}
-			contended = contended || errors.Is(err, errHardwareCapacity) && !errors.Is(err, errHardwareCoolingDown)
+			contended = contended || errors.Is(err, errHardwareCapacity)
 			skip[routeFor(picked.Accel)] = true
 		}
 		if initial && rejectedSpeed > 0 {

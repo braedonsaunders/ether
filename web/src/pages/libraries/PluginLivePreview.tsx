@@ -1,21 +1,9 @@
-import type { LoadPolicy, RetryConfig } from "hls.js";
+import { useLivePreview } from "../../lib/useLivePreview";
 import { cn } from "@braedonsaunders/appkit-ui";
 import { Loader2, Maximize2, Radio, RotateCcw, Volume2, VolumeX, X } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback } from "react";
 import { t } from "../../i18n";
-import { errorMessage, sessionXhrSetup } from "../../lib/api";
-import { formatBitrate } from "../../lib/format";
-import { librariesApi, type LibraryLiveItem, type LibraryLiveSession } from "./api";
-
-type Phase = "tuning" | "playing" | "error";
-type HlsLike = {
-  loadSource: (u: string) => void;
-  attachMedia: (v: HTMLMediaElement) => void;
-  destroy: () => void;
-  on: (e: string, fn: (...args: unknown[]) => void) => void;
-  levels?: { height?: number; bitrate?: number }[];
-  currentLevel?: number;
-};
+import { librariesApi, type LibraryLiveItem } from "./api";
 
 /**
  * Floating mini player for a plugin library live item. Resolves and tunes the
@@ -33,151 +21,17 @@ export function PluginLivePreview({
   item: LibraryLiveItem;
   onClose: () => void;
 }) {
-  const video = useRef<HTMLVideoElement>(null);
-  const stopped = useRef<Promise<unknown>>(Promise.resolve());
-  const [phase, setPhase] = useState<Phase>("tuning");
-  const [error, setError] = useState("");
-  const [session, setSession] = useState<LibraryLiveSession | null>(null);
-  const [muted, setMuted] = useState(false);
-  const [quality, setQuality] = useState("");
-  const [attempt, setAttempt] = useState(0);
-
-  useEffect(() => {
-    let hls: HlsLike | null = null;
-    const previousStop = stopped.current;
-    let tune: Promise<LibraryLiveSession> | undefined;
-    let live = true;
-    setPhase("tuning");
-    setError("");
-    setQuality("");
-    setSession(null);
-    const el = video.current;
-    const resetMedia = () => {
-      if (!el) return;
-      el.pause();
-      el.removeAttribute("src");
-      el.load();
-    };
-    resetMedia();
-    const fail = (message: string) => {
-      if (!live) return;
-      setError(message);
-      setPhase("error");
-    };
-    (async () => {
-      try {
-        await previousStop;
-        if (!live) return;
-        const hevc =
-          typeof MediaSource !== "undefined" &&
-          MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6.L153.B0"');
-        const hevc10 = hevc && MediaSource.isTypeSupported('video/mp4; codecs="hvc1.2.4.L153.B0"');
-        tune = librariesApi.playLive(libraryId, item.id, tabKey, hevc, hevc10);
-        const s = await tune;
-        if (!live) return;
-        setSession(s);
-        const { default: Hls } = await import("hls.js");
-        const el = video.current;
-        if (!live || !el) return;
-        if (!Hls.isSupported()) {
-          fail(t("This browser can't play HLS through Media Source Extensions."));
-          return;
-        }
-        const deadline = performance.now() + 30_000;
-        let manifestLoaded = false;
-        const retry: RetryConfig = {
-          maxNumRetry: 8,
-          retryDelayMs: 1000,
-          maxRetryDelayMs: 4000,
-          shouldRetry: (_config, count, timeout, response) =>
-            count < (manifestLoaded ? 3 : 8) &&
-            (manifestLoaded || performance.now() < deadline) &&
-            (timeout || response?.code === 502 || response?.code === 503),
-        };
-        const loadPolicy: LoadPolicy = {
-          default: {
-            maxTimeToFirstByteMs: 10_000,
-            maxLoadTimeMs: 10_000,
-            timeoutRetry: retry,
-            errorRetry: retry,
-          },
-        };
-        const h = new Hls({
-          manifestLoadPolicy: loadPolicy,
-          playlistLoadPolicy: loadPolicy,
-          liveSyncDurationCount: 3,
-          initialLiveManifestSize: 2,
-          maxBufferLength: 24,
-          maxMaxBufferLength: 24,
-          backBufferLength: 8,
-          xhrSetup: sessionXhrSetup,
-        }) as unknown as HlsLike;
-        hls = h;
-        h.on(Hls.Events.MANIFEST_PARSED, () => {
-          manifestLoaded = true;
-        });
-        h.on(Hls.Events.ERROR, (...args: unknown[]) => {
-          const data = args[1] as {
-            fatal?: boolean;
-            details?: string;
-            response?: { code?: number };
-          };
-          if (data?.fatal)
-            fail(
-              (data.response?.code ?? 0) >= 400
-                ? t("The stream returned HTTP {code}.", { code: data.response!.code! })
-                : data.details
-                  ? t("Playback stopped ({details}).", { details: data.details })
-                  : t("Playback stopped (stream error)."),
-            );
-        });
-        h.on(Hls.Events.LEVEL_SWITCHED, () => {
-          const l = h.levels?.[h.currentLevel ?? 0];
-          if (l)
-            setQuality(
-              [l.height ? `${l.height}p` : "", l.bitrate ? formatBitrate(l.bitrate) : ""]
-                .filter(Boolean)
-                .join(" · "),
-            );
-        });
-        h.attachMedia(el);
-        h.loadSource(s.playlist);
-        el.play()?.catch(() => {
-          el.muted = true;
-          setMuted(true);
-          void el.play()?.catch(() => undefined);
-        });
-      } catch (e) {
-        fail(errorMessage(e));
-      }
-    })();
-    return () => {
-      live = false;
-      hls?.destroy();
-      resetMedia();
-      stopped.current = (async () => {
-        await previousStop;
-        const s = await tune;
-        if (s) await librariesApi.stopLive(libraryId, s.id);
-      })().catch(() => undefined);
-    };
-  }, [libraryId, tabKey, item.id, attempt]);
-
-  useEffect(() => {
-    const stop = () => {
-      if (session) void librariesApi.stopLive(libraryId, session.id).catch(() => undefined);
-    };
-    window.addEventListener("pagehide", stop);
-    return () => window.removeEventListener("pagehide", stop);
-  }, [libraryId, session]);
-
-  const toggleMute = useCallback(() => {
-    const el = video.current;
-    if (!el) return;
-    el.muted = !el.muted;
-    setMuted(el.muted);
-  }, []);
-
+  const play = useCallback(
+    (hevc: boolean, hevc10: boolean) =>
+      librariesApi.playLive(libraryId, item.id, tabKey, hevc, hevc10),
+    [libraryId, item.id, tabKey],
+  );
+  const stop = useCallback((id: string) => librariesApi.stopLive(libraryId, id), [libraryId]);
+  const { video, phase, error, session, muted, quality, setAttempt, toggleMute } = useLivePreview(
+    play,
+    stop,
+    2,
+  );
   const title = session?.title || item.title;
 
   return (
@@ -192,7 +46,6 @@ export function PluginLivePreview({
           className="size-full bg-black object-contain"
           playsInline
           muted={muted}
-          onPlaying={() => setPhase("playing")}
           aria-label={t("{stream} live", { stream: title })}
         />
         {phase !== "playing" ? (

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptrace"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -166,6 +167,33 @@ func TestEngineReadsWholeFileWithRanges(t *testing.T) {
 	}
 	if st.BytesFetched == 0 || len(st.ProviderBytes) != 1 || attributed != st.BytesFetched {
 		t.Fatalf("per-account bytes %v of %d", st.ProviderBytes, st.BytesFetched)
+	}
+}
+
+// Seek previews read a whole frame at once: a background read is one request
+// for its blocks, and one that goes on from there asks for no block again.
+func TestEngineBackgroundReadIsOneRequest(t *testing.T) {
+	r := newEngineRig(t, 2<<20, -1)
+	src, err := r.eng.Open(context.Background(), r.rel.ID, r.pl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	r.media.mu.Lock()
+	first := len(r.media.ranges)
+	r.media.mu.Unlock()
+	const off, middle, end = 3*testBlock - 100, 6 * testBlock, 8 * testBlock
+	for _, part := range [][2]int64{{off, middle}, {middle, end}} {
+		buf := make([]byte, part[1]-part[0])
+		if n, err := src.(*httpSource).ReadAtPrefetchContext(context.Background(), buf, part[0]); err != nil || n != len(buf) || !bytes.Equal(buf, r.media.data[part[0]:part[1]]) {
+			t.Fatalf("read at %d: %d bytes, %v", part[0], n, err)
+		}
+	}
+	r.media.mu.Lock()
+	defer r.media.mu.Unlock()
+	want := []string{fmt.Sprintf("bytes=%d-%d", 2*testBlock, middle-1), fmt.Sprintf("bytes=%d-%d", middle, end-1)}
+	if got := r.media.ranges[first:]; !slices.Equal(got, want) {
+		t.Fatalf("media ranges = %v, want %v", got, want)
 	}
 }
 
@@ -337,9 +365,10 @@ func TestEngineCheck(t *testing.T) {
 	if !ok || err != nil {
 		t.Fatalf("check %v %v", ok, err)
 	}
-	// The head block the check read is where Open looks for it.
-	if !r.cache.Has(r.rel.ID, 0) {
-		t.Fatal("check did not warm the head block")
+	// The head block the check read goes to where Open looks for it. The check doesn't
+	// wait for the disk.
+	for !r.cache.Has(r.rel.ID, 0) {
+		time.Sleep(time.Millisecond)
 	}
 	r.media.mu.Lock()
 	r.media.size = 1
@@ -535,5 +564,147 @@ func TestHTTPSourceOriginNamesService(t *testing.T) {
 		if got := s.Origin(); got != want {
 			t.Errorf("Origin() for kind %q = %q, want %q", kind, got, want)
 		}
+	}
+}
+
+type stalledDebridReadCache struct {
+	*memCache
+	part            int
+	once            sync.Once
+	entered, resume chan struct{}
+	hasPart         int
+	checkOnce       sync.Once
+	checking, check chan struct{}
+}
+
+func (c *stalledDebridReadCache) Get(id string, part int) ([]byte, bool) {
+	if part == c.part {
+		c.once.Do(func() {
+			close(c.entered)
+			<-c.resume
+		})
+	}
+	return c.memCache.Get(id, part)
+}
+
+func (c *stalledDebridReadCache) Has(id string, part int) bool {
+	if part == c.hasPart {
+		c.checkOnce.Do(func() {
+			close(c.checking)
+			<-c.check
+		})
+	}
+	return c.memCache.Has(id, part)
+}
+
+func TestStopFetchingCancelsDebridReadAheadWhileCacheReadIsStalled(t *testing.T) {
+	r := newEngineRig(t, 128*testBlock, -1)
+	cfg := r.svc.Config()
+	cfg.ReadAheadChunks = -1
+	r.svc.UpdateConfig(cfg)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	disk := &stalledDebridReadCache{
+		memCache: r.cache, entered: make(chan struct{}), resume: make(chan struct{}),
+		hasPart: 104, checking: make(chan struct{}), check: make(chan struct{}),
+	}
+	releaseCheck := sync.OnceFunc(func() { close(disk.check) })
+	defer releaseCheck()
+	e := newFixtureEngine(r.svc, EngineOptions{Cache: disk, BlockSize: testBlock, HedgeDelay: -1, Logger: r.svc.log})
+	defer e.Close()
+	src, err := e.Open(ctx, r.rel.ID, r.pl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	s := src.(*httpSource)
+	f := s.f
+	if n, err := s.ReadAtContext(ctx, make([]byte, 1), 4*testBlock); n != 1 || err != nil {
+		t.Fatalf("start live read: %d bytes, %v", n, err)
+	}
+	if got := f.playback.Load(); got != 1 {
+		t.Fatalf("live source count is %d, want 1", got)
+	}
+	if err := r.cache.Put(f.id, f.segment(0), append(f.tag[:8:8], r.media.data[:testBlock]...)); err != nil {
+		t.Fatal(err)
+	}
+	heldDone := make(chan struct{})
+	go func() {
+		defer close(heldDone)
+		_, _ = s.ReadAtPrefetchContext(ctx, make([]byte, 1), 0)
+	}()
+	defer func() {
+		close(disk.resume)
+		<-heldDone
+	}()
+	select {
+	case <-disk.entered:
+	case <-ctx.Done():
+		t.Fatal("cache read did not stall")
+	}
+
+	// A second live read is between its initial lifetime check and its
+	// attempt to claim a playback place, waiting on the cache index.
+	racingRead := make(chan error, 1)
+	go func() {
+		_, err := s.ReadAtContext(ctx, make([]byte, 1), int64(disk.hasPart)*testBlock)
+		racingRead <- err
+	}()
+	select {
+	case <-disk.checking:
+	case <-ctx.Done():
+		t.Fatal("the racing live read did not reach its cache check")
+	}
+
+	// A read-ahead run that was scheduled but could not dispatch yet.
+	epoch := s.raCtx
+	before := r.media.requests.Load()
+	if stoppable, ok := src.(interface{ StopFetching() }); ok {
+		stoppable.StopFetching()
+	}
+	releaseCheck()
+	select {
+	case err := <-racingRead:
+		if err == nil {
+			t.Error("the racing read continued after retirement")
+		}
+	case <-ctx.Done():
+		t.Fatal("the racing read did not return")
+	}
+	fl, _ := f.startRun(epoch, 96, 1, fetchReadAhead, false)
+	if fl == nil {
+		t.Fatal("test read-ahead block was already cached")
+	}
+	select {
+	case <-fl.done:
+	case <-ctx.Done():
+		t.Fatal("queued read-ahead did not settle")
+	}
+	if got := r.media.requests.Load() - before; got != 0 {
+		t.Errorf("%d provider requests after StopFetching", got)
+	}
+	if s.ctx.Err() == nil {
+		t.Error("the stopped source can still schedule new provider work")
+	}
+	if got := f.playback.Load(); got != 0 {
+		t.Errorf("stopped source still holds %d live playback places", got)
+	}
+	// The file reference is still held by the old read. A new viewer can
+	// warm a cold range in that same file before the old handle closes.
+	const next = 112
+	if err := e.Prefetch(ctx, r.rel.ID, r.pl, next*testBlock, testBlock); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.media.requests.Load() - before; got != 1 {
+		t.Errorf("the new warm-up dispatched %d requests, want 1", got)
+	} else {
+		waitFor(t, "the replacement's warmed block", func() bool {
+			return r.cache.Has(f.id, f.segment(next))
+		})
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		t.Error("the source was closed under its cache reader")
 	}
 }

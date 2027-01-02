@@ -300,6 +300,7 @@ END $$;
 // registerCollectionScope installs the scope projection beside the release
 // projection it reads (RegisterCollectionReleaseProjection).
 func registerCollectionScope() {
+	store.RegisterOnlinePlace(collectionScopeComponent, store.OnlineNext)
 	store.Register(collectionScopeComponent, collectionScopeVersion, "")
 	store.Register(collectionScopeComponent, collectionScopeAiredVersion, "")
 	store.RegisterAfterVersion(collectionScopeComponent, collectionScopeAiredVersion, showAiredComponent, showAiredVersion)

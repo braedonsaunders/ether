@@ -1,3 +1,4 @@
+import { jsonResponse } from "./jsonResponse";
 import { ConfirmRoot } from "@braedonsaunders/appkit-ui";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
@@ -6,13 +7,6 @@ import { invalidateRegistry } from "../lib/extend";
 import livetvDescriptors from "../mock/extend/descriptors/livetv.json";
 import LiveTV from "../pages/livetv/LiveTV";
 import { IPTVProviders } from "../pages/sources/IPTV";
-
-function jsonResponse(body: unknown, status = 200) {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
-}
 
 function LocationProbe() {
   const loc = useLocation();

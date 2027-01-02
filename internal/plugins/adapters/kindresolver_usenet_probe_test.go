@@ -8,6 +8,7 @@ import (
 	"os"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -15,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/kindstream"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/resolver"
+	"github.com/braedonsaunders/ether/internal/segcache"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/stream"
 	"github.com/braedonsaunders/ether/internal/usenet"
@@ -137,5 +139,123 @@ func TestUsenetCheckProbeWarmsOpenDurationVerification(t *testing.T) {
 	}
 	if articleFetched.Load() {
 		t.Fatal("open fetched an article after usenet_check")
+	}
+}
+
+type stalledHeldUsenetCache struct {
+	*segcache.Cache
+	entered, resume chan struct{}
+}
+
+func (c *stalledHeldUsenetCache) ReadIndexedSegment(id string, part int) ([]byte, bool) {
+	close(c.entered)
+	<-c.resume
+	return c.Cache.ReadIndexedSegment(id, part)
+}
+
+func TestStopEndsWrappedUsenetFetchingWhileHeldReadIsStalled(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	const part = 64 << 10
+	data := make([]byte, 64*part)
+	copy(data, []byte{0x1a, 0x45, 0xdf, 0xa3})
+	server := nntptest.Start(t, nntptest.Options{})
+	doc, err := server.PostFiles(map[string][]byte{"fixture.mkv": data}, part)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache, err := segcache.Open(t.TempDir(), 1<<30, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cache.Close() })
+	disk := &stalledHeldUsenetCache{Cache: cache, entered: make(chan struct{}), resume: make(chan struct{})}
+	fetcher := usenet.New([]config.UsenetProvider{server.Provider("test", 4)}, usenet.Options{})
+	t.Cleanup(func() { _ = fetcher.Close() })
+	engine := stream.New(fetcher, disk, stream.Options{ReadAheadMin: 1, ReadAheadMax: 1}, nil)
+	t.Cleanup(func() { _ = engine.Close() })
+
+	cfg := config.Defaults(t.TempDir())
+	m, err := playback.New(playback.Deps{
+		Engine: engine, Resolver: resolver.New(nil, nil, nil, cfg, resolver.Options{}),
+		Catalog: &probeTestCatalog{}, Transcoder: &probeTestTranscoder{},
+		HLSLookup:     func(string) (core.HLSSession, bool) { return nil, false },
+		SelectProfile: func(core.ClientCaps, *core.User, string) core.QualityProfile { return core.QualityProfile{} },
+		NativeProbe: func(_ context.Context, src core.MediaSource) (*core.MediaInfo, error) {
+			return &core.MediaInfo{Container: "mkv", Duration: time.Minute, Size: src.Size(), Streams: []core.StreamInfo{
+				{Type: "video", Codec: "h264", Width: 320, Height: 180},
+			}}, nil
+		},
+	}, cfg, playback.Options{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	indexer := &stubUsenetIndexer{fetchFn: func(context.Context, core.Release) ([]byte, error) { return doc, nil }}
+	r := NewKindResolver(KindResolverDeps{Engine: engine, Indexer: indexer})
+	t.Cleanup(r.Close)
+	ps, err := m.PrepareKind(ctx, &core.User{ID: 1}, core.KindInput{
+		Title: &core.Title{Key: core.PluginKey(1), Type: core.TypeMovie, Title: "Fixture"},
+		Open: func(ctx context.Context) (core.MediaSource, error) {
+			return r.openRelease(ctx, core.ReleaseHint{NZBURL: "https://idx.example/fixture.nzb"})
+		},
+	}, core.ClientCaps{ClientID: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, _, release, ok := m.SourceReader(ps.ID)
+	if !ok {
+		t.Fatal("no session source")
+	}
+	defer release()
+	const heldOff = 16 * part
+	prefetch := src.(core.PrefetchReaderAt)
+	before := server.Stats().Commands["BODY"]
+	if n, err := prefetch.ReadAtPrefetchContext(ctx, make([]byte, 1), heldOff); n != 1 || err != nil {
+		t.Fatalf("cache fill: %d bytes, %v", n, err)
+	}
+	if server.Stats().Commands["BODY"] <= before {
+		t.Fatal("the cache fill did not reach the test provider")
+	}
+	held := src.(core.HeldReaderAt)
+	for held.HeldFrom(heldOff, 1) == 0 {
+		select {
+		case <-ctx.Done():
+			t.Fatal("cached part did not reach the disk index")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	heldDone := make(chan struct{})
+	go func() {
+		defer close(heldDone)
+		_, _ = held.ReadHeldAtContext(ctx, make([]byte, 1), heldOff)
+	}()
+	defer func() {
+		close(disk.resume)
+		<-heldDone
+	}()
+	select {
+	case <-disk.entered:
+	case <-ctx.Done():
+		t.Fatal("held read did not reach the gated disk")
+	}
+
+	// Stop before the pending provider work uses the still-referenced source.
+	before = server.Stats().Commands["BODY"]
+	stopped := make(chan struct{})
+	go func() {
+		m.Stop(ps.ID)
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-ctx.Done():
+		t.Fatal("playback stop waited for the stalled cache read")
+	}
+	if n, err := prefetch.ReadAtPrefetchContext(ctx, make([]byte, 1), 56*part); n != 0 || err == nil {
+		t.Errorf("provider read after stop = %d bytes, %v", n, err)
+	}
+	if got := server.Stats().Commands["BODY"] - before; got != 0 {
+		t.Errorf("%d provider requests after the viewer stopped", got)
 	}
 }

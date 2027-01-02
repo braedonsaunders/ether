@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"modernc.org/libc"
@@ -18,6 +19,7 @@ const (
 	sqliteImportMaxStatementSQL  = 256 << 10
 	sqliteImportMaxExprDepth     = 100
 	sqliteImportMaxListItems     = 128
+	sqliteImportMaxCompound      = 48
 )
 
 var (
@@ -105,7 +107,7 @@ func withSQLiteDataImport(ctx context.Context, schema string, operations []strin
 			{sqlite3.SQLITE_LIMIT_LENGTH, 64 << 10},
 			{sqlite3.SQLITE_LIMIT_SQL_LENGTH, sqliteImportMaxStatementSQL},
 			{sqlite3.SQLITE_LIMIT_EXPR_DEPTH, sqliteImportMaxExprDepth},
-			{sqlite3.SQLITE_LIMIT_COMPOUND_SELECT, 16},
+			{sqlite3.SQLITE_LIMIT_COMPOUND_SELECT, sqliteImportMaxCompound},
 			{sqlite3.SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 4096},
 			{sqlite3.SQLITE_LIMIT_TRIGGER_DEPTH, 16},
 			{sqlite3.SQLITE_LIMIT_VDBE_OP, 100_000},
@@ -120,7 +122,7 @@ func withSQLiteDataImport(ctx context.Context, schema string, operations []strin
 		// installs its own progress callback for context-aware calls.
 		for i, query := range operations {
 			if err := runSQLiteImportOperation(ctx, tls, handle, state, query); err != nil {
-				return fmt.Errorf("store: SQLite data operation %d: %w", i+1, err)
+				return &SQLiteDataOperationError{Index: i, Err: err}
 			}
 		}
 		if sqlite3.Xsqlite3_get_autocommit(tls, handle) == 0 {
@@ -137,6 +139,18 @@ func withSQLiteDataImport(ctx context.Context, schema string, operations []strin
 	}
 	return errors.Join(read(conn), ctx.Err())
 }
+
+// SQLiteDataOperationError identifies a failed operation without quoting its SQL.
+type SQLiteDataOperationError struct {
+	Index int // zero-based index into the supplied operations
+	Err   error
+}
+
+func (e *SQLiteDataOperationError) Error() string {
+	return fmt.Sprintf("store: SQLite data operation %d: %v", e.Index+1, e.Err)
+}
+
+func (e *SQLiteDataOperationError) Unwrap() error { return e.Err }
 
 func runSQLiteImportOperation(ctx context.Context, tls *libc.TLS, handle, state uintptr, query string) error {
 	if strings.IndexByte(query, 0) >= 0 {
@@ -254,11 +268,13 @@ func sqliteImportPolicy(action int32, object, argument, database string) int32 {
 	return sqlite3.SQLITE_DENY
 }
 
-// Some profile archives use INSERT ... SELECT with a lookup in one or
-// two base tables. Stream those rows into a different table and keep sorts,
-// recursive queries and materialized intermediates out of data operations.
+// Allow streaming lookups and bounded literal rows, while keeping sorts,
+// recursion and unbounded intermediates out of data operations.
 // Filesystem, schema and function permissions come from the authorizer.
 func sqliteImportDataShape(sqlText string) bool {
+	if !sqliteImportTokenBounds(sqlText) {
+		return false
+	}
 	tokens := sqliteImportTokens{text: sqlText}
 	first := tokens.next()
 	for first == ";" {
@@ -267,23 +283,31 @@ func sqliteImportDataShape(sqlText string) bool {
 	first = strings.ToUpper(first)
 	insert := first == "INSERT" || first == "REPLACE"
 	var target string
-	var selected, values, from, fromTables, topLevelList bool
-	var relations, depth, listItems int
+	var selected, values, from, fromTables, where, subquery bool
+	var relations, depth int
 	readSource := func() bool {
 		relations++
 		table := tokens.table()
 		return table != "" && table != target && relations <= 2
 	}
-	for tok := tokens.next(); tok != ""; tok = tokens.next() {
+	for tok, previous := tokens.next(), ""; tok != ""; previous, tok = tok, tokens.next() {
 		switch strings.ToUpper(tok) {
 		case "(":
-			if fromTables || depth == sqliteImportMaxExprDepth {
+			if fromTables {
 				return false
 			}
-			depth++
-			// Count the first item, even in a single-item list. This also
-			// conservatively counts parentheses used to group expressions.
-			listItems++
+			if !strings.EqualFold(tokens.peek(), "SELECT") {
+				depth++
+				continue
+			}
+			exists := strings.EqualFold(previous, "EXISTS")
+			// An INSERT with a lookup of its own target may buffer the
+			// source rows. A guarded constant SELECT can only produce one.
+			if !where || (!exists && first != "DELETE") || (insert && (!selected || from)) ||
+				!tokens.lookup(exists, "") {
+				return false
+			}
+			subquery = true
 		case ")":
 			depth--
 		case "INTO":
@@ -305,7 +329,7 @@ func sqliteImportDataShape(sqlText string) bool {
 			}
 			values = true
 		case "FROM":
-			if from || depth != 0 {
+			if from || subquery || depth != 0 {
 				return false
 			}
 			from = true
@@ -322,20 +346,13 @@ func sqliteImportDataShape(sqlText string) bool {
 				return false
 			}
 		case ",":
-			if fromTables {
-				if !readSource() {
-					return false
-				}
-			} else {
-				if depth == 0 && !topLevelList {
-					topLevelList = true
-					listItems++ // The first item of an unparenthesized list.
-				}
-				listItems++
+			if fromTables && !readSource() {
+				return false
 			}
 		case "WHERE", "LIMIT":
 			if depth == 0 {
 				fromTables = false
+				where = strings.EqualFold(tok, "WHERE")
 			}
 		case "IN":
 			// Keep expression lists. SQLite also accepts a table name
@@ -343,15 +360,42 @@ func sqliteImportDataShape(sqlText string) bool {
 			if tokens.peek() != "(" {
 				return false
 			}
-		case "WITH", "RETURNING", "ORDER", "GROUP", "WINDOW", "OVER",
-			"UNION", "INTERSECT", "EXCEPT", "JOIN", "DISTINCT", "HAVING":
-			return false
-		}
-		if listItems > sqliteImportMaxListItems {
+		case "WITH":
+			return insert && target != "" && !selected && !values && !where && depth == 0 && tokens.guardedRows(target)
+		case "UNION", "JOIN", "CROSS":
 			return false
 		}
 	}
 	return true
+}
+
+// Count all expressions in a statement, including lists inside lookups or a CTE.
+func sqliteImportTokenBounds(sqlText string) bool {
+	tokens := sqliteImportTokens{text: sqlText}
+	var depth, items int
+	var topLevelList bool
+	for tok := tokens.next(); tok != ""; tok = tokens.next() {
+		switch strings.ToUpper(tok) {
+		case "(":
+			depth++
+			items++
+		case ")":
+			depth--
+		case ",":
+			if depth == 0 && !topLevelList {
+				topLevelList = true
+				items++
+			}
+			items++
+		case "RECURSIVE", "RETURNING", "ORDER", "GROUP", "WINDOW", "OVER",
+			"INTERSECT", "EXCEPT", "DISTINCT", "HAVING", "MATERIALIZED":
+			return false
+		}
+		if depth < 0 || depth > sqliteImportMaxExprDepth || items > sqliteImportMaxListItems {
+			return false
+		}
+	}
+	return depth == 0
 }
 
 type sqliteImportTokens struct{ text string }
@@ -359,6 +403,124 @@ type sqliteImportTokens struct{ text string }
 func (t *sqliteImportTokens) peek() string {
 	copy := *t
 	return copy.next()
+}
+
+func (t *sqliteImportTokens) take(words ...string) bool {
+	for _, word := range words {
+		if !strings.EqualFold(t.next(), word) {
+			return false
+		}
+	}
+	return true
+}
+
+// lookup reads an EXISTS or scalar COUNT(*) after its opening parenthesis.
+// Both stream base tables without storing intermediate rows.
+func (t *sqliteImportTokens) lookup(exists bool, requiredTable string) bool {
+	if !t.take("SELECT") {
+		return false
+	}
+	if exists {
+		if !t.take("1") {
+			return false
+		}
+	} else if !t.take("COUNT", "(", "*", ")") {
+		return false
+	}
+	if !t.take("FROM") {
+		return false
+	}
+	if table := t.table(); table == "" || requiredTable != "" && table != requiredTable {
+		return false
+	}
+	depth, relations := 0, 1
+	where := false
+	for tok := t.next(); tok != ""; tok = t.next() {
+		switch strings.ToUpper(tok) {
+		case ")":
+			if depth == 0 {
+				return relations == 1 || where
+			}
+			depth--
+		case "(":
+			if !where {
+				return false
+			}
+			depth++
+		case "WHERE":
+			where = true
+		case ",":
+			if !where {
+				relations++
+				if !exists || relations > 2 || t.table() == "" {
+					return false
+				}
+			}
+		case "IN":
+			if t.peek() != "(" {
+				return false
+			}
+		case "SELECT", "FROM", "UNION", "JOIN", "CROSS", "WITH", "LIMIT", ";":
+			return false
+		}
+	}
+	return false
+}
+
+// guardedRows accepts the Profilarr row list: a one-row COUNT guard joined
+// to literal rows. Even if SQLite materializes both CTEs, their sizes are bounded.
+func (t *sqliteImportTokens) guardedRows(target string) bool {
+	if target == "can_insert" || target == "new_rows" ||
+		!t.take("can_insert", "AS", "(", "SELECT", "(") || !t.lookup(false, target) ||
+		!t.take("=", "0", "AS", "ok", ")", ",", "new_rows", "AS", "(") {
+		return false
+	}
+	for n := 1; ; n++ {
+		if n > sqliteImportMaxCompound || !t.take("SELECT") {
+			return false
+		}
+		for {
+			value := t.next()
+			if value == "-" || value == "+" {
+				value += t.next()
+			}
+			if _, err := strconv.ParseInt(value, 10, 64); err != nil && !strings.HasPrefix(value, "'") {
+				return false
+			}
+			if !t.take("AS") || sqliteImportTableName(t.next()) == "" {
+				return false
+			}
+			if t.peek() != "," {
+				break
+			}
+			t.next()
+		}
+		if t.peek() == ")" {
+			break
+		}
+		if !t.take("UNION", "ALL") {
+			return false
+		}
+	}
+	if !t.take(")", "SELECT") {
+		return false
+	}
+	for {
+		if !t.take("new_rows", ".") || sqliteImportTableName(t.next()) == "" {
+			return false
+		}
+		if t.peek() != "," {
+			break
+		}
+		t.next()
+	}
+	if !t.take("FROM", "new_rows", "CROSS", "JOIN", "can_insert", "WHERE", "ok") {
+		return false
+	}
+	if t.peek() == ";" {
+		t.next()
+	}
+	return t.next() == ""
 }
 
 func (t *sqliteImportTokens) table() string {

@@ -58,7 +58,7 @@ func TestConnectionThatBecomesSlow(t *testing.T) {
 						defer done()
 					}
 					if how == "direct with a reserve" {
-						go func() { _, _ = src.PrefetchPlaybackRange(ctx, window, 32<<20, 256<<20) }()
+						go func() { _, _, _ = src.PrefetchPlaybackRange(ctx, window, 32<<20, 256<<20) }()
 					}
 					// The player holds ten seconds.
 					played := func(off int64) time.Duration {

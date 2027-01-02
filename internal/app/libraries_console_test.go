@@ -1117,6 +1117,30 @@ func TestLibrariesConsoleDefaultsMixedAndArrGuard(t *testing.T) {
 	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "This library keeps its original integration source") {
 		t.Fatalf("patch adding arr source = %d %s, want 400 Arr guard", w.Code, w.Body)
 	}
+
+	// 4. Sources of a removed add-on stand in no other source's way, and can go one by one. New ones can't come.
+	gone := []string{"stremio:addon.gone:movie", "stremio:addon.gone:series"}
+	if err := a.libraries.SetSources(ctx, consoleDTO.ID, append([]string{"tmdb-movies"}, gone...)); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		sources []string
+		want    int
+	}{
+		{append([]string{"tmdb-movies", "stremio:addon.other:movie"}, gone...), http.StatusBadRequest},
+		{gone, http.StatusOK},
+		{append([]string{"tmdb-movies"}, gone...), http.StatusOK}, // one that is added beside them
+		{[]string{"tmdb-movies", gone[1]}, http.StatusOK},
+		{[]string{"tmdb-movies"}, http.StatusOK},
+	} {
+		body, err := json.Marshal(map[string][]string{"sources": tc.sources})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if w := call("PATCH", consolePath, string(body)); w.Code != tc.want {
+			t.Errorf("%v = %d %s, want %d", tc.sources, w.Code, w.Body, tc.want)
+		}
+	}
 }
 
 func TestLibrariesConsoleManualPicksAreScoped(t *testing.T) {

@@ -41,7 +41,7 @@ const (
 // Vacancies are those of the keeps that a copy may be bound to.
 func (s *Store) Vacancies(ctx context.Context, keeps []int64) (map[int64]Vacancy, error) {
 	out := map[int64]Vacancy{}
-	if ok, err := s.applied(ctx, "keep", everHeldStep, renumberStep, lossStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return out, err
 	}
 	return out, inChunks(keeps, func(in string, args []any) error {

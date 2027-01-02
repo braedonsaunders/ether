@@ -356,7 +356,7 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		closed := dec.Action == DispatchClose
 		noRoom := closed && outcome == attemptFull
 		if noRoom {
-			if noRoom, err = st.applied(ctx, "keep", roomStep); err != nil {
+			if noRoom, err = st.applied(ctx, "keep", SchemaStep); err != nil {
 				return err
 			}
 			if noRoom {
@@ -371,7 +371,7 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		if there {
 			// Without the step nothing keeps the torrent off that account, so
 			// the release is spent.
-			if there, err = st.applied(ctx, "keep", stallStep); err != nil {
+			if there, err = st.applied(ctx, "keep", SchemaStep); err != nil {
 				return err
 			}
 		}

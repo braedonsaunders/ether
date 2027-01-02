@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/mediacheck"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/viewerpolicy"
 )
@@ -104,39 +107,48 @@ func (s *Service) confirmPlayback(ctx context.Context, u *core.User, remote bool
 		return nil, core.PlaybackPolicyUnavailable
 	}
 	restricted := s.Restricted(u)
-	if !restricted {
-		epoch, err := viewerpolicy.Read(ctx, s.db)
-		if err == nil {
-			if merged, policy, ok := s.cachedConfirm(u.ID, epoch); ok {
-				if !CanPlayWithPolicy(merged, policy, remote, now) {
-					return nil, core.PlaybackRemoteDisabled
+	type confirmed struct {
+		playbackConfirm
+		started time.Time // zero when nothing had to be read
+	}
+	saved, err := mediacheck.Ask(ctx, u.ID, func(ctx context.Context) (confirmed, error) {
+		if !restricted {
+			if epoch, err := viewerpolicy.Read(ctx, s.db); err == nil {
+				if v, p, ok := s.cachedConfirm(u.ID, epoch); ok {
+					return confirmed{playbackConfirm: playbackConfirm{epoch, *v, p}}, nil
 				}
-				if admission {
-					if err := CheckBedtime(merged, policy, now); err != nil {
-						return nil, err
-					}
-					if err := s.CheckWatchTime(ctx, merged, policy, now); err != nil {
-						return nil, err
-					}
-				}
-				return merged, nil
 			}
 		}
-	}
-	started := time.Now()
-	merged, policy, epoch, err := readFreshPlayback(ctx, s.db, u)
+		started := time.Now()
+		v, p, epoch, err := readFreshPlayback(ctx, s.db, u)
+		if err != nil {
+			return confirmed{}, err
+		}
+		return confirmed{playbackConfirm{epoch, *v, p}, started}, nil
+	})
 	if errors.Is(err, core.ErrUnauthorized) {
 		return nil, err
 	}
 	if err != nil {
 		return confirmFallback(ctx, restricted)
 	}
-	ended := time.Now()
-	if !CanPlayWithPolicy(merged, policy, remote, started) || !CanPlayWithPolicy(merged, policy, remote, ended) || !CanPlayWithPolicy(merged, policy, remote, now) {
-		return nil, core.PlaybackRemoteDisabled
-	}
-	if !s.Restricted(merged) {
-		s.storeConfirm(merged.ID, epoch, merged, policy)
+	merged, policy := &saved.user, saved.policy
+	if mediacheck.Silent(ctx) {
+		if !s.RunningAllowed(ctx, merged, policy, now) {
+			return nil, core.PlaybackPolicyDenied
+		}
+	} else {
+		if !CanPlayWithPolicy(merged, policy, remote, now) {
+			return nil, core.PlaybackRemoteDisabled
+		}
+		if started := saved.started; !started.IsZero() {
+			if !CanPlayWithPolicy(merged, policy, remote, started) || !CanPlayWithPolicy(merged, policy, remote, time.Now()) {
+				return nil, core.PlaybackRemoteDisabled
+			}
+			if !s.Restricted(merged) {
+				s.storeConfirm(merged.ID, saved.epoch, merged, policy)
+			}
+		}
 	}
 	if admission {
 		if err := CheckBedtime(merged, policy, now); err != nil {
@@ -185,6 +197,9 @@ func confirmFallback(ctx context.Context, restricted bool) (*core.User, error) {
 	return nil, core.ErrPolicyUnconfirmed
 }
 
+// unreadableTold holds what the log was told about saved rules, so each is there once.
+var unreadableTold sync.Map
+
 func readFreshPlayback(ctx context.Context, db *sql.DB, u *core.User) (*core.User, Policy, int64, error) {
 	var active, owner, streams, restricted int
 	var epoch int64
@@ -202,10 +217,15 @@ func readFreshPlayback(ctx context.Context, db *sql.DB, u *core.User) (*core.Use
 	}
 	var policy Policy
 	if raw != "" {
-		if err := json.Unmarshal([]byte(raw), &policy); err != nil {
-			return nil, Policy{}, 0, err
+		err := json.Unmarshal([]byte(raw), &policy)
+		if err == nil {
+			err = policy.Validate()
 		}
-		if err := policy.Validate(); err != nil {
+		if err != nil {
+			// Unlike a database that is away, this doesn't pass by itself.
+			if _, told := unreadableTold.LoadOrStore(fmt.Sprint(u.ID, ":", err), true); !told {
+				slog.Warn("safety: a viewer's saved rules can't be read; a viewer with limits can't play until they are saved again", "viewer", u.ID, "err", err)
+			}
 			return nil, Policy{}, 0, err
 		}
 	}
@@ -216,9 +236,12 @@ func readFreshPlayback(ctx context.Context, db *sql.DB, u *core.User) (*core.Use
 	out.MaxContentRating = rating
 	var sections []core.LibraryID
 	var plex []int
-	_ = json.Unmarshal([]byte(allowed), &sections)
+	allLibraries := allowed == core.StoredAllLibraries
+	if !allLibraries {
+		_ = json.Unmarshal([]byte(allowed), &sections)
+	}
 	_ = json.Unmarshal([]byte(plexSecs), &plex)
-	if len(sections) == 0 && len(plex) > 0 && !out.IsOwner {
+	if len(sections) == 0 && !allLibraries && len(plex) > 0 && !out.IsOwner {
 		// Plex section id == LibraryID.
 		for _, sec := range plex {
 			sections = append(sections, core.LibraryID(sec))

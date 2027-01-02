@@ -137,11 +137,13 @@ export function IPTVProviders() {
                         <>
                           <span>
                             {guideOnly
-                              ? tn(
-                                  source.guideChannelCount ?? 0,
-                                  "{count} guide channel",
-                                  "{count} guide channels",
-                                )
+                              ? source.guideChannelCount == null
+                                ? "—"
+                                : tn(
+                                    source.guideChannelCount,
+                                    "{count} guide channel",
+                                    "{count} guide channels",
+                                  )
                               : tn(source.channelCount ?? 0, "{count} channel", "{count} channels")}
                           </span>
                           {!guideOnly && (source.guideChannelCount ?? 0) > 0 ? (

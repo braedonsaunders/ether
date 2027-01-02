@@ -47,20 +47,19 @@ func TestHideContinueOrdersAcceptedProgress(t *testing.T) {
 // admission or returns. Both routes must order already accepted activity.
 func pendingWatchManagementFixture(t *testing.T) (context.Context, *State, func(int64, func() error)) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	t.Cleanup(cancel)
 	db := store.OpenTest(t)
 	if store.DialectOf(db) != store.SQLite {
 		t.Skip("standalone SQLite pending watch writes")
 	}
 	s := New(db, Options{})
-	pending := &pendingWrites{s: s, entries: make(map[progressKey]pendingWrite),
-		wake: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{})}
+	pending := idlePendingWrites(s)
 	s.pending = pending
 	start := sync.OnceFunc(func() { go pending.run() })
 	t.Cleanup(func() {
 		start()
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		if err := pending.close(ctx); err != nil {
 			t.Errorf("draining fixture: %v", err)

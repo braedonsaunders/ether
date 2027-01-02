@@ -119,7 +119,8 @@ func TestFedFilmBeforeHomeReleasePlays(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := errors.Join(availability.MigrateFeedPolicy(ctx, db, config.Defaults(dir), nil), db.Close()); err != nil {
+	copied, err := availability.CopyGate(ctx, db, config.Defaults(dir), nil)
+	if err := errors.Join(err, availability.MigrateFeedPolicy(ctx, db, config.Defaults(dir), nil, copied), db.Close()); err != nil {
 		t.Fatal(err)
 	}
 	a, err := New(ctx, Options{DataDir: dir, plextvHTTP: &http.Client{Transport: fakePlexTVTransport{}}, debridProviderOptions: debrid.ProviderOptions{BaseURL: provider.URL, HTTPClient: provider.Client(), PollInterval: time.Millisecond}})

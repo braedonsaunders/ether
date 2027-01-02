@@ -302,17 +302,26 @@ func (s *Service) indexedChildPage(ctx context.Context, v *core.User, library *L
 		}
 		kept := page.Items
 		if typ == core.TypeEpisode || typ == core.TypeSeason {
+			// A parent's caller has already admitted it by library, one of the
+			// owner's own included; the type check alone would drop its episodes.
+			admitted := library.Virtual || parentKey != 0
 			if filter.IndexedSeasons != nil {
-				kept, err = s.visibleEpisodeRows(ctx, v, page.Items, check, ex.AvailabilityInSQL, library.Virtual)
+				kept, err = s.visibleEpisodeRows(ctx, v, page.Items, check, ex.AvailabilityInSQL, admitted)
 			} else {
-				kept, err = s.visibleEpisodes(ctx, v, page.Items, check, ex.AvailabilityInSQL, library.Virtual)
+				kept, err = s.visibleEpisodes(ctx, v, page.Items, check, ex.AvailabilityInSQL, admitted)
 			}
 			if err != nil {
 				return core.Page{}, true, err
 			}
 		} else if !s.indexedPageHolds(ctx, v, page.Items, check, ex.AvailabilityInSQL) {
-			// A policy race must not turn this request into a full library walk.
-			kept = nil
+			// One title that doesn't hold must not turn this request into a full
+			// library walk, nor the page into an empty one.
+			kept = s.heldPageTitles(ctx, v, page.Items, check, ex.AvailabilityInSQL, false)
+			if len(kept) > 0 && !s.pageStateHolds(ctx, v, kept, check) {
+				kept = slices.DeleteFunc(kept, func(title core.Title) bool {
+					return !s.pageStateHolds(ctx, v, []core.Title{title}, check)
+				})
+			}
 		}
 		items = append(items, kept...)
 		total += page.Total
@@ -346,7 +355,8 @@ func (s *Service) indexedParentEpisodes(ctx context.Context, v *core.User, paren
 		parent.EpisodeOrder.Source != "" && (parent.EpisodeOrder.Source != core.MetadataTMDB || parent.EpisodeOrder.Kind != core.OrderAired) {
 		return core.Page{}, false, nil
 	}
-	if parent.Type == core.TypeSeason && s.d.GatedEpisodes != nil && episodePlaceholderQuery(parent, q) {
+	if parent.Type == core.TypeSeason && s.d.GatedEpisodes != nil && episodePlaceholderQuery(parent, q) &&
+		(s.d.UpcomingEpisodesEnabled == nil || s.d.UpcomingEpisodesEnabled()) {
 		// A season view needs its waiting episodes before sorting and paging.
 		return core.Page{}, false, nil
 	}

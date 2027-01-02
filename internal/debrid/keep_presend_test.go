@@ -65,6 +65,7 @@ var keepPreSendSentinels = []struct {
 	{"errDebridgeQuota", errDebridgeQuota, KeepPreSendOff},
 	// KeepPreSendUnread
 	{"ErrAuth", ErrAuth, KeepPreSendUnread},
+	{"errPlan", errPlan, KeepPreSendUnread}, // a refused plan is a refused account
 	{"errKeepLogin", errKeepLogin, KeepPreSendUnread},
 	{"core.ErrDebridAuth", core.ErrDebridAuth, KeepPreSendUnread},
 	// KeepPreSendHeld
@@ -87,6 +88,7 @@ var keepPreSendSentinels = []struct {
 	{"ErrHeldUnavailable", ErrHeldUnavailable, KeepPreSendAbort},
 	{"ErrKeepDenied", ErrKeepDenied, KeepPreSendAbort},
 	{"ErrKeepInvalid", ErrKeepInvalid, KeepPreSendAbort},
+	{"ErrNoUsenetProvider", ErrNoUsenetProvider, KeepPreSendAbort}, // from an NZB fetch, not an add
 	{"ErrKeepVetoed", ErrKeepVetoed, KeepPreSendAbort},
 	{"ErrListIncomplete", ErrListIncomplete, KeepPreSendAbort},
 	{"ErrFilesIncomplete", ErrFilesIncomplete, KeepPreSendRefused},
@@ -97,6 +99,7 @@ var keepPreSendSentinels = []struct {
 	{"ErrRateLimited", ErrRateLimited, KeepPreSendAbort},
 	{"ErrTorrentDescriptorDeferred", ErrTorrentDescriptorDeferred, KeepPreSendAbort},
 	{"ErrTransient", ErrTransient, KeepPreSendAbort},
+	{"errBareForbidden", errBareForbidden, KeepPreSendAbort}, // no answer yet about the release or the account; the job tries again later
 	{"ErrTransport", ErrTransport, KeepPreSendAbort},
 	{"ErrUnsupported", ErrUnsupported, KeepPreSendAbort},
 	{"errADList", errADList, KeepPreSendAbort},

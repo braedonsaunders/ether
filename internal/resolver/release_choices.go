@@ -73,7 +73,7 @@ func (s *Service) ReleaseChoices(ctx context.Context, req core.ResolveRequest, l
 	// drop out because other copies became ready.
 	var kept []core.Release
 	pinID := ""
-	if pin, ok := s.PinFor(t.Key); ok {
+	if pin, ok := s.playbackPin(ctx, t.Key); ok {
 		results = withRelease(results, pin.Release)
 		kept = append(kept, pin.Release)
 		members[pin.Release.ID], pinID = true, pin.Release.ID
@@ -115,7 +115,7 @@ func (s *Service) menuReleaseChoices(ctx context.Context, req core.ResolveReques
 	t := req.Title
 	ordered := pool.ordered()
 	var kept []core.Release
-	if pin, ok := s.PinFor(t.Key); ok && !req.Client.Download {
+	if pin, ok := s.playbackPin(ctx, t.Key); ok && !req.Client.Download {
 		kept = append(kept, pin.Release)
 	}
 	if vc := s.viewerTitleChoiceForResolve(ctx, req, nil); vc != nil {

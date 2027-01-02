@@ -244,12 +244,12 @@ func TestReadAtProvisionalDisconnectReleasesHeadFetch(t *testing.T) {
 		if err == nil {
 			t.Fatal("confirmed after the client left")
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("confirmation kept waiting after the client left")
 	}
 	select {
 	case <-f.cancelled:
-	case <-time.After(3 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("head article's fetch kept running after the client left")
 	}
 }

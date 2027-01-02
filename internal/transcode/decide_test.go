@@ -395,6 +395,27 @@ func TestAppleTVMP3OutputContract(t *testing.T) {
 	}
 }
 
+// Matroska has no codec ID for the PCM framing of Blu-ray. Only the sound is
+// converted; the picture stays copied.
+func TestMatroskaConvertsBluRayPCMWithoutEncodingVideo(t *testing.T) {
+	for codec, wantCopy := range map[string]bool{"pcm_bluray": false, "pcm_s24le": true} {
+		for _, protocol := range []string{core.ProtocolHLS, core.ProtocolHTTP} {
+			t.Run(codec+" "+protocol, func(t *testing.T) {
+				info := core.MediaInfo{Container: "mpegts", BitrateKbps: 30000, Streams: []core.StreamInfo{
+					{Index: 0, Type: "video", Codec: "h264", Width: 1920, Height: 1080},
+					{Index: 1, Type: "audio", Codec: codec, Channels: 1, SampleRate: 48000, BitrateKbps: 1152},
+				}}
+				caps := core.ClientCaps{Product: "Plex for Android (Mobile)", Platform: "Android", MaxHeight: 2160,
+					VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac", "ac3", codec}, HLSContainers: []string{ContainerMatroska}}
+				d := Decide(info, caps, core.DecideOptions{DirectStream: true, Protocol: protocol, AudioStream: -1, SubtitleStream: -1}, Policy{})
+				if !d.VideoCopy || d.Container != ContainerMatroska || d.AudioCopy != wantCopy || !wantCopy && d.AudioCodec != "aac" {
+					t.Fatalf("unexpected decision: %+v", d)
+				}
+			})
+		}
+	}
+}
+
 func TestVelaAndroidFMP4ConvertsAACMainWithoutEncodingVideo(t *testing.T) {
 	for _, tc := range []struct {
 		name, platform, container, profile, codecString string

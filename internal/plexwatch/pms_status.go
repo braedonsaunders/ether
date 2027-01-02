@@ -23,6 +23,7 @@ type airedShowCatalog interface {
 // catalogue and never a network call.
 //
 // State is derived from the sync columns the step-aside pass already writes:
+//   - checking — a pass holds the lease right now.
 //   - failed   — the last pass left a problem recorded for this server.
 //   - matching — the last pass matched some titles and a short catch-up run is
 //     already scheduled (a large library still converging).
@@ -30,18 +31,26 @@ type airedShowCatalog interface {
 //   - never    — no pass has run yet.
 func (s *Servers) stepAsideStatus(ctx context.Context, serverID int64) (PMSStepAsideStatus, error) {
 	var st PMSStepAsideStatus
-	var syncedAt int64
+	var syncedAt, lease int64
 	var failures, capped int
 	var problem string
-	if err := s.db.QueryRowContext(ctx, `SELECT held_synced_at,held_capped,held_failures,problem
+	if err := s.db.QueryRowContext(ctx, `SELECT held_synced_at,held_capped,held_failures,problem,held_lease
 		FROM plexwatch_pms WHERE id=?`, serverID).
-		Scan(&syncedAt, &capped, &failures, &problem); err != nil {
+		Scan(&syncedAt, &capped, &failures, &problem, &lease); err != nil {
 		return st, err
 	}
 	st.LastSynced = syncedAt
 	st.LastScan = syncedAt
 	st.Problem = problem
 	st.State = stepAsideStateFrom(syncedAt, capped != 0, failures, problem)
+	// The lease is in the database, so a reloaded page and the other nodes of a
+	// cluster see a running check too.
+	if lease > s.now().UnixNano() {
+		st.State = StepAsideStateChecking
+		if check, ok := s.running.Load(serverID); ok {
+			st.Checked = check.(*heldCheck).checked.Load()
+		}
+	}
 
 	// Indexed counts by rating-key kind: movies, episodes, and the distinct
 	// shows the server holds episodes of.

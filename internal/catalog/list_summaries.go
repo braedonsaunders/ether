@@ -22,7 +22,7 @@ const listSummaryLimit = 4096
 func (c *Catalog) listSummary(key core.RatingKey) (core.Title, bool) {
 	c.listSummaryMu.Lock()
 	entry, ok := c.listSummaries[key]
-	if ok && entry.expires.After(c.now()) {
+	if ok && !c.hiddenTitle(&entry.title) && entry.expires.After(c.now()) {
 		t := cloneTitle(entry.title)
 		c.listSummaryMu.Unlock()
 		return t, true
@@ -83,7 +83,7 @@ func (c *Catalog) rememberListSummaries(titles []core.Title) []core.Title {
 	}
 	accepted := make([]core.Title, 0, len(titles))
 	for _, t := range titles {
-		if t.Key.IsPluginKey() || t.Type != core.TypeMovie && t.Type != core.TypeShow || t.Key == 0 {
+		if c.hiddenTitle(&t) || t.Key.IsPluginKey() || t.Type != core.TypeMovie && t.Type != core.TypeShow || t.Key == 0 {
 			continue
 		}
 		if _, ok := c.listSummaries[t.Key]; !ok && len(c.listSummaries) >= listSummaryLimit {

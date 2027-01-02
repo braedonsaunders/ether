@@ -120,6 +120,24 @@ func (s *source) SourceDelivery() core.SourceDelivery {
 	return d
 }
 
+// WaitsForConnection implements core.ConnectionWaiter: of the articles readers of this
+// release wait for, none can come before a provider is connected again.
+func (s *source) WaitsForConnection() bool {
+	bw, ok := s.e.fetcher.(providerBackoffWaiter)
+	if !ok {
+		return false
+	}
+	var ids []string
+	s.e.mu.Lock()
+	for key, fl := range s.e.flights {
+		if key.rel == s.rel.digest && fl.liveWaiters > 0 && !fl.decodedClosed {
+			ids = append(ids, fl.id)
+		}
+	}
+	s.e.mu.Unlock()
+	return len(ids) > 0 && !slices.ContainsFunc(ids, func(id string) bool { return !bw.Unreachable(id) })
+}
+
 // wantedParallel is how many concurrent read-ahead fetches this source wants
 // before applying multi-stream provider connection sharing.
 func (s *source) wantedParallel() int {

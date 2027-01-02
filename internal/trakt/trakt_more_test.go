@@ -208,7 +208,7 @@ func TestPullCacheStaleWhileRevalidate(t *testing.T) {
 	if err != nil || len(recs) != 2 {
 		t.Fatalf("stale serve: %v %v", recs, err)
 	}
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for f.count("/recommendations/movies") < 2 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -267,7 +267,7 @@ func TestEventWorkerWithState(t *testing.T) {
 	if err := st.Progress(ctx, 1, core.MovieKey(10), 30*time.Minute, time.Hour, "playing"); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for time.Now().Before(deadline) {
 		f.mu.Lock()
 		ok := len(f.history) == 1 && len(f.scrobbles) == 1

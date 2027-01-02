@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"maps"
 	"math"
 	"slices"
@@ -118,6 +119,13 @@ type homeWindow struct {
 	rows   []homeObservation
 	seen   map[[sha256.Size]byte]struct{}
 	sealed bool
+}
+
+// homeWindowsSince is the first window that can hold what was shown at t. A window is
+// numbered by the time it is recorded, which is never before; the hour is for a clock
+// that was set.
+func homeWindowsSince(t time.Time) int64 {
+	return t.Add(-time.Hour).UnixNano() / int64(homeImpressionWindow)
 }
 
 func (r *recorder) recordHome(imp impression) {
@@ -367,68 +375,91 @@ func pruneHomeRankFeatures(ctx context.Context, db *sql.DB, maxItems int) (int64
 		return 0, nil
 	}
 	var excess int64
-	err := db.QueryRowContext(ctx, `SELECT
-	  (SELECT COUNT(*) FROM personalize_serve_items) +
-	  (SELECT COUNT(*) FROM personalize_home_rank_items) - ?`, maxItems).Scan(&excess)
-	if err != nil || excess <= 0 {
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM personalize_serve_items`).Scan(&excess); err != nil {
 		return 0, err
 	}
+	homes, err := featuredHomes(ctx, db)
+	if err != nil {
+		return 0, err
+	}
+	for _, home := range homes {
+		excess += home.items
+	}
+	excess -= int64(maxItems)
 	var removed int64
-	for removed < excess {
-		rows, err := db.QueryContext(ctx, `SELECT h.user_id,h.window_id,h.payload,counts.items FROM (
-		  SELECT user_id,-serve_id AS window_id,COUNT(*) AS items,MIN(first_at) AS oldest
-		  FROM personalize_home_rank_items GROUP BY user_id,serve_id
-		  ORDER BY oldest LIMIT 16
-		) counts JOIN personalize_home_impressions h USING(user_id,window_id) ORDER BY counts.oldest`)
+	for _, home := range homes {
+		if removed >= excess {
+			break
+		}
+		var payload string
+		err := db.QueryRowContext(ctx, `SELECT payload FROM personalize_home_impressions WHERE user_id=? AND window_id=?`, home.viewer, home.window).Scan(&payload)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue // Taken away since.
+		}
 		if err != nil {
 			return removed, err
 		}
-		type packedFeatures struct {
-			viewer, window, items int64
-			payload               string
-		}
-		var windows []packedFeatures
-		for rows.Next() {
-			var window packedFeatures
-			if err := rows.Scan(&window.viewer, &window.window, &window.payload, &window.items); err != nil {
-				rows.Close()
-				return removed, err
-			}
-			windows = append(windows, window)
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil || len(windows) == 0 {
+		text, err := withoutFeatures(payload)
+		if err != nil {
 			return removed, err
 		}
-		for _, window := range windows {
-			var observations []homeObservation
-			if err := json.Unmarshal([]byte(window.payload), &observations); err != nil {
-				return removed, err
-			}
-			for i := range observations {
-				observations[i].Features = nil
-			}
-			payload, err := json.Marshal(observations)
-			if err != nil {
-				return removed, err
-			}
-			res, err := db.ExecContext(ctx, `UPDATE personalize_home_impressions SET payload=?
-			  WHERE user_id=? AND window_id=? AND payload=?`, string(payload), window.viewer, window.window, window.payload)
-			if err != nil {
-				return removed, err
-			}
-			changed, err := res.RowsAffected()
-			if err != nil {
-				return removed, err
-			}
-			removed += changed * window.items
-			if removed >= excess {
-				break
-			}
+		res, err := db.ExecContext(ctx, `UPDATE personalize_home_impressions SET payload=?
+		  WHERE user_id=? AND window_id=? AND payload=?`, text, home.viewer, home.window, payload)
+		if err != nil {
+			return removed, err
 		}
+		changed, err := res.RowsAffected()
+		if err != nil {
+			return removed, err
+		}
+		removed += changed * home.items
 	}
 	return removed, nil
+}
+
+const (
+	// homeKeptDays is how long what Home showed is of use: the reports and the rows
+	// look back 90 days, and an example for training ends after 60 (homeRankItem.Expires).
+	homeKeptDays = 100
+	// homePruneBatch is what one turn removes. A row lies on two or three pages.
+	homePruneBatch = 32
+	homePruneRest  = 50 * time.Millisecond
+)
+
+// pruneHomes removes what Home showed more than homeKeptDays ago, a few rows at a time.
+// A server that kept 400 days of it has some ten thousand of them for each viewer.
+func pruneHomes(ctx context.Context, db *sql.DB, now time.Time) (int64, error) {
+	ctx = store.BulkMaintenanceWrite(ctx)
+	cut := ms(now.AddDate(0, 0, -homeKeptDays))
+	const batch = `FROM personalize_home_impressions WHERE observed_at<? ORDER BY observed_at LIMIT ?`
+	var removed int64
+	for {
+		if err := store.GiveWay(ctx, db, time.Minute); err != nil {
+			return removed, err
+		}
+		// Read first: whoever wants to save something does not wait for these pages.
+		var size int64
+		if err := db.QueryRowContext(ctx, `SELECT COALESCE(SUM(LENGTH(payload)),0) FROM (SELECT payload `+batch+`) old`, cut, homePruneBatch).Scan(&size); err != nil || size == 0 {
+			return removed, err
+		}
+		result, err := db.ExecContext(ctx, `DELETE FROM personalize_home_impressions WHERE (user_id,window_id) IN (SELECT user_id,window_id `+batch+`)`, cut, homePruneBatch)
+		if err != nil {
+			return removed, err
+		}
+		n, err := result.RowsAffected()
+		removed += n
+		if err != nil || n < homePruneBatch {
+			return removed, err
+		}
+		select {
+		case <-ctx.Done():
+			return removed, ctx.Err()
+		case <-time.After(homePruneRest):
+		}
+		if err := store.WaitWALBudget(ctx, db); err != nil {
+			return removed, err
+		}
+	}
 }
 
 func init() {

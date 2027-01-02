@@ -2,6 +2,7 @@ package stats
 
 import (
 	"cmp"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -149,6 +150,9 @@ type viewingStart struct {
 	newPlayAt      time.Time
 	pictured       bool
 	startupStalled bool
+	// told says that the app tells where it is, served that the start of the film has
+	// reached it. An app that never tells can't say that it shows a picture either.
+	told, served   bool
 	picturedAt     time.Time
 	startPaused    time.Duration
 	failure        string
@@ -199,6 +203,7 @@ func (s *viewingStart) observe(e *core.PlayExperience, outcome core.AttemptOutco
 	s.requested = s.requested || e.Requested
 	s.pictured = s.pictured || e.Pictured
 	s.startupStalled = s.startupStalled || e.StartupStalled || e.Buffering >= 3*time.Second
+	s.told = s.told || e.PositionTold || s.startupStalled
 	if !e.RequestedAt.IsZero() && !e.RequestedAt.Before(s.newPlayAt) && (s.requestedAt.IsZero() || e.RequestedAt.Before(s.requestedAt)) {
 		s.requestedAt = e.RequestedAt
 	}
@@ -208,15 +213,19 @@ func (s *viewingStart) observe(e *core.PlayExperience, outcome core.AttemptOutco
 	s.noteFailure(e.StartFailure, outcome)
 }
 
+// shown reports a picture: one the app told of, or a delivered start of the film for an
+// app that never tells where it is.
+func (s viewingStart) shown() bool { return s.pictured || s.served && !s.told }
+
 // experience is the row's experience: start time from the first request
 // to the first picture, a failed start only if no session ever pictured,
 // and buffering summed over the sessions.
 func (s viewingStart) experience(t viewingPart) *core.PlayExperience {
-	if !s.requested && !s.pictured && s.failure == "" {
+	if !s.requested && !s.shown() && s.failure == "" {
 		return nil
 	}
 	e := &core.PlayExperience{Requested: s.requested, StartTime: -1, RequestedAt: s.requestedAt, PicturedAt: s.picturedAt, BufferEvents: t.bufferEvents, Buffering: t.buffering}
-	if s.pictured {
+	if s.shown() {
 		e.Pictured = true
 		if !s.requestedAt.IsZero() && !s.picturedAt.IsZero() {
 			e.StartTime = max(0, s.picturedAt.Sub(s.requestedAt)-s.startPaused)
@@ -295,6 +304,12 @@ func failedBeforePlayback(p core.PlaySession, ended bool, problem string) bool {
 			(ended && p.PlaybackInfoRead && !p.MediaDelivered() && (p.Experience == nil || !p.Experience.PausedOpen)))
 }
 
+// A different explicit Plex version is a new play even if another
+// title is still playing on the device.
+func (v *viewing) changedVersion(pick string) bool {
+	return pick != "" && pick != v.latest.p.VersionPick
+}
+
 func continuesViewing(cur, burst *viewing, p core.PlaySession, begin time.Time, ended bool, problem string) bool {
 	if cur == nil || begin.Before(cur.started.Add(-viewingWindow)) || begin.After(cur.last.Add(viewingWindow)) {
 		return false
@@ -303,7 +318,7 @@ func continuesViewing(cur, burst *viewing, p core.PlaySession, begin time.Time, 
 		// A new explicit pick after the previous source ended is a new play
 		// even if Apple TV didn't send a stop before closing that source.
 		newPick := cur.latest.ended && cur.written && begin.After(cur.last) &&
-			p.VersionPick != "" && p.VersionPick != cur.latest.p.VersionPick
+			cur.changedVersion(p.VersionPick)
 		if newPick || (!cur.plexStoppedAt.IsZero() && begin.After(cur.plexStoppedAt)) {
 			return false
 		}
@@ -362,6 +377,47 @@ func (f failedOpen) sameDelivery(other failedOpen) bool {
 
 func cancellationMatchesRetry(request, canceledAt time.Time) bool {
 	return !request.Before(canceledAt) && request.Before(canceledAt.Add(refusalWindow))
+}
+
+// endedAround reports a request made while this play still ran, or in the
+// second it ended. An app may ask for a film once more as it leaves it, and
+// drop the question. That belongs to the play that was watched.
+func (v *viewing) endedAround(request time.Time) bool {
+	return v.advancedPlayback() && !request.Before(v.started) && request.Unix() <= v.last.Unix()
+}
+
+// Plex can make one last short read of the previous episode after the
+// next one starts. Compare the request time, not the end of prepare grace.
+func (vs *viewings) droppedAfterSwitch(prev *viewing, open failedOpen, pick string) bool {
+	k := prev.k
+	if k.protocol != "plex" || k.user <= 0 || !k.key.Valid() || !prev.advancedPlayback() || !prev.latest.ended || prev.changedVersion(pick) {
+		return false
+	}
+	since, waited := open.begin.Sub(prev.last), open.end.Sub(open.begin)
+	if since <= 0 || since > 30*time.Second || waited < 0 || waited >= 2*time.Second {
+		return false
+	}
+	// Neither a native player's synthetic token/peer ID nor the diagnostic
+	// IP fallback establishes that the two requests came from one device.
+	if k.client == "" || strings.HasPrefix(k.client, "native-") {
+		return false
+	}
+	if _, err := netip.ParseAddr(k.client); err == nil {
+		return false
+	}
+	for _, next := range vs.bySession {
+		other := next.k
+		if other.key == k.key || !other.key.Valid() || other.user != k.user || other.client != k.client || other.protocol != k.protocol {
+			continue
+		}
+		if next.started.After(open.begin) || next.latest.ended || next.latest.p.ViewerState != "playing" {
+			continue
+		}
+		if !next.start.picturedAt.IsZero() && !next.start.picturedAt.After(open.begin) {
+			return true
+		}
+	}
+	return false
 }
 
 func (v *viewing) endedPart(id string) bool {
@@ -533,6 +589,9 @@ func (vs *viewings) observe(p core.PlaySession, now time.Time, ended bool, probl
 		}
 		vs.detachCanceledProbe(sessionID)
 		retry := vs.byKey[k]
+		if retry != nil && (retry.endedAround(open.begin) || vs.droppedAfterSwitch(retry, open, p.VersionPick)) {
+			return playSnapshot{}, "", nil, false
+		}
 		retryMatches := retry != nil && cancellationMatchesRetry(cmp.Or(retry.start.requestedAt, retry.started), at)
 		if retryMatches && retry.advancedPlayback() {
 			// An attempt event can arrive after the retry already played.
@@ -663,6 +722,7 @@ func (vs *viewings) observe(p core.PlaySession, now time.Time, ended bool, probl
 	// Measured progress also proves delivery when the snapshot missed the
 	// first picture signal. Leave the first-picture timestamp unset.
 	v.start.pictured = v.start.pictured || p.Watched > 0
+	v.start.served = v.start.served || !isLive && p.StartupMediaDelivered()
 	if v.advancedPlayback() && !sessionStartedPlayback(p) && failedBeforePlayback(p, ended, problem) {
 		// A startup error from an already bound session is stale once
 		// delivery is known. An error with delivery evidence can still
@@ -731,7 +791,7 @@ func (vs *viewings) observe(p core.PlaySession, now time.Time, ended bool, probl
 	row.StartedAt = v.started
 	row.BytesServed, row.Failovers, row.DownFailovers = t.bytes, t.failovers, t.downFailovers
 	row.Experience = v.start.experience(t)
-	if !v.start.pictured && !v.start.failureOutcome.IsZero() {
+	if !v.start.shown() && !v.start.failureOutcome.IsZero() {
 		row.AttemptOutcome = v.start.failureOutcome
 	}
 	if isLive {
@@ -770,9 +830,10 @@ func (vs *viewings) observe(p core.PlaySession, now time.Time, ended bool, probl
 	}
 	if r.measure.pictured == 1 {
 		r.problem = problem
-		if r.measure.played != 0 && !isLive && row.Origin != "Catch-up" && !adapterDelivered && !advanced {
+		if v.start.told && r.measure.played != 0 && !isLive && row.Origin != "Catch-up" && !adapterDelivered && !advanced {
 			// The first picture did not turn into playback. Keep the
 			// original stall cause, including a cause from an earlier open.
+			// Only an app that tells where it is can show that.
 			r.problem = cmp.Or(r.problem, v.start.failure)
 			if r.problem != "" || v.start.hasFailureCause() {
 				r.measure.startFailed = 1
@@ -780,8 +841,15 @@ func (vs *viewings) observe(p core.PlaySession, now time.Time, ended bool, probl
 			}
 		}
 	}
-	if r.problem == "" && !(v.latest.measure.startFailed == 1 && advanced) {
-		r.problem = v.latest.problem
+	last := &v.latest
+	// A start that failed is forgotten when the film plays after all. The position that
+	// comes only with the stop says how far a film had got that then broke off.
+	brokeOff := ended && last.measure.pictured == 1 && last.problem != stalledPictureReason
+	if r.problem == "" && (brokeOff || !(last.measure.startFailed == 1 && advanced)) {
+		r.problem = last.problem
+		if r.problem != "" && row.AttemptOutcome.IsZero() {
+			row.AttemptOutcome = last.p.AttemptOutcome
+		}
 	}
 	stalledPicture := v.start.startupStalled && r.measure.pictured != 0 && r.measure.played != 0 && r.ended && !advanced &&
 		!isLive && row.Origin != "Catch-up" && !adapterDelivered
@@ -808,11 +876,12 @@ func (vs *viewings) observe(p core.PlaySession, now time.Time, ended bool, probl
 		(row.Client.Protocol == "stremio" || row.Client.Protocol == "xtream") {
 		r.delivery = &viewingDelivery{id: row.ID, viewer: row.UserID, key: row.Key, protocol: row.Client.Protocol, started: row.StartedAt}
 	}
-	// Keep only the session fields the SQL writer reads. Media and live
-	// provider facts above are captured before their source can change.
+	// Keep the version choice for later opens and the fields the SQL writer
+	// reads. Capture media and provider facts before their source can change.
 	r.p = core.PlaySession{
 		ID: row.ID, UserID: row.UserID, Key: row.Key, ClientID: row.ClientID,
 		Username: row.Username, TitleName: row.TitleName, StartedAt: row.StartedAt,
+		VersionPick:     row.VersionPick,
 		ViewerState:     row.ViewerState,
 		AttemptOutcome:  row.AttemptOutcome,
 		DeliveredOutput: row.DeliveredOutput,
@@ -823,7 +892,7 @@ func (vs *viewings) observe(p core.PlaySession, now time.Time, ended bool, probl
 		BytesServed:      row.BytesServed, Failovers: row.Failovers, DownFailovers: row.DownFailovers,
 		Info: core.MediaInfo{Duration: row.Info.Duration}, Origin: row.Origin, SourceIndexer: row.SourceIndexer,
 		Client: core.ClientCaps{
-			ClientID: row.Client.ClientID, Device: row.Client.Device, DeviceName: row.Client.DeviceName,
+			ClientID: row.Client.ClientID, App: row.Client.App, Device: row.Client.Device, DeviceName: row.Client.DeviceName,
 			Product: row.Client.Product, Platform: row.Client.Platform, Protocol: row.Client.Protocol,
 			Model: row.Client.Model, ClientIP: row.Client.ClientIP,
 		},

@@ -192,7 +192,7 @@ func TestDirectDeliveryNeedsDirectURLSource(t *testing.T) {
 }
 
 func TestDirectDeliveryExplainsServerRoute(t *testing.T) {
-	const reason = "TorBox files always play through Ether."
+	const reason = "This TorBox link contains the account's key, so it plays through Ether."
 	h := deliveryHarness(t, []*fakeRelease{mkv("A", 100_000, 100*time.Second)}, []string{"A"}, func(h *harness, opts *Options) {
 		h.testEngine = &deliveryEngine{fakeEngine: h.engine, relayReason: reason}
 	})
@@ -594,5 +594,92 @@ func TestConfirmedRedirectSurvivesEdgeFailure(t *testing.T) {
 	}
 	if live, _ := h.m.Session(ps.ID); live == nil || !live.MediaDelivered() || live.BytesServed != 0 {
 		t.Fatalf("edge failure lost confirmed delivery: %+v", live)
+	}
+}
+
+// A debrid service's own choice counts over the server's and over an outbound
+// rule; limits, conversion and a refused player still keep the file on Ether.
+func TestMediaRedirectByDebridService(t *testing.T) {
+	type providers = map[string]string
+	redirect := providers{config.DebridPremiumize: config.DeliveryRedirect}
+	for _, tc := range []struct {
+		name, kind, server string
+		providers          providers
+		local, proxy       bool
+		limit, converted   bool
+		refused            bool
+		want               bool
+		reason             string
+	}{
+		{name: "unchosen service keeps relaying", kind: config.DebridPremiumize, server: config.DeliveryRedirect,
+			reason: "Relay: Premiumize is not set to Auto or Redirect"},
+		{name: "another service's choice", kind: config.DebridRealDebrid, server: config.DeliveryRedirect, providers: redirect,
+			reason: "Relay: Premiumize is not set to Auto or Redirect"},
+		{name: "chosen over a relaying server", kind: config.DebridPremiumize, server: config.DeliveryRelay, providers: redirect, want: true},
+		{name: "chosen relay over a redirecting server", kind: config.DebridDebridge, server: config.DeliveryRedirect,
+			providers: providers{config.DebridDebridge: config.DeliveryRelay}, reason: "Relay: Premiumize is set to relay"},
+		{name: "unlisted follows the server", kind: config.DebridDebridge, server: config.DeliveryRedirect, want: true},
+		{name: "chosen auto, local viewer", kind: config.DebridPremiumize, server: config.DeliveryRelay,
+			providers: providers{config.DebridPremiumize: config.DeliveryAuto}, local: true,
+			reason: "Relay: local viewer, direct delivery benefit unproven"},
+		{name: "chosen auto, remote viewer", kind: config.DebridPremiumize, server: config.DeliveryRelay,
+			providers: providers{config.DebridPremiumize: config.DeliveryAuto}, want: true},
+		{name: "chosen redirect passes an outbound rule", kind: config.DebridPremiumize, server: config.DeliveryAuto,
+			providers: redirect, proxy: true, want: true},
+		{name: "chosen auto keeps an outbound rule", kind: config.DebridPremiumize, server: config.DeliveryAuto,
+			providers: providers{config.DebridPremiumize: config.DeliveryAuto}, proxy: true,
+			reason: "Relay: source uses Ether outbound routing"},
+		{name: "server redirect keeps an outbound rule", kind: config.DebridDebridge, server: config.DeliveryRedirect,
+			proxy: true, reason: "Relay: source uses Ether outbound routing"},
+		{name: "chosen, bandwidth limit", kind: config.DebridPremiumize, server: config.DeliveryAuto, providers: redirect,
+			limit: true, reason: "Relay: configured bandwidth limits"},
+		{name: "unlisted TorBox stays", kind: config.DebridTorBox, server: config.DeliveryRedirect,
+			reason: "Relay: TorBox is not set to Redirect"},
+		{name: "TorBox auto stays", kind: config.DebridTorBox, server: config.DeliveryRelay,
+			providers: providers{config.DebridTorBox: config.DeliveryAuto}, reason: "Relay: TorBox is not set to Redirect"},
+		{name: "TorBox redirect", kind: config.DebridTorBox, server: config.DeliveryRelay,
+			providers: providers{config.DebridTorBox: config.DeliveryRedirect}, want: true},
+		{name: "chosen, converted", kind: config.DebridPremiumize, server: config.DeliveryAuto, providers: redirect, converted: true},
+		{name: "chosen, refused before", kind: config.DebridPremiumize, server: config.DeliveryAuto, providers: redirect,
+			refused: true, reason: "Relay: source host recently failed direct delivery"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			link := core.DirectSourceLink{URL: providerURL, Provider: "Premiumize", DebridKind: tc.kind, Edge: "nexus-001.example"}
+			if tc.kind == config.DebridTorBox {
+				link.Provider = "TorBox"
+			}
+			h := deliveryHarness(t, []*fakeRelease{mkv("A", 100_000, 100*time.Second)}, []string{"A"}, func(h *harness, opts *Options) {
+				h.testEngine = &deliveryEngine{fakeEngine: h.engine, link: &link}
+				if tc.proxy {
+					opts.DeliveryOutboundPolicy = deliveryTestPolicy("http://proxy.internal:8080")
+				}
+			})
+			cfg := h.m.config()
+			cfg.Server.MediaDelivery, cfg.Server.MediaDeliveryProviders = tc.server, tc.providers
+			if tc.limit {
+				cfg.Transcode.RemoteMaxBitrateKbps = 8000
+			}
+			h.m.SetConfig(cfg)
+			ps := h.prepare(owner, movieKey, "c1")
+			s := h.m.lookup(ps.ID)
+			if tc.converted {
+				s.mu.Lock()
+				s.decision = core.DecisionTranscode
+				s.mu.Unlock()
+			}
+			if tc.refused {
+				h.m.updateRedirectHost("nexus-001.example", redirectHost{failedUntil: h.clock.Now().Add(time.Hour)}, h.clock.Now())
+			}
+			if _, ok := h.m.MediaRedirect(t.Context(), ps.ID, !tc.local, false, ""); ok != tc.want {
+				t.Fatalf("redirected = %v, want %v", ok, tc.want)
+			}
+			if tc.reason != "" {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				if s.mediaDeliveryReason != tc.reason {
+					t.Fatalf("delivery reason = %q, want %q", s.mediaDeliveryReason, tc.reason)
+				}
+			}
+		})
 	}
 }

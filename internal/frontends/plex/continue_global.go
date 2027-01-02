@@ -38,6 +38,7 @@ func (s *Server) readGlobalContinueHub(ctx context.Context, pr *Request, sec Sec
 		if ids != nil {
 			items = s.continueDirectoryItems(ctx, items, ids)
 		}
+		items = s.withoutUnpinnedPlugins(ctx, items)
 		if loader, ok := s.catalog().(frontend.RowFactsLoader); ok {
 			items = loader.LoadRowFacts(ctx, items)
 		}

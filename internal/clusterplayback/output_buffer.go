@@ -224,9 +224,9 @@ func (s *bufferedSession) key(n int) playbackbuffer.Key {
 }
 
 // passThrough reports whether segment n is served without capture: the
-// session gave up buffering, or n lies at or below the published floor (its
-// retained bytes were released by MakeRoom), so delivering it cannot put the
-// viewer past the restart watermark.
+// session gave up buffering, or n lies at or below the published floor (the
+// viewer skipped it, or MakeRoom released its retained bytes), so delivering it
+// cannot put the viewer past the restart watermark.
 func (s *bufferedSession) passThrough(n int) bool {
 	s.mu.Lock()
 	unbuffered := s.unbuffered
@@ -358,7 +358,7 @@ func (s *bufferedSession) serveSegment(w http.ResponseWriter, q *http.Request, n
 	}
 	// Scratch is charged globally BEFORE allocation/read. No recorder, pipe,
 	// child reader or retry exists. Hold only the final representation byte until
-	// validated contiguous publication; preceding bytes retain backpressure.
+	// validated publication; preceding bytes retain backpressure.
 	capture := &segmentCapture{ResponseWriter: w, limit: s.r.o.MaxSegmentBytes, body: s.r.acquireOutputScratch()}
 	defer func() { s.r.releaseOutputScratch(capture.body) }()
 	completion := serve(capture, q)
@@ -426,8 +426,7 @@ func (s *bufferedSession) serveSegment(w http.ResponseWriter, q *http.Request, n
 	s.headers.mu.Unlock()
 	s.mu.Unlock()
 	_ = s.publishStaged(q.Context())
-	// A full client receipt can only follow publication. Future staged segments
-	// stay incomplete until their missing prefix is published by another request.
+	// A full client receipt can only follow publication.
 	lease, err := s.r.o.OutputBuffer.Acquire(key)
 	if err != nil {
 		return
@@ -452,19 +451,17 @@ func (s *bufferedSession) publishStaged(ctx context.Context) error {
 		return ErrDenied
 	}
 	key := s.key(0)
-	// Staged future segments may arrive out of order. Publish only the complete
-	// contiguous range; old public keys remain immutable at the store boundary.
+	// The floor follows what the viewer was handed, so recovery never resumes
+	// behind them. A viewer who skips leaves a gap, and nothing ever fills it:
+	// waiting for it would hold every later segment back for good.
 	snapshot, err := s.r.o.OutputBuffer.Snapshot(key.Session)
 	if err == nil {
 		var keys []playbackbuffer.Key
 		s.headers.mu.RLock()
-		for next := snapshot.State.PublishedFloor + 1; next <= 10000000; next++ {
-			candidate := key
-			candidate.Sequence = next
-			if s.headers.byKey[candidate] == nil {
-				break
+		for _, entry := range snapshot.Entries { // ascending
+			if k := entry.Key; !entry.Published && k == s.key(int(k.Sequence)) && k.Sequence > snapshot.State.PublishedFloor && s.headers.byKey[k] != nil {
+				keys = append(keys, k)
 			}
-			keys = append(keys, candidate)
 		}
 		s.headers.mu.RUnlock()
 		if len(keys) > 0 {
@@ -478,7 +475,7 @@ func (s *bufferedSession) publishStaged(ctx context.Context) error {
 		}
 	}
 	if err != nil {
-		s.lastError = "contiguous publication unavailable"
+		s.lastError = "publication unavailable"
 	}
 	return err
 }
@@ -542,7 +539,7 @@ func (s *bufferedSession) serveRetained(w http.ResponseWriter, q *http.Request, 
 			_, _ = io.Copy(w, io.NewSectionReader(lease, 0, length))
 			return true
 		}
-		if s.isUnbuffered() || !s.r.o.OutputBuffer.Has(key) {
+		if s.passThrough(n) || !s.r.o.OutputBuffer.Has(key) {
 			return false
 		}
 		// A staged but unpublished key cannot acknowledge successful delivery.
@@ -687,6 +684,13 @@ func outputHeader(name string) bool {
 	return false
 }
 
+// holds reports whether this superseded output answers for segment n: one from
+// before its successor's first that it still has. Everything else is the current
+// encoder's to make, also what a viewer skipped over before the change.
+func (s *bufferedSession) holds(n int) bool {
+	return n >= 0 && int64(n) < s.supersededAt && s.r.o.OutputBuffer.Has(s.key(n))
+}
+
 func (s *bufferedSession) allowedExecution(x *execution, n int) bool {
 	if x == nil {
 		return false
@@ -713,7 +717,7 @@ func (s *bufferedSession) allowedFence(f placement.Fence, n int) bool {
 // Historical immutable bytes are authorized by their published prefix, while
 // the writer is fenced by the currently authoritative execution generation.
 func (s *bufferedSession) retainedDeliveryRoute(ctx context.Context, n int) (Route, error) {
-	current, err := s.r.route(ctx, s.route.Fence.Session)
+	current, err := s.r.heldRoute(ctx, s.route.Fence.Session)
 	if err != nil || current.Viewer != s.route.Viewer || current.Revision != s.route.Revision || !s.allowedFence(current.Fence, n) {
 		return Route{}, ErrDenied
 	}

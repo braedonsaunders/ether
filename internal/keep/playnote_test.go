@@ -193,30 +193,6 @@ func TestOpenFailedNoteAttention(t *testing.T) {
 	}
 }
 
-// Before keep/23 and keep/24 are recorded nothing reads or writes a note.
-func TestOpenFailedNoteBeforeMigration(t *testing.T) {
-	w := newReadyWorld(t)
-	ctx := t.Context()
-	// Unrecorded before anything asks (a recorded step is remembered).
-	must(w.db.ExecContext(ctx, `DELETE FROM schema_migrations WHERE component='keep' AND version=23`))
-	w.account("p", "cred", "a")
-	k, _ := w.pickedFilm(1, "p", "a")
-	must(w.db.ExecContext(ctx, `UPDATE keep_bindings SET open_failed='gone',open_failed_revision=revision`))
-	s := w.s
-	if did, err := s.RecordOpen(ctx, k.ID, k.TitleKey, w.row(k.TitleKey).Revision, laterOpen(), "refused"); err != nil || did {
-		t.Fatalf("a write before keep/23: %v %v", did, err)
-	}
-	page := must(s.Page(ctx, 0, 10, Evidence{Configured: w.configured()}))
-	if got := page.Keeps[0].Rows[0].OpenFailed; got != "" {
-		t.Fatalf("a read before keep/23: %q", got)
-	}
-	// Nor does the warning rule read it.
-	check(t, s.refreshNeeds(ctx, oneBinding, k.ID, k.TitleKey))
-	if got := w.need(k.TitleKey); got != JobNone {
-		t.Fatalf("a warning before keep/23: %q", got)
-	}
-}
-
 // A note reaches the Ready record on both nodes, and its clear on the
 // other node does too.
 func TestOpenFailedNoteOnTwoNodes(t *testing.T) {
@@ -360,35 +336,6 @@ func TestOpenOutcomeWaitsForAnOlderOne(t *testing.T) {
 	if got := w.openStarted(k.TitleKey); got != newer {
 		t.Errorf("the stored open began at %d, want %d", got, newer)
 	}
-}
-
-// Without keep/24 no outcome is stored and the notes keep/23 holds are
-// still read; an outcome after it orders itself against a row without one.
-func TestOpenOutcomeBeforeItsColumn(t *testing.T) {
-	db := must(openOlder(t.Context(), 23))
-	t.Cleanup(func() { db.Close() })
-	title := core.MovieKey(1)
-	must(db.ExecContext(t.Context(), `INSERT INTO keep_titles(title_key,created_at,updated_at) VALUES(?,0,0)`, title))
-	must(db.ExecContext(t.Context(), `INSERT INTO keep_bindings(keep_id,title_key,open_failed,open_failed_revision,open_failed_at) SELECT id,title_key,'gone',1,1 FROM keep_titles`))
-	must(db.ExecContext(t.Context(), `UPDATE keep_bindings SET open_failed_revision=revision`))
-	var id, rev int64
-	check(t, db.QueryRowContext(t.Context(), `SELECT keep_id,revision FROM keep_bindings`).Scan(&id, &rev))
-	noted := func(want string) {
-		t.Helper()
-		notes := must(fixedStore(db).openFailedNotes(t.Context(), ` WHERE b.keep_id=?`, id))
-		if got := notes[[2]int64{id, int64(title)}].reason; got != want {
-			t.Fatalf("the note says %q, want %q", got, want)
-		}
-	}
-	if did, err := fixedStore(db).RecordOpen(t.Context(), id, title, rev, 1, ""); err != nil || did {
-		t.Fatalf("before keep/24: %v %v", did, err)
-	}
-	noted("gone")
-	check(t, migrateKeep(t, db, 24))
-	if did, err := fixedStore(db).RecordOpen(t.Context(), id, title, rev, 1, ""); err != nil || !did {
-		t.Fatalf("after keep/24: %v %v", did, err)
-	}
-	noted("")
 }
 
 // noteTime is a server's monotonic clock and the database's, moved by hand.

@@ -289,3 +289,34 @@ func BenchmarkLookupReleaseMetaWithUnrelatedPins(b *testing.B) {
 		})
 	}
 }
+
+// A library file added or removed on one node changes what the pages of the others name.
+func TestOwnFilesChangeIsSeenByOtherNodes(t *testing.T) {
+	a := New(&fakeIndexer{}, nil, nil, testCfg(), Options{})
+	b := New(&fakeIndexer{}, nil, nil, testCfg(), Options{})
+	defer a.Close()
+	defer b.Close()
+	hub := clusterbus.NewHub()
+	a.SetBus(hub.Node("a"))
+	b.SetBus(hub.Node("b"))
+	film, episode := autoSelectionKey{title: core.MovieKey(1)}, autoSelectionKey{title: core.EpisodeKey(2, 1, 1), show: core.ShowKey(2)}
+	seen := func(k autoSelectionKey) bool {
+		_, ok := b.recentSlotAuto(k)
+		return ok
+	}
+	for _, k := range []autoSelectionKey{film, episode} {
+		b.rememberSlotAuto(k, &core.Resolution{Release: core.Release{ID: "small"}}, false, false)
+	}
+	a.OwnFileMeasured(core.ShowKey(2))
+	waitUntil(t, "B forgets the show's copy", func() bool { return !seen(episode) })
+	if !seen(film) {
+		t.Error("measuring an episode's file dropped what was seen of a film")
+	}
+	aFilm, anEpisode := &core.Title{Key: film.title}, &core.Title{Key: episode.title, ShowKey: episode.show}
+	if b.OwnFilesRevision(anEpisode) == 0 || b.OwnFilesRevision(aFilm) != 0 {
+		t.Error("measuring a file is news for the pages of its own title, and only for those")
+	}
+	revision := b.OwnFilesRevision(aFilm)
+	a.OwnFilesChanged()
+	waitUntil(t, "B forgets the film's copy", func() bool { return !seen(film) && b.OwnFilesRevision(aFilm) != revision })
+}

@@ -17,6 +17,7 @@ import { useApp } from "../../app-context";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
 import { NumberInput } from "../../components/fields";
 import { KeepCard } from "../../components/keep/KeepCard";
+import { keepShown } from "../../lib/keepShown";
 import { Section, SubtabNav } from "../../components/layout";
 import { SaveBar, useDraft } from "../../components/SaveBar";
 import { SettingsRow } from "../../components/SettingsRow";
@@ -289,7 +290,9 @@ export function QualityTab() {
         commit={commit}
         refresh={refresh}
       />
-      {config.data && !boot.admins ? <KeepCard config={config.data} onSaved={refresh} /> : null}
+      {config.data && !boot.admins && keepShown() ? (
+        <KeepCard config={config.data} onSaved={refresh} />
+      ) : null}
       <SyncSection quality={quality} onSaved={refresh} />
       <SourceOrderSection />
       <ConfigSection
@@ -651,7 +654,9 @@ function ProfileList({
           ) : undefined
         }
       >
-        {draft && drawerTab === "limits" ? <ProfileSources draft={draft} patch={patch} /> : null}
+        {draft && drawerTab === "limits" && keepShown() ? (
+          <ProfileSources draft={draft} patch={patch} />
+        ) : null}
         {draft ? (
           drawerTab === "tiers" ? (
             <>
@@ -714,7 +719,9 @@ function ProfileList({
 
               <QualityOrderSection draft={draft} patch={patch} />
 
-              <QualityUpgradeSection draft={draft} patch={patch} errors={errors} />
+              {keepShown() ? (
+                <QualityUpgradeSection draft={draft} patch={patch} errors={errors} />
+              ) : null}
 
               <LanguageSection draft={draft} patch={patch} />
 
@@ -802,7 +809,8 @@ function ProfileList({
                     </p>
                   ) : (
                     <p className="text-xs text-fg-muted">
-                      {t("Lowest and highest MB per minute for a film. 0 means no limit.")}
+                      {t("Lowest and highest MB per minute for a film. 0 means no limit.")}{" "}
+                      {t("Below the profile's highest resolution, Ether lowers the minimum.")}
                     </p>
                   )}
                   <span className="flex flex-wrap items-center gap-2">

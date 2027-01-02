@@ -3,6 +3,7 @@ package experience
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -240,7 +241,8 @@ func TestAdditionalRowsSkipsUnavailableLiveRow(t *testing.T) {
 	}{
 		{name: "preparing", liveErr: &core.PreparingError{RetryAfter: 2 * time.Second, Err: core.ErrNotAvailable}},
 		{name: "not_available", liveErr: core.ErrNotAvailable},
-		{name: "unexpected", liveErr: errors.New("db broke"), wantErr: true},
+		{name: "unexpected", liveErr: errors.New("db broke")},
+		{name: "about_the_viewer", liveErr: core.ErrForbidden, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := []string{}
@@ -258,7 +260,7 @@ func TestAdditionalRowsSkipsUnavailableLiveRow(t *testing.T) {
 			})
 			if tc.wantErr {
 				if err == nil {
-					t.Fatal("expected unexpected live error to propagate")
+					t.Fatal("expected an error about what the viewer may see to end the page")
 				}
 				return
 			}
@@ -274,5 +276,28 @@ func TestAdditionalRowsSkipsUnavailableLiveRow(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A Live TV source that can't be read costs Home its live rows and no others, and nobody
+// waits for it. When the error is about what the viewer may see, there is no page.
+func TestFailedLiveSourceTakesNoOtherRowWithIt(t *testing.T) {
+	for _, tc := range []struct {
+		err          error
+		stops, waits bool
+	}{
+		{err: errors.New("cannot unmarshal number")},
+		{err: core.ErrPreparing, waits: true},
+		{err: fmt.Errorf("read channels: %w", context.DeadlineExceeded), waits: true},
+		{err: core.ErrUnauthorized, stops: true},
+	} {
+		var work frontend.HomeWork
+		calls := []string{}
+		c := AdditionalRows{Playlists: additionalPlaylistFake{calls: &calls}, Live: failingLiveFake{err: tc.err}, Now: time.Now}
+		req := frontend.RowRequest{Viewer: &core.User{ID: 1, IsOwner: true}, Placement: frontend.PlacementHome, Limit: 12}
+		rows, err := c.Rows(work.Observe(t.Context()), req)
+		if (err != nil) != tc.stops || !tc.stops && (len(rows) != 1 || !work.Pending()) || work.Awaited() != tc.waits {
+			t.Errorf("%v: %d rows, unfinished %t, waited for %t, %v", tc.err, len(rows), work.Pending(), work.Awaited(), err)
+		}
 	}
 }

@@ -293,8 +293,8 @@ func ApplyMemoryLimit(log *slog.Logger) {
 				log.Info("memory limit set", "limit_bytes", limit, "limit_mib", limit>>20, "source", source,
 					"cgroup_limit_bytes", cgroup, "physical_ram_bytes", ram)
 			}
-			// Preserve the host and video processing reserve under GC pressure.
-			go watchMemoryLimit(log, true, min(limit, memoryCeiling(cgroup, ram, swap)))
+			chosenLimit.Store(limit)
+			go watchMemoryLimit(log, true, memoryCeiling(cgroup, ram, swap))
 		}
 	})
 }

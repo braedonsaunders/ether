@@ -196,6 +196,18 @@ func (a *App) viewerLocalMovies(ctx context.Context, viewer *core.User, keys []c
 			return a.readViewerLocalMovies(ctx, protocol, viewer, keys)
 		})
 	}
+	return a.viewerLocalMoviesNow(ctx, viewer, keys)
+}
+
+// viewerLocalMoviesNow is viewerLocalMovies without what the request has read before: the
+// details of a title may have come since.
+func (a *App) viewerLocalMoviesNow(ctx context.Context, viewer *core.User, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+	if a.safety == nil || viewer == nil {
+		return nil, nil
+	}
+	if protocol := titleProtocol(ctx); protocol != "" {
+		return a.readViewerLocalMovies(ctx, protocol, viewer, keys)
+	}
 	out := make(map[core.RatingKey]core.Title)
 	for protocol := range libraryPresentations {
 		titles, err := a.readViewerLocalMovies(ctx, protocol, viewer, keys)

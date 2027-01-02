@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,6 +18,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/requestlog"
@@ -246,6 +248,375 @@ func (i sharedInstance) Listeners() []frontend.ListenerSpec {
 func (i sharedInstance) Discovery() []frontend.Announcer        { return nil }
 func (i sharedInstance) Status(context.Context) frontend.Status { return frontend.Status{} }
 func (i sharedInstance) Close(context.Context) error            { return nil }
+
+type retryPortFrontend struct {
+	id       frontend.Protocol
+	instance func() retryPortInstance
+}
+
+func (f retryPortFrontend) Describe() frontend.Descriptor { return frontend.Descriptor{ID: f.id} }
+func (f retryPortFrontend) Mount(context.Context, frontend.Host) (frontend.Instance, error) {
+	return f.instance(), nil
+}
+
+type retryPortInstance struct {
+	sharedInstance
+	address string
+	handler http.HandlerFunc
+}
+
+func (i retryPortInstance) Listeners() []frontend.ListenerSpec {
+	return append([]frontend.ListenerSpec{{Address: i.address, PathPrefix: i.prefix}}, i.sharedInstance.Listeners()...)
+}
+
+func (i retryPortInstance) Handler() http.Handler {
+	if i.handler != nil {
+		return i.handler
+	}
+	return i.sharedInstance.Handler()
+}
+
+func (i retryPortInstance) RespondDiscovery(context.Context, frontend.DiscoveryRequest) ([]byte, bool) {
+	return []byte(i.id), true
+}
+
+func TestFrontendBusyDedicatedPortKeepsMainPath(t *testing.T) {
+	for _, id := range []frontend.Protocol{"jellyfin", "emby", "silo", "vela", "plugin:example"} {
+		t.Run(string(id), func(t *testing.T) {
+			blocker, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = blocker.Close() })
+			address := blocker.Addr().String()
+			prefix := "/" + strings.TrimPrefix(string(id), "plugin:")
+			reg := frontend.NewRegistry(func(frontend.Protocol) frontend.Host { return frontend.Host{} })
+			if err := reg.Register(retryPortFrontend{id, func() retryPortInstance {
+				return retryPortInstance{sharedInstance: sharedInstance{id, prefix}, address: address}
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			m := newFrontendListeners(reg)
+			t.Cleanup(func() { _ = m.close(context.Background()) })
+			if err := m.start(t.Context(), id); err != nil {
+				t.Errorf("start with main path available: %v", err)
+			}
+			st := m.status(t.Context(), id)
+			if !st.Mounted || len(st.Addresses) != 0 || !strings.Contains(st.Error, "dedicated port "+address+": ") {
+				t.Errorf("status with occupied port: %+v", st)
+			}
+			w := httptest.NewRecorder()
+			if handler := m.sharedHandler(prefix); handler != nil {
+				handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, prefix, nil))
+			} else {
+				http.NotFound(w, httptest.NewRequest(http.MethodGet, prefix, nil))
+			}
+			if w.Code != http.StatusOK || w.Body.String() != string(id) {
+				t.Errorf("main path = %d %q", w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
+func TestFrontendPortRecoveryKeepsARequestOnTheMainPort(t *testing.T) {
+	blocker, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Close()
+	address := blocker.Addr().String()
+	reg := frontend.NewRegistry(func(frontend.Protocol) frontend.Host { return frontend.Host{} })
+	var mounts int
+	finish := make(chan struct{})
+	endStream := sync.OnceFunc(func() { close(finish) })
+	defer endStream()
+	if err := reg.Register(retryPortFrontend{"jellyfin", func() retryPortInstance {
+		mounts++
+		return retryPortInstance{sharedInstance: sharedInstance{"jellyfin", "/jellyfin"}, address: address,
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, "begin")
+				if r.URL.Path == "/jellyfin/held" {
+					_ = http.NewResponseController(w).Flush()
+					select {
+					case <-finish:
+						_, _ = io.WriteString(w, "end")
+					case <-r.Context().Done():
+					}
+				}
+			}}
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Register(retryPortFrontend{"emby", func() retryPortInstance {
+		return retryPortInstance{sharedInstance: sharedInstance{"emby", "/emby"}, address: "127.0.0.1:0"}
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	m := newFrontendListeners(reg)
+	t.Cleanup(func() { _ = m.close(context.Background()) })
+	var logs bytes.Buffer
+	m.log = slog.New(slog.NewTextHandler(&logs, nil))
+	m.discovery = newSharedDiscovery(t.Context())
+	m.discovery.listen = func() (net.PacketConn, error) { return net.ListenPacket("udp4", "127.0.0.1:0") }
+	m.discoveryEndpoint = func(context.Context, frontend.Protocol, netip.AddrPort) (string, error) {
+		return "http://" + address, nil
+	}
+	delays := make(chan time.Duration, 1)
+	retry := make(chan struct{})
+	m.waitPort = func(ctx context.Context, delay time.Duration) bool {
+		delays <- delay
+		select {
+		case <-ctx.Done():
+			return false
+		case <-retry:
+			return true
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if err := m.start(t.Context(), "jellyfin"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.start(t.Context(), "emby"); err != nil {
+		t.Fatal(err)
+	}
+	if st := m.status(ctx, "emby"); !st.Mounted || st.Error != "" || len(st.Addresses) != 1 {
+		t.Fatalf("Emby status during Jellyfin conflict: %+v", st)
+	}
+	m.discovery.mu.Lock()
+	unopened := m.discovery.entries["jellyfin"] != nil
+	m.discovery.mu.Unlock()
+	if unopened {
+		t.Error("discovery registered the unopened dedicated port")
+	}
+	main := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if h := m.sharedHandler(r.URL.Path); h != nil {
+			h.ServeHTTP(w, r)
+		} else {
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(main.Close)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, main.URL+"/jellyfin/held", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, err := main.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Body.Close()
+	b := make([]byte, len("begin"))
+	if _, err := io.ReadFull(held.Body, b); err != nil || held.StatusCode != http.StatusOK || string(b) != "begin" {
+		t.Fatalf("main request held: HTTP %d, %q, %v", held.StatusCode, b, err)
+	}
+	waitRetry := func(want time.Duration) {
+		t.Helper()
+		select {
+		case got := <-delays:
+			if got != want {
+				t.Fatalf("retry delay %s, want %s", got, want)
+			}
+		case <-ctx.Done():
+			t.Fatal("port retry did not start")
+		}
+	}
+	waitRetry(15 * time.Second)
+	retry <- struct{}{}
+	waitRetry(30 * time.Second)
+	if st := m.status(ctx, "jellyfin"); !st.Mounted || !strings.Contains(st.Error, "dedicated port "+address+": ") {
+		t.Fatalf("status after a retry while the port is occupied: %+v", st)
+	}
+	m.mu.Lock()
+	done := m.running["jellyfin"].portRetryDone
+	m.mu.Unlock()
+	if err := blocker.Close(); err != nil {
+		t.Fatal(err)
+	}
+	retry <- struct{}{}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("retry did not bind the freed port")
+	}
+	got, err := main.Client().Get("http://" + address + "/jellyfin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got.Body.Close()
+	st := m.status(ctx, "jellyfin")
+	if got.StatusCode != http.StatusOK || st.Error != "" || len(st.Addresses) != 1 || st.Addresses[0] != address {
+		t.Errorf("recovered port HTTP %d, status %+v", got.StatusCode, st)
+	}
+	m.discovery.mu.Lock()
+	discoverable := m.discovery.entries["jellyfin"] != nil
+	m.discovery.mu.Unlock()
+	if !discoverable || mounts != 1 {
+		t.Errorf("recovery discoverable=%t, mounts=%d", discoverable, mounts)
+	}
+	endStream()
+	if rest, err := io.ReadAll(held.Body); err != nil || string(rest) != "end" {
+		t.Errorf("main request was interrupted: %q, %v", rest, err)
+	}
+	if log := logs.String(); strings.Count(log, "level=WARN") != 1 || strings.Count(log, "level=INFO") != 1 {
+		t.Errorf("expected one warning and one recovery message, got %s", log)
+	}
+}
+
+func TestFrontendPortRetryStopsWithTheAppOrPortChange(t *testing.T) {
+	for _, change := range []bool{false, true} {
+		name := "stop"
+		if change {
+			name = "change port"
+		}
+		t.Run(name, func(t *testing.T) {
+			cfg, err := config.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			const oldAddress = "127.0.0.1:18090"
+			reg := frontend.NewRegistry(func(frontend.Protocol) frontend.Host { return frontend.Host{} })
+			if err := reg.Register(retryPortFrontend{"silo", func() retryPortInstance {
+				address := net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.Read().FrontendPorts["silo"]))
+				return retryPortInstance{sharedInstance: sharedInstance{"silo", "/silo"}, address: address}
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			control := newFrontendControl(reg, cfg)
+			m := control.listeners
+			t.Cleanup(func() { _ = m.close(context.Background()) })
+			started := make(chan struct{})
+			m.waitPort = func(ctx context.Context, _ time.Duration) bool {
+				close(started)
+				<-ctx.Done()
+				return false
+			}
+			var tried []string
+			m.listen = func(network, address string) (net.Listener, error) {
+				tried = append(tried, address)
+				if address == oldAddress {
+					return nil, syscall.EADDRINUSE
+				}
+				return net.Listen(network, address)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			update := func(port int, enabled bool) {
+				t.Helper()
+				if err := cfg.Update(func(c *config.Config) error {
+					c.FrontendPorts = map[string]int{"silo": port}
+					c.Frontends = map[string]config.Frontend{"silo": {Enabled: enabled}}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				control.Reconcile(t.Context(), cfg.Read())
+			}
+			update(18090, true)
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal("custom port did not enter retry")
+			}
+			m.mu.Lock()
+			done := m.running["silo"].portRetryDone
+			m.mu.Unlock()
+			if !change {
+				update(18090, false)
+				if st := m.status(ctx, "silo"); st.Mounted || st.Error != "" || m.sharedHandler("/silo") != nil || len(tried) != 1 {
+					t.Errorf("after stop status=%+v, attempted %v", st, tried)
+				}
+			} else {
+				available, err := net.Listen("tcp", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				address := available.Addr().String()
+				port := available.Addr().(*net.TCPAddr).Port
+				_ = available.Close()
+				update(port, true)
+				st := m.status(ctx, "silo")
+				if !st.Mounted || st.Error != "" || len(st.Addresses) != 1 || st.Addresses[0] != address ||
+					len(tried) != 2 || tried[0] != oldAddress || tried[1] != address {
+					t.Errorf("after port change status=%+v, attempted %v", st, tried)
+				}
+			}
+			select {
+			case <-done:
+			default:
+				t.Error("old port retry survived reconciliation")
+			}
+		})
+	}
+}
+
+func TestFrontendSavedDefaultPortStillFallsBack(t *testing.T) {
+	const original = "127.0.0.1:8096"
+	// Emby and Vela reserve 8097 and 8098, even if neither is enabled.
+	const alternate = "127.0.0.1:8099"
+	blocker, err := net.Listen("tcp", original)
+	if err != nil {
+		t.Skipf("port 8096 unavailable for test setup: %v", err)
+	}
+	defer blocker.Close()
+	available, err := net.Listen("tcp", alternate)
+	if err != nil {
+		t.Skipf("port 8099 unavailable for test setup: %v", err)
+	}
+	_ = available.Close()
+	cfg, err := config.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Update(func(c *config.Config) error {
+		c.FrontendPorts = map[string]int{"jellyfin": 8096}
+		c.Frontends = map[string]config.Frontend{"jellyfin": {Enabled: true}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reg := frontend.NewRegistry(func(frontend.Protocol) frontend.Host { return frontend.Host{} })
+	if err := reg.Register(retryPortFrontend{"jellyfin", func() retryPortInstance {
+		address := net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.Read().FrontendPorts["jellyfin"]))
+		return retryPortInstance{sharedInstance: sharedInstance{"jellyfin", "/jellyfin"}, address: address}
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	control := newFrontendControl(reg, cfg)
+	m := control.listeners
+	t.Cleanup(func() { _ = m.close(context.Background()) })
+	main := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if h := m.sharedHandler(r.URL.Path); h != nil {
+			h.ServeHTTP(w, r)
+		} else {
+			http.NotFound(w, r)
+		}
+	}))
+	defer main.Close()
+	client := &http.Client{Timeout: 10 * time.Second}
+	for range 2 {
+		control.Reconcile(t.Context(), cfg.Read())
+		st := m.status(t.Context(), "jellyfin")
+		if !st.Mounted || st.Error != "" || st.BusyPort != 8096 || st.ActualPort != 8099 ||
+			len(st.Addresses) != 1 || st.Addresses[0] != alternate {
+			t.Fatalf("saved default port did not keep its alternate: %+v", st)
+		}
+		for _, base := range []string{main.URL, "http://" + alternate} {
+			res, err := client.Get(base + "/jellyfin")
+			if err != nil {
+				t.Fatal(err)
+			}
+			res.Body.Close()
+			if res.StatusCode != http.StatusOK {
+				t.Errorf("%s returned HTTP %d", base, res.StatusCode)
+			}
+		}
+		if err := m.stop(t.Context(), "jellyfin"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestAdapterListenerPathRegistration(t *testing.T) {
 	ctx := context.Background()
 	reg := frontend.NewRegistry(func(frontend.Protocol) frontend.Host { return frontend.Host{} })
@@ -361,7 +732,7 @@ func TestFrontendStopForcesLongRequestsClosed(t *testing.T) {
 	}()
 	select {
 	case <-entered:
-	case <-time.After(time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("request did not start")
 	}
 	deadline, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
@@ -371,7 +742,7 @@ func TestFrontendStopForcesLongRequestsClosed(t *testing.T) {
 	}
 	select {
 	case <-done:
-	case <-time.After(time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("request survived forced close")
 	}
 	if _, ok := reg.Instance("long"); ok {

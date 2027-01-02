@@ -15,10 +15,13 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"weak"
 
 	"github.com/braedonsaunders/ether/internal/debuggate"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // SQLite has one writer. Left to SQLite, connections that want to write at
@@ -141,9 +144,22 @@ type writeGate struct {
 	// walReporter hears of holds a reader keeps going (SetWALHoldReporter).
 	walReporter atomic.Pointer[func(WALHoldReport)]
 	// watching reports whether somebody is watching something (SetViewers).
-	watching     atomic.Pointer[func() bool]
+	watching atomic.Pointer[func() bool]
+	// saves reports what people save (SetSaves).
+	saves        atomic.Pointer[func() (last time.Time, waiting int)]
 	walLongReads map[chan struct{}]string // guarded by mu
-	walReadEnded time.Time                // when the last announced read ended, guarded by mu
+	conns        sync.Map                 // *sqliteConn: the open connections of this process
+	// pagePrice is what the disk takes to bring a page to its place and sync it
+	// (write_debt.go), 0 until it was measured; a test sets it for good. debtTold is
+	// when the log last told of a reader in the way, and debtInVain that a chunk has
+	// waited for it to no end. paidPages and paidTime add up small copies. Guarded by mu.
+	pagePrice    time.Duration
+	paidTime     time.Duration
+	paidPages    int
+	debtInVain   bool
+	pagePriceSet bool
+	debtTold     time.Time
+	walReadEnded time.Time // when the last announced read ended, guarded by mu
 	// indexBuilds counts the index builds of online work (buildIndexTurn).
 	indexBuilds indexBuildCounts
 	// idlePasses counts the times in a row the waiting index build was
@@ -152,10 +168,18 @@ type writeGate struct {
 	// swaps is what the online index swaps of this database share
 	// (sqlite_table_swap.go).
 	swaps swapRegistry
+	// drops is what the drops of what is no longer used share (dropTurn).
+	drops dropRegistry
 
 	// schemaChanged is when online work last committed a change of the
 	// schema, and schemaCommits how many it has (schema_group.go).
 	schemaChanged, schemaCommits atomic.Int64
+	// schema is the line in which connections read it anew (schema_line.go).
+	schema                        schemaLine
+	schemaAgain, schemaFreshening atomic.Bool
+	// schemaVersion is SQLite's number of the last change that schemaSeen counts, and
+	// schemaCount how many it has.
+	schemaVersion, schemaCount atomic.Int64
 	// holderIndexBuild says the holder's turn serves an online index build.
 	holderIndexBuild bool
 	// bgHeld, while background writers are held (holdBackground), is
@@ -250,12 +274,53 @@ func (g *writeGate) endMaintenance() {
 // way SQLite would have.
 const writeGateWait = 10 * time.Second
 
-var errWriteGateTimeout = errors.New("database is locked (waited 10s for this process's other writer)")
+// personSaveWait is how long what somebody saved waits (WithPersonSave): longer than
+// anything is known to hold the writer. They would rather wait than do it again.
+const personSaveWait = 45 * time.Second
+
+type personSaveKey struct{}
+
+// WithPersonSave marks a request that saves what somebody has entered.
+func WithPersonSave(ctx context.Context) context.Context {
+	return WithPersonSaveWait(ctx, personSaveWait)
+}
+
+// WithPersonSaveWait is WithPersonSave for one of several tries, which waits only as
+// long as is left of all.
+func WithPersonSaveWait(ctx context.Context, wait time.Duration) context.Context {
+	return context.WithValue(ctx, personSaveKey{}, wait)
+}
+
+// PersonSaves reports whether ctx is marked so.
+func PersonSaves(ctx context.Context) bool {
+	wait, _ := ctx.Value(personSaveKey{}).(time.Duration)
+	return wait > 0
+}
+
+// errWriteGateTimeout is shown to whoever saved something: many answers carry it.
+var errWriteGateTimeout = errors.New("Ether is busy saving something else. This was not saved. Please try again.")
 
 // IsWriteContention recognises writer contention and deadlines for callers
 // whose operation is already scoped to a write.
 func IsWriteContention(err error) bool {
 	return errors.Is(err, context.DeadlineExceeded) || IsDatabaseWriteContention(err)
+}
+
+// IsDiskFailure reports that the disk refused a write: it is full, read-only or
+// failing. The same write can succeed later.
+func IsDiskFailure(err error) bool {
+	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EROFS) {
+		return true
+	}
+	var failed *sqlite.Error
+	if !errors.As(err, &failed) {
+		return false
+	}
+	switch failed.Code() & 0xff {
+	case sqlite3.SQLITE_FULL, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_READONLY, sqlite3.SQLITE_CANTOPEN:
+		return true
+	}
+	return false
 }
 
 var errWriterWait = errors.New("waiting for a database writer")
@@ -285,7 +350,7 @@ func IsDatabaseWriteContention(err error) bool {
 		return errors.Is(err, errWriterWait) || IsDatabaseWriteContention(e.Unwrap())
 	}
 	msg := err.Error()
-	return err == errWriteGateTimeout || strings.Contains(msg, "database is locked") || strings.Contains(msg, "SQLITE_BUSY") || strings.Contains(msg, "SQLITE_LOCKED")
+	return err == errWriteGateTimeout || strings.Contains(msg, errWriteGateTimeout.Error()) || strings.Contains(msg, "database is locked") || strings.Contains(msg, "SQLITE_BUSY") || strings.Contains(msg, "SQLITE_LOCKED")
 }
 
 func writerWaitError(err error) error {
@@ -701,6 +766,13 @@ func (g *writeGate) acquire(ctx context.Context) (err error) {
 	g.watchGivingTurnLocked()
 	prior, priorStart := g.holder, g.started
 	wait := g.queueWaitLocked()
+	person, _ := ctx.Value(personSaveKey{}).(time.Duration)
+	short := person > 0 && person < personSaveWait
+	if short {
+		wait = person
+	} else if g.limit == 0 {
+		wait = max(wait, person)
+	}
 	behindBuild := g.holderIndexBuild
 	interrupt := g.pauseForeground
 	g.mu.Unlock()
@@ -776,7 +848,7 @@ func (g *writeGate) acquire(ctx context.Context) (err error) {
 			g.mu.Lock()
 			rem := g.queueRemainingLocked()
 			g.mu.Unlock()
-			if rem > 0 {
+			if rem > 0 && !short {
 				timer.Reset(rem)
 				continue
 			}
@@ -881,7 +953,9 @@ func (g *writeGate) held(chunk bool) {
 		frame, more := frames.Next()
 		if strings.Contains(frame.Function, "/ether/internal/") && !strings.Contains(frame.Function, "/ether/internal/store.") {
 			label = frame.Function
-			break
+			if !writesForOthers(label) {
+				break
+			}
 		}
 		if !more {
 			break
@@ -899,6 +973,17 @@ func (g *writeGate) held(chunk bool) {
 		g.logStall(label, started, string(id), pcs[:n])
 	})
 	g.mu.Unlock()
+}
+
+// writesForOthers reports whether function only takes the turn for the job that called
+// it. The log then names the job.
+func writesForOthers(function string) bool {
+	for _, helper := range []string{"WriteChunk", "retryCatalogWrite", "writePaced", "writeSummaryChunks", "(*Catalog).upsert"} {
+		if strings.Contains(function, helper) {
+			return true
+		}
+	}
+	return false
 }
 
 const writerStallThreshold = 30 * time.Second
@@ -1131,7 +1216,13 @@ func (t gatedTx) Commit() error {
 		_ = t.Tx.Rollback()
 		return t.conn.observeIO(err)
 	}
-	return t.conn.txGate.observeIO(t.Tx.Commit())
+	changed := t.conn.changedSchema(t.ctx)
+	err := t.Tx.Commit()
+	if gate := t.conn.sqliteConn.gate; err != nil && gate != nil {
+		gate.schemaVersion.Store(0) // SQLite gives the next change the same number
+	}
+	changed()
+	return t.conn.txGate.observeIO(err)
 }
 
 func (t gatedTx) Rollback() error {

@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -22,7 +23,7 @@ func (c *Catalog) playedEpisodesFrom() string {
 		WHERE w.user_id=? AND w.view_count>0 AND `
 	}
 	// Keep the viewer's watch rows as SQLite's outer loop.
-	return ` FROM state_watch w CROSS JOIN catalog_titles e CROSS JOIN catalog_titles t ON t.key=e.show_key
+	return ` FROM state_watch w CROSS JOIN ` + sqliteEpisodeHistoryTitles + `
 		WHERE w.user_id=? AND w.view_count>0 AND e.key=w.rating_key AND `
 }
 
@@ -92,7 +93,12 @@ func (c *Catalog) CountPlayedEpisodes(ctx context.Context, show core.Filter, use
 	var total int
 	a := append([]any{userID}, args...)
 	if core.BoundedItemTotals(ctx) {
-		return countItemMatches(ctx, c.metadataReader(ctx), c.playedEpisodesFrom()+where, a)
+		total, _, _, err := c.storedTotal(ctx, fmt.Sprintf("played|%d|%d", userID, showKey), show, true, func(ctx context.Context, _ core.Filter) (int, error) {
+			return countItemMatches(ctx, c.metadataReader(ctx), c.playedEpisodesFrom()+where, a)
+		}, func(ctx context.Context, show core.Filter) (int, error) {
+			return c.CountPlayedEpisodes(ctx, show, userID, showKey)
+		})
+		return total, err
 	}
 	err = store.ScanRead(ctx, c.metadataReader(ctx), `SELECT COUNT(*)`+c.playedEpisodesFrom()+where, a, &total)
 	return total, err

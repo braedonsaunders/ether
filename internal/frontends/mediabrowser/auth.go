@@ -176,6 +176,10 @@ func (i *instance) authenticate(r *http.Request) (*frontend.Viewer, string, erro
 			return nil, "", errors.New("api keys unavailable")
 		}
 		v, info, err := apiKeys.ResolveAPIKey(r.Context(), token)
+		if temporaryIdentityFailure(err) {
+			i.logIdentityFailure("api-key", err)
+			return nil, "", err
+		}
 		if err != nil || v == nil || !v.IsOwner || v.Delegated {
 			i.logIdentityFailure("api-key", err)
 			return nil, "", errors.New("invalid api key")
@@ -246,6 +250,19 @@ func (i *instance) authenticate(r *http.Request) (*frontend.Viewer, string, erro
 					return nil, "", e
 				}
 			}
+			// Nuvio copies one server sign-in to every device on its account, and
+			// each device sends its own ID with it. Accept the token as Jellyfin
+			// does, but keep the caller's ID so that two devices never share a
+			// playback session. Its direct-play links name no client.
+			if bindingErr != nil && claim.ID != "" && (claim.Client == "" || claim.Client == nuvioClient) {
+				if bv, st, _, e := grants.ResolveGrantDevice(r.Context(), token, ""); e == nil && st.Client == nuvioClient {
+					st.ID = claim.ID
+					boundViewer, stored, bindingErr = bv, st, nil
+				} else if temporaryIdentityFailure(e) {
+					i.logIdentityFailure("device-binding", e)
+					return nil, "", e
+				}
+			}
 			if bindingErr != nil || boundViewer == nil || boundViewer.ID != v.ID || stored.ID == "" || (claim.ID != "" && claim.ID != stored.ID) {
 				i.logIdentityFailure("device-binding", frontend.ErrNotFound)
 				return nil, "", errors.New("invalid device grant")
@@ -268,6 +285,9 @@ func (i *instance) authenticate(r *http.Request) (*frontend.Viewer, string, erro
 	}
 	return v, token, err
 }
+
+// nuvioClient is the name Nuvio's apps send to Jellyfin and Emby servers.
+const nuvioClient = "Nuvio"
 
 // userScopedDeviceID strips a trailing user id from a device id when it is
 // exactly this viewer's id as a dashed UUID ("<device><uuid>").
@@ -532,6 +552,10 @@ func (i *instance) fastResult(w http.ResponseWriter, r *http.Request, token stri
 		return
 	}
 	user, session := i.authUserDTO(v), i.authSessionDTO(r, v)
+	if err := i.applyAppSettings(r.Context(), v, user); err != nil {
+		http.Error(w, "Sign-in is temporarily unavailable. Try again later.", http.StatusServiceUnavailable)
+		return
+	}
 	i.attachViewerAvatarTag(r, user, v, token)
 	if i.protocol == "jellyfin" {
 		now := wireTime(time.Now())
@@ -802,7 +826,7 @@ func (i *instance) routes() error {
 				http.Error(w, "Unauthorized", 401)
 				return
 			}
-			jsonReply(w, i.userDTOWithTimes(r, v, token))
+			i.replyOwnUser(w, r, v, token)
 		}},
 		{"GET", "/Users/{userId}", i.getUserByID},
 		{"POST", "/Sessions/Logout", func(w http.ResponseWriter, r *http.Request) {

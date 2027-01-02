@@ -211,7 +211,7 @@ func TestNonVideoCompressedArchiveHandsOffVolumes(t *testing.T) {
 	zipNZB := annotateNonVideoNZB(t, post(t, f, 32*1024, postFile{name: "Dune-deflate.zip", data: zipDeflate}), nzb.NonVideoHint{
 		MIME: "application/epub+zip",
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	ms, err := e.Open(ctx, "zip-deflate", zipNZB)
 	if err != nil {

@@ -234,6 +234,9 @@ func (k *APIKeys) Resolve(ctx context.Context, surface, credential string) (*cor
 		return nil, APIKeyInfo{}, core.ErrUnauthorized
 	}
 	owner, err := k.owner.Owner(ctx)
+	if store.IsTemporary(err) {
+		return nil, APIKeyInfo{}, err
+	}
 	if err != nil || owner == nil || !owner.IsOwner {
 		return nil, APIKeyInfo{}, core.ErrUnauthorized
 	}

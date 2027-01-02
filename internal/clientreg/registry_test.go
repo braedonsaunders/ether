@@ -280,7 +280,10 @@ func TestVersionMatchAndQuirks(t *testing.T) {
 			t.Fatalf("%+v must remain selected-only", id)
 		}
 	}
-	if !HasQuirk(Identity{Platform: "iOS", Product: "Plex"}, "plex-native-live-tune") || HasQuirk(Identity{Product: "Plex Web", Platform: "Chrome"}, "plex-native-live-tune") {
+	if !HasQuirk(Identity{Platform: "iOS", Product: "Plex"}, "plex-native-live-tune") ||
+		!HasQuirk(Identity{Platform: "webOS", Product: "Plex for LG"}, "plex-native-live-tune") ||
+		HasQuirk(Identity{Product: "Plex Web", Platform: "webOS"}, "plex-native-live-tune") ||
+		HasQuirk(Identity{Product: "Plex Web", Platform: "Chrome"}, "plex-native-live-tune") {
 		t.Fatal("live tune quirk")
 	}
 }

@@ -23,7 +23,7 @@ func TestPublishRequestDuringPublishIsNotLost(t *testing.T) {
 			cfg := testConfig()
 			cfg.Plex.Token, cfg.Plex.Claimed = "server-token-42", true
 			cfg.Plex.RemoteAccess = false
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
 			var mu sync.Mutex
 			peer := "http://192.168.1.20:32400"

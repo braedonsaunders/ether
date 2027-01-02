@@ -45,6 +45,9 @@ func (s *issue94Source) Size() int64       { return int64(s.Len()) }
 func (s *issue94Source) Name() string      { return s.id + ".mkv" }
 func (s *issue94Source) ReleaseID() string { return s.id }
 func (s *issue94Source) Close() error      { return nil }
+func (s *issue94Source) ReadAtContext(_ context.Context, p []byte, off int64) (int, error) {
+	return s.ReadAt(p, off)
+}
 
 type issue94Engine struct {
 	openError func(string) error

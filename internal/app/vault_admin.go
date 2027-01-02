@@ -30,6 +30,13 @@ func vaultJSON(w http.ResponseWriter, status int, value any) {
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
 }
+
+func vaultUnavailable(w http.ResponseWriter) {
+	vaultJSON(w, http.StatusServiceUnavailable, map[string]string{
+		"code": "saved_releases_unavailable", "error": "Saved releases are unavailable.",
+	})
+}
+
 func vaultError(w http.ResponseWriter, err error) {
 	if errors.Is(err, vault.ErrInvalidCursor) {
 		http.Error(w, "Invalid cursor", http.StatusBadRequest)
@@ -43,7 +50,7 @@ func vaultError(w http.ResponseWriter, err error) {
 		http.Error(w, "Release not found", 404)
 		return
 	}
-	http.Error(w, "Library unavailable", 503)
+	vaultUnavailable(w)
 }
 
 func (a *App) vaultSourceNames(ctx context.Context, configured []config.Indexer) (map[string]string, error) {
@@ -111,7 +118,7 @@ func (a *App) syncVaultSourceNames(ctx context.Context, configured []config.Inde
 		err = library.SetLibrarySourceNames(ctx, names)
 	}
 	if err != nil && a.log != nil {
-		a.log.Warn("update release library source names", "err", err)
+		a.log.Warn("update source names for saved releases", "err", err)
 	}
 }
 
@@ -129,7 +136,7 @@ func (a *App) registerVaultAdmin(mux interface {
 	route := func(pattern string, h http.HandlerFunc) {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 			if a.vault == nil {
-				http.Error(w, "Library unavailable", 503)
+				vaultUnavailable(w)
 				return
 			}
 			h(w, r)
@@ -240,7 +247,7 @@ func (a *App) registerVaultAdmin(mux interface {
 		if q.Get("group") == "title" || q.Get("title") != "" {
 			library, ok := a.vault.(vault.LibraryTitleLister)
 			if !ok {
-				http.Error(w, "Library unavailable", 503)
+				vaultUnavailable(w)
 				return
 			}
 			var res vault.ListPageResult
@@ -274,7 +281,7 @@ func (a *App) registerVaultAdmin(mux interface {
 				next = string(entries[limit-1].Key)
 			}
 		} else {
-			http.Error(w, "Library unavailable", 503)
+			vaultUnavailable(w)
 			return
 		}
 		tracks, _ := a.vault.(vault.TrackStore)
@@ -449,6 +456,11 @@ func vaultImportPath(w http.ResponseWriter, r *http.Request) (string, func(), er
 		return f.Name(), cleanup, nil
 	}
 }
+
+// checkAnswerWait is how long a check by hand waits for the first articles. The owner
+// looks at the page, and an account that hangs says nothing later either.
+const checkAnswerWait = 6 * time.Second
+
 func (a *App) checkVaultRecord(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
@@ -483,7 +495,12 @@ func (a *App) checkVaultRecord(w http.ResponseWriter, r *http.Request) {
 			vaultJSON(w, 200, map[string]string{"health": vaultHealthNames[vault.HealthUnknown]})
 			return
 		}
-		alive, err := vault.VerifyRecord(ctx, rec, v)
+		alive, err := a.checkKeptCopy(ctx, rec, v, checkAnswerWait)
+		if err != nil && !errors.Is(err, core.ErrNotMediaFile) {
+			vaultJSON(w, http.StatusServiceUnavailable, map[string]any{"error": map[string]string{"code": "usenet_unanswered",
+				"message": "A Usenet account didn't answer, so the check couldn't be finished. Try again later."}})
+			return
+		}
 		if err != nil {
 			vaultError(w, err)
 			return
@@ -499,6 +516,9 @@ func (a *App) checkVaultRecord(w http.ResponseWriter, r *http.Request) {
 		if err := vault.MarkChecked(ctx, a.vault, k, h, before); err != nil {
 			vaultError(w, err)
 			return
+		}
+		if alive {
+			a.keptCopyPassed(ctx, k)
 		}
 		vaultJSON(w, 200, map[string]string{"health": vaultHealthNames[h]})
 		return
@@ -516,6 +536,38 @@ func (a *App) checkVaultRecord(w http.ResponseWriter, r *http.Request) {
 	}
 	a.invalidateCacheSnapshots()
 	vaultJSON(w, 200, map[string]string{"health": vaultHealthNames[h]})
+}
+
+// checkKeptCopy checks a stored Usenet release the way Play does: three articles of one
+// file say nothing about holes elsewhere or about missing volumes. An error means that
+// there is no answer. It sees what the accounts have now, not what they lacked a moment
+// ago. answer is how long the first articles may take, 0 for as long as ctx has.
+func (a *App) checkKeptCopy(ctx context.Context, rec *vault.Record, v vault.Verifier, answer time.Duration) (bool, error) {
+	a.fetcher.ForgetMissing()
+	first, cancel := ctx, context.CancelFunc(func() {})
+	if answer > 0 {
+		first, cancel = context.WithTimeout(ctx, answer)
+	}
+	alive, err := vault.VerifyRecord(first, rec, v)
+	cancel()
+	if err != nil || !alive || a.engine == nil || len(rec.XML) == 0 {
+		return alive, err
+	}
+	alive, err = a.engine.Check(ctx, rec.XML)
+	if errors.Is(err, core.ErrArticleMissing) || errors.Is(err, core.ErrReleaseRejected) {
+		return false, nil
+	}
+	return alive, err
+}
+
+// keptCopyPassed forgets what is known against a stored release that is whole again.
+func (a *App) keptCopyPassed(ctx context.Context, k vault.Key) {
+	if a.resolver != nil {
+		if err := a.resolver.KeptCopyPassed(ctx, k); err != nil {
+			a.log.Warn("forget failures of a checked release", "err", err)
+		}
+	}
+	a.invalidateCacheSnapshots()
 }
 
 // vaultVerifier is the verified article check library-first relies on:
@@ -565,6 +617,8 @@ func (a *App) startRechecker(ctx context.Context, roles config.NodeRoles) {
 		return
 	}
 	r := vault.NewRechecker(a.vault, v, a.fetcher.Scope, a.log)
+	r.Look = func(ctx context.Context, rec *vault.Record) (bool, error) { return a.checkKeptCopy(ctx, rec, v, 0) }
+	r.Passed = a.keptCopyPassed
 	a.scopeMu.Lock()
 	a.rechecker = r
 	a.scopeMu.Unlock()

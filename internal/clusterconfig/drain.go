@@ -115,7 +115,7 @@ func WriteDrainControl(dir, name string, d DrainControl) error {
 func RequestDrain(ctx context.Context, dir string) error {
 	status, err := ReadDrainControl(dir, DrainStatusFile)
 	if err != nil {
-		return errors.New("drain: no safe active runtime status")
+		return errors.New("drain: no safe active runtime status. The drain command requires an explicit deployment file. For an automatically configured full server, withdraw it from the public address and stop it normally")
 	}
 	var random [16]byte
 	if _, err = rand.Read(random[:]); err != nil {

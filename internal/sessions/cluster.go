@@ -64,7 +64,7 @@ type remoteRetired struct {
 }
 
 func startBrokerCluster(b *Broker, db *sql.DB, node clusterbus.Node) (*brokerCluster, error) {
-	c := &brokerCluster{store: clusterStore{db: db, node: node.NodeID(), policy: b.policy}, node: node, broker: b, stop: make(chan struct{}), done: make(chan struct{}), kick: make(chan struct{}, 1)}
+	c := &brokerCluster{store: clusterStore{transferable: b.deps.Plays != nil, db: db, node: node.NodeID(), policy: b.policy}, node: node, broker: b, stop: make(chan struct{}), done: make(chan struct{}), kick: make(chan struct{}, 1)}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	n, err := c.store.migrateEntries(ctx)
 	if err == nil && n > 0 {
@@ -80,12 +80,16 @@ func startBrokerCluster(b *Broker, db *sql.DB, node clusterbus.Node) (*brokerClu
 	c.unsubscribe = node.Subscribe(brokerStopTopic, c.receiveStop)
 	c.unsubscribeReport = node.Subscribe(brokerReportTopic, c.receiveReport)
 	c.unsubscribeRetire = node.Subscribe(brokerRetireTopic, c.receiveRetired)
-	c.unsubscribeOwnership = node.Subscribe(brokerOwnershipTopic, func([]byte) {
+	wake := func() {
 		select {
 		case c.kick <- struct{}{}:
 		default:
 		}
-	})
+	}
+	c.unsubscribeOwnership = node.Subscribe(brokerOwnershipTopic, func([]byte) { wake() })
+	if b.deps.Plays != nil {
+		b.deps.Plays.OnLoss(wake)
+	}
 	go c.heartbeat()
 	return c, nil
 }
@@ -99,6 +103,13 @@ func (c *brokerCluster) heartbeat() {
 		case <-c.stop:
 			return
 		case <-ticker.C:
+			if s := c.broker.deps.Plays; s != nil {
+				op, cancel := context.WithTimeout(context.Background(), time.Second)
+				if err := s.Sweep(op); err != nil && c.broker.deps.OnEventError != nil {
+					c.broker.deps.OnEventError(err)
+				}
+				cancel()
+			}
 		case <-c.kick:
 		}
 		{
@@ -159,9 +170,7 @@ func (c *brokerCluster) reconcileExternal(ctx context.Context, s *brokerSession)
 	}
 	retireEncoder := true
 	localExecution := false
-	if runtime, ok := b.deps.DistributedHLS.(interface {
-		OwnsPlexExecution(id, playID string) bool
-	}); ok {
+	if runtime, ok := b.deps.DistributedHLS.(PlexExecutionOwner); ok {
 		localExecution = runtime.OwnsPlexExecution(s.public.ID, s.playID)
 		retireEncoder = localExecution || (b.canFallbackLocally() && !ownsDistributed(b.deps.DistributedHLS, s.public.ID))
 	}
@@ -169,6 +178,13 @@ func (c *brokerCluster) reconcileExternal(ctx context.Context, s *brokerSession)
 	var err error
 	if ps, exists := b.deps.Playback.Session(s.playID); exists && ps != nil && ps.Liveness != core.SessionLivenessStopped {
 		owned, err = c.store.touchExternal(ctx, s.public.ID, b.deps.Now())
+		// A full server may have declined offload or taken the conversion
+		// back. Only its own encoder can vouch for that exact input.
+		if err == nil && !owned && !localExecution && b.canFallbackLocally() {
+			if local, ok := b.deps.Transcoder.(PlexExecutionOwner); ok {
+				localExecution = local.OwnsPlexExecution(s.public.ID, s.playID)
+			}
+		}
 		// Another frontend can publish a decision under the same public ID.
 		// Keep the preparation feeding this frontend's live execution.
 		if err == nil && localExecution {
@@ -210,6 +226,7 @@ func (c *brokerCluster) ownershipChanged(ctx context.Context) {
 func (c *brokerCluster) reconcile() {
 	ctx, cancel := context.WithTimeout(perftrace.WithOrigin(context.Background(), brokerHeartbeatOrigin), 5*time.Second)
 	defer cancel()
+	c.broker.detachLostFilms(ctx)
 	rows, err := c.store.db.QueryContext(ctx, `SELECT id FROM plex_sessions WHERE node_id=? AND active IN (0,3) AND broker_managed=1`, c.store.node)
 	if err != nil {
 		if c.broker.deps.OnEventError != nil {
@@ -290,6 +307,11 @@ func (c *brokerCluster) receiveRetired(data []byte) {
 	}
 	c.broker.mu.Lock()
 	defer c.broker.mu.Unlock()
+	// A server hears its own announcements. Its record of a play it retired
+	// says more than the announcement does and stays.
+	if _, ours := c.broker.retired[r.ID]; ours {
+		return
+	}
 	if len(c.broker.retired) >= 4096 {
 		for key := range c.broker.retired {
 			delete(c.broker.retired, key)
@@ -300,7 +322,7 @@ func (c *brokerCluster) receiveRetired(data []byte) {
 }
 
 func (c *brokerCluster) forwardReport(ctx context.Context, a frontend.SessionAccess, id string, timeline frontend.Timeline) error {
-	if ctx.Value(forwardedBrokerControl{}) != nil {
+	if ctx.Value(forwardedBrokerControl{}) != nil || !frontend.IsByViewer(ctx) {
 		return nil
 	}
 	v, err := c.broker.viewer(ctx, a.Viewer)
@@ -325,6 +347,11 @@ func (c *brokerCluster) forwardReport(ctx context.Context, a frontend.SessionAcc
 		if a.Item != 0 && a.Item != r.session.Item {
 			return nil
 		}
+		// Forwarding is asynchronous. Check the owner's last accepted sequence
+		// here too, before acknowledging the report to the player.
+		if r.session.Protocol == "silo" && r.session.Channel != "" && timeline.Sequence != 0 && r.sequence >= fmt.Sprintf("%020d", timeline.Sequence) {
+			return frontend.ErrStaleLiveReport
+		}
 		payload, err := json.Marshal(remoteReport{Node: r.node, ID: id, ActorID: v.ID, DeviceID: a.Device.ID, Protocol: a.Protocol, Owner: owner, Timeline: timeline, Item: a.Item})
 		if err != nil {
 			return err
@@ -348,7 +375,8 @@ func (c *brokerCluster) receiveReport(payload []byte) {
 	if err != nil || actor == nil {
 		return
 	}
-	err = c.broker.Report(context.WithValue(ctx, forwardedBrokerControl{}, true), frontend.SessionAccess{Viewer: actor, Protocol: msg.Protocol, Device: core.Device{ID: msg.DeviceID}, Owner: msg.Owner, Item: msg.Item}, msg.ID, msg.Timeline)
+	// Only a viewer's control is sent on between servers.
+	err = c.broker.Report(context.WithValue(frontend.ByViewer(ctx), forwardedBrokerControl{}, true), frontend.SessionAccess{Viewer: actor, Protocol: msg.Protocol, Device: core.Device{ID: msg.DeviceID}, Owner: msg.Owner, Item: msg.Item}, msg.ID, msg.Timeline)
 	if err != nil && c.broker.deps.OnEventError != nil {
 		c.broker.deps.OnEventError(err)
 	}
@@ -381,7 +409,7 @@ func (c *brokerCluster) receiveStop(payload []byte) {
 	if err != nil || actor == nil {
 		return
 	}
-	if err := c.broker.Stop(context.WithValue(ctx, forwardedBrokerControl{}, true), frontend.SessionAccess{Viewer: actor, Protocol: msg.Protocol, Device: core.Device{ID: msg.DeviceID}, Owner: msg.Owner, Item: msg.Item, DecisionStop: msg.DecisionStop}, msg.ID); err != nil && c.broker.deps.OnEventError != nil {
+	if err := c.broker.Stop(context.WithValue(frontend.ByViewer(ctx), forwardedBrokerControl{}, true), frontend.SessionAccess{Viewer: actor, Protocol: msg.Protocol, Device: core.Device{ID: msg.DeviceID}, Owner: msg.Owner, Item: msg.Item, DecisionStop: msg.DecisionStop}, msg.ID); err != nil && c.broker.deps.OnEventError != nil {
 		c.broker.deps.OnEventError(err)
 	}
 }

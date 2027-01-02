@@ -30,26 +30,6 @@ import (
 // So whoever asks who wants a row asks its title (titleSQL). What is asked of the row
 // itself is its copy, its job, its loss and its episode. Whether a title ever had a copy
 // is asked of all its rows (titleHeldSQL), for an end takes all of them.
-//
-// The columns are there, and count as there, before a server listens. The index, which the
-// end of a first row takes the others along by, is built after that, and nobody writes a
-// further version before it is there (setVersions).
-const (
-	versionStep      = 57
-	versionIndexStep = 59
-)
-
-// VersionStep is the version of Keep's schema a server has to know before a title gets a
-// further version: an older one that leads would take each of its rows for a title.
-const VersionStep = seasonUnaskedStep
-
-func init() {
-	store.Register("keep", versionStep, `
-ALTER TABLE keep_titles ADD COLUMN version_of INTEGER REFERENCES keep_titles(id) ON DELETE CASCADE;
-ALTER TABLE keep_titles ADD COLUMN has_version INTEGER NOT NULL DEFAULT 1;
-ALTER TABLE keep_titles ADD COLUMN versions_set INTEGER NOT NULL DEFAULT 0;`)
-	store.Register("keep", versionIndexStep, `CREATE INDEX keep_titles_version ON keep_titles(version_of) WHERE version_of IS NOT NULL;`)
-}
 
 // Version is one version a title is kept in.
 type Version struct {
@@ -115,7 +95,7 @@ const rowOrder = ` ORDER BY CASE WHEN version_of IS NOT NULL THEN 2 WHEN scope='
 
 // allRows are the first rows of titles with those of their further versions.
 func (s *Store) allRows(ctx context.Context, titles []int64) ([]int64, error) {
-	if ok, err := s.applied(ctx, "keep", versionIndexStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return titles, err
 	}
 	out := slices.Clone(titles)
@@ -249,7 +229,7 @@ func (s *Store) setVersions(ctx context.Context, titles []int64, want []Version)
 	if len(want) == 0 || len(titles) == 0 {
 		return out, errors.New("keep: a title is kept in one version at least")
 	}
-	if ok, err := s.applied(ctx, "keep", versionIndexStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return out, cmp.Or(err, ErrPending)
 	}
 	type row struct {
@@ -653,7 +633,7 @@ func (s *Store) setShowVersions(ctx context.Context, p Principal, sh showRow, wa
 	if err != nil {
 		return err
 	}
-	if err := s.startOver(ctx, sh.key, at, true); err != nil {
+	if err := s.startOver(ctx, sh.key, at, true, nil); err != nil {
 		return err
 	}
 	return s.showChanged(ctx, sh.id)

@@ -24,11 +24,17 @@ metadata:
   {{- end }}
 spec:
   type: {{ .Values.service.type }}
+  {{- with .Values.service.externalTrafficPolicy }}
+  externalTrafficPolicy: {{ . }}
+  {{- end }}
   selector:
     {{- include "ether.selector" . | nindent 4 }}
     ether.plex/public: "true"
   ports:
     - {name: public, port: {{ .Values.service.port }}, targetPort: public}
+    {{- with .Values.service.extraPorts }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
 
 {{- if or (gt (int .Values.pools.server.replicas) 0) (gt (int .Values.pools.delivery.replicas) 0) }}
 ---

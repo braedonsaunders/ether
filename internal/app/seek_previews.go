@@ -5,15 +5,26 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
-func (a *App) waitForPreviewCapacity(ctx context.Context) (context.Context, func(), error) {
+// waitForPreviewCapacity waits until previews may read and decode. The one picture
+// somebody points at only waits for a play that is starting: it takes no place among
+// the conversions, which a film can keep for hours.
+func (a *App) waitForPreviewCapacity(ctx context.Context, pointed bool) (context.Context, func(), error) {
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		if !a.playback.PreviewPlaybackBusy() {
-			job, release, err := a.transcoder.AcquireTranscodeSlot(ctx, transcode.SlotBackground)
-			if err != nil {
-				return nil, nil, err
+			job, release := ctx, func() {}
+			if !pointed {
+				var err error
+				if job, release, err = a.transcoder.AcquireTranscodeSlot(ctx, transcode.SlotBackground); err != nil {
+					return nil, nil, err
+				}
 			}
 			if !a.playback.PreviewPlaybackBusy() {
 				job, cancel := context.WithCancel(job)
@@ -43,6 +54,58 @@ func (a *App) waitForPreviewCapacity(ctx context.Context) (context.Context, func
 		}
 	}
 }
+
+// previewsAhead has the worker for previews nobody has asked for make them from
+// what playback has brought here, while nothing else needs the processor.
+func (a *App) previewsAhead(c config.Config) transcode.PreviewAhead {
+	return transcode.PreviewAhead{
+		Spacing: a.previewSpacing(c),
+		MayWork: func(video *core.StreamInfo) bool {
+			return !a.playback.PreviewAheadPlaybackBusy() && a.transcoder.MayPreviewAhead(video)
+		},
+		MaySave:       func() bool { return a.cache == nil || a.cache.WithinLocalBudget() },
+		WatchPlayback: a.playback.WatchPreviewAhead,
+		HeldParts:     func(input string) int { return a.playback.HeldParts(input) },
+		Held:          func(input string) (func(time.Duration) bool, bool) { return a.playback.HeldPreviews(input) },
+		HeldInput: func(ctx context.Context, input string, at time.Duration) (string, func(), error) {
+			return a.playback.HeldPreviewInput(ctx, input, at)
+		},
+	}
+}
+
+// Below this size even a few full sheets would compete for the whole share.
+const minPreviewDiskBytes = 1 << 20
+
+func seekPreviewCacheBudgets(cache config.Cache, settings config.Transcode) (media, previews int64, spacing time.Duration) {
+	limit, legacy := cache.BudgetBytes, int64(transcode.DefaultPreviewDiskBytes)
+	if !settings.SeekPreviews || !settings.SeekPreviewsAhead {
+		return limit, legacy, 0
+	}
+	if cache.Storage == "shared" || limit <= 0 {
+		return limit, legacy, previewsAheadEvery
+	}
+	share := min(legacy, limit/50)
+	if share < minPreviewDiskBytes {
+		return limit, legacy, 0
+	}
+	return limit - share, share, previewsAheadEvery
+}
+
+func newSeekPreviewDisk(dataDir string, c config.Config) *transcode.PreviewDisk {
+	_, capacity, _ := seekPreviewCacheBudgets(c.Cache, c.Transcode)
+	return transcode.NewPreviewDisk(filepath.Join(dataDir, "seek-previews-v1"), capacity, 0)
+}
+
+func (a *App) previewSpacing(c config.Config) time.Duration {
+	if a.previewDisk == nil {
+		return 0
+	}
+	_, _, spacing := seekPreviewCacheBudgets(c.Cache, c.Transcode)
+	return spacing
+}
+
+// Use the same grid for ahead work and requested frames.
+const previewsAheadEvery = core.TrickplayDefaultInterval
 
 func (a *App) previewInput(ctx context.Context, input string) (string, func(), error) {
 	// The spike source offers an owned local file, not a remote range URL.

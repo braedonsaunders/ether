@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -56,6 +58,21 @@ func (w raceWorld) start(do func(ctx context.Context) error) chan error {
 		check(w.t, w.db.QueryRowContext(w.ctx, waits).Scan(&waiting))
 	}
 	return done
+}
+
+// circle has other, whom one that was started waits for, wait for that one in turn, and
+// then commits it. PostgreSQL ends whichever of the two finds the circle first: where
+// that is other it has written nothing, and the one started goes on.
+func (w raceWorld) circle(other *sql.Tx, wait func() error) {
+	w.t.Helper()
+	err := wait()
+	var ended *pgconn.PgError
+	if errors.As(err, &ended) && ended.Code == "40P01" {
+		check(w.t, other.Rollback())
+		return
+	}
+	check(w.t, err)
+	check(w.t, other.Commit())
 }
 
 func (w raceWorld) lead(node string, epoch int64) {
@@ -308,7 +325,7 @@ var seasonTables = map[string]struct{ untouched, first, last string }{
 func seasonWriters() []seasonWriter {
 	source := func(w *showWorld, ctx context.Context) error { return w.s.askSources(ctx, testEpoch, true) }
 	edit := func(w *showWorld, ctx context.Context) error {
-		return w.s.tx(ctx, func(tx *sql.Tx) error { return w.s.WithTx(tx).startOver(ctx, w.show.TitleKey, testEpoch, true) })
+		return w.s.tx(ctx, func(tx *sql.Tx) error { return w.s.WithTx(tx).startOver(ctx, w.show.TitleKey, testEpoch, true, nil) })
 	}
 	daily := func(prune func(*Store, context.Context, time.Time) error) func(*showWorld, context.Context) error {
 		return func(w *showWorld, ctx context.Context) error {
@@ -343,6 +360,15 @@ func seasonWriters() []seasonWriter {
 		{"the daily walk", searches, func(w *showWorld) { w.exec(`DELETE FROM keep_season_candidates`) }, daily((*Store).pruneSeasons)},
 		{"a new source", seasons, func(w *showWorld) { w.exec(`UPDATE keep_seasons SET waits=?`, SeasonWaitsNoSource) }, source},
 		{"an edit", seasons, nil, edit},
+		{"an edit of season two", seasons, nil, func(w *showWorld, ctx context.Context) error {
+			return w.s.tx(ctx, func(tx *sql.Tx) error {
+				st := w.s.WithTx(tx)
+				if err := st.startOver(ctx, w.show.TitleKey, testEpoch, false, func(n int) bool { return n == 2 }); err != nil {
+					return err
+				}
+				return st.showChanged(ctx, w.show.ID)
+			})
+		}},
 		{"a profile whose titles get another", episodes, nil, func(w *showWorld, ctx context.Context) error {
 			return w.s.MoveProfiles(ctx, []ProfileMove{{From: w.read().profile, To: "Other"}})
 		}},

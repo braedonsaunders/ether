@@ -2,6 +2,7 @@ package catalog_test
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -63,7 +64,12 @@ func TestMediaBrowserRatingFacetsMatchLiveLabelGrants(t *testing.T) {
 		t.Helper()
 		request, stats := store.WithQueryStats(ctx)
 		got, err := c.MediaBrowserFacetFilter(request, filter, "contentRating")
-		if err != nil || !reflect.DeepEqual(got, want) {
+		ordered := slices.Clone(got)
+		if store.DialectOf(db) == store.Postgres {
+			// Ratings of one age come in the order of the database's own collation.
+			slices.SortFunc(ordered, func(a, b core.FacetValue) int { return strings.Compare(a.Key, b.Key) })
+		}
+		if err != nil || !reflect.DeepEqual(ordered, want) {
 			t.Fatalf("rating facets = %v, %v, want %v", got, err, want)
 		}
 		generic, err := c.FacetFilter(ctx, filter, "contentRating")

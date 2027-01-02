@@ -150,6 +150,17 @@ func (ts *Taste) watchesLanguage(lang string) bool {
 	return lang == top
 }
 
+// wantsAddition reports whether the viewer could plausibly want a new title.
+func (ts *Taste) wantsAddition(t *core.Title) bool {
+	switch {
+	case t.Key.Kind() == core.KindLocal:
+		return true
+	case !ts.watchesLanguage(t.Language):
+		return false
+	}
+	return t.Type != core.TypeMovie && t.Type != core.TypeShow || float64(t.VoteCount) >= priorVotes(t.Type)/10
+}
+
 // curateFeed trims a catalogue feed row (Recently Added) to titles the
 // viewer could plausibly want: trusted ratings and languages they watch.
 // The row keeps its order; a feed with almost nothing left is hidden.
@@ -159,20 +170,9 @@ func curateFeed(row core.HomeRow, ts *Taste) core.HomeRow {
 	}
 	kept := row.Items[:0:0]
 	for i := range row.Items {
-		t := &row.Items[i]
-		if t.Key.Kind() == core.KindLocal {
-			kept = append(kept, *t)
-			continue
+		if ts.wantsAddition(&row.Items[i]) {
+			kept = append(kept, row.Items[i])
 		}
-		if !ts.watchesLanguage(t.Language) {
-			continue
-		}
-		if t.Type == core.TypeMovie || t.Type == core.TypeShow {
-			if float64(t.VoteCount) < priorVotes(t.Type)/10 {
-				continue
-			}
-		}
-		kept = append(kept, *t)
 	}
 	if len(kept) < recentlyAddedMinItems {
 		row.Hidden = true

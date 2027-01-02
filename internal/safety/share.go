@@ -34,6 +34,7 @@ type compiledFilter struct {
 	allowRatings, denyRatings []string
 	maxRating, minRating      string
 	allowLabels, denyLabels   []string
+	leavesOut                 sharefilter.RatingList // denyRatings
 }
 
 type compiledShare struct {
@@ -148,6 +149,7 @@ func compileFilter(spec string) compiledFilter {
 			}
 		}
 	}
+	out.leavesOut = sharefilter.NewRatingList(out.denyRatings)
 	return out
 }
 
@@ -206,13 +208,10 @@ func ratingCompiledPasses(rating, enf string, f compiledFilter) bool {
 			return false
 		}
 	}
-	if len(f.allowRatings) > 0 && !ratingClausePasses(rating, enf, shareClause{values: f.allowRatings}) {
+	if len(f.allowRatings) > 0 && !sharefilter.RatingsIn(rating, enf, f.allowRatings) {
 		return false
 	}
-	if len(f.denyRatings) > 0 && !ratingClausePasses(rating, enf, shareClause{negate: true, values: f.denyRatings}) {
-		return false
-	}
-	return true
+	return len(f.denyRatings) == 0 || !f.leavesOut.LeavesOut(rating, enf)
 }
 
 func (s *Service) labelCompiledPasses(ctx context.Context, t *core.Title, f compiledFilter) bool {
@@ -356,66 +355,18 @@ func (s *Service) taggedLabelPasses(ctx context.Context, t *core.Title, f compil
 }
 
 func ratingClausePasses(rating, enf string, c shareClause) bool {
-	if c.lte || c.gte {
-		if len(c.values) == 0 {
-			return true
-		}
-		limit := contentrating.EnforceLevelOf(c.values[0])
-		have := contentrating.EnforceLevelOf(enf)
-		if have == contentrating.Unrated {
-			have = contentrating.EnforceLevelOf(rating)
-		}
-		if limit == contentrating.Unrated || have == contentrating.Unrated {
-			return false
-		}
-		if c.lte {
-			return have <= limit
-		}
-		return have >= limit
+	limit := contentrating.EnforceLevelOf(c.values[0])
+	have := contentrating.EnforceLevelOf(enf)
+	if have == contentrating.Unrated {
+		have = contentrating.EnforceLevelOf(rating)
 	}
-	match := ratingValueMatch(rating, enf, c.values)
-	if c.negate {
-		return !match
+	if limit == contentrating.Unrated || have == contentrating.Unrated {
+		return false
 	}
-	return match
-}
-
-func ratingValueMatch(rating, enf string, values []string) bool {
-	have := strings.TrimSpace(rating)
-	haveLevel := contentrating.EnforceLevelOf(enf)
-	if haveLevel == contentrating.Unrated {
-		haveLevel = contentrating.EnforceLevelOf(have)
+	if c.lte {
+		return have <= limit
 	}
-	nonUSOrUnratedDisplay := have == "" || contentrating.IsNotRated(have) || contentrating.Parse(have).Country != "US"
-	for _, want := range values {
-		w := strings.TrimSpace(want)
-		if isNoneRating(w) {
-			if enf == "" && haveLevel == contentrating.Unrated && (have == "" || contentrating.IsNotRated(have)) {
-				return true
-			}
-			continue
-		}
-		if strings.EqualFold(have, w) {
-			return true
-		}
-		if nonUSOrUnratedDisplay && contentrating.Parse(w).Country == "US" {
-			wantLevel := contentrating.EnforceLevelOf(w)
-			if wantLevel == contentrating.Unrated {
-				continue
-			}
-			if haveLevel == wantLevel {
-				return true
-			}
-			if strings.EqualFold(w, "TV-MA") && haveLevel == contentrating.Adult {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func isNoneRating(v string) bool {
-	return strings.EqualFold(v, "None") || strings.EqualFold(v, "NR")
+	return have >= limit
 }
 
 func labelClausePasses(t *core.Title, c shareClause) bool {

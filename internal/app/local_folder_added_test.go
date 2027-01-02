@@ -16,11 +16,61 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/localmedia"
 	"github.com/braedonsaunders/ether/internal/plextv"
 )
+
+// startsAsShown checks that a film of a folder starts for whom its library shows it, also
+// while its genre is not known and its details cannot be had.
+func startsAsShown(t *testing.T, a *App, lib core.LibraryID, key core.RatingKey) {
+	t.Helper()
+	ctx := t.Context()
+	film, err := a.catalog.CachedTitle(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.catalog.SetTMDB(searchDown{})
+	defer a.catalog.SetTMDB(localClientsTMDB{})
+	if err := a.catalog.SetLibraryPolicies(ctx, catalog.LibraryPolicies{MovieRules: []core.LibraryExclusion{hideGenre("movie", "Horror")}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, genre string
+		detail      int
+		starts      bool // for the owner and one who has only some libraries
+	}{{"without details", "", 0, true}, {"hidden", "Horror", 1, false}, {"with details", "Drama", 1, true}} {
+		x := *film
+		if x.Genres = nil; tc.genre != "" {
+			x.Genres = []string{tc.genre}
+		}
+		if err := a.catalog.UpsertDetailedTitle(ctx, x); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.db.ExecContext(ctx, `UPDATE catalog_titles SET detail=? WHERE key=?`, tc.detail, key); err != nil {
+			t.Fatal(err)
+		}
+		for _, viewer := range []*core.User{{ID: 1, IsOwner: true}, {ID: 7, AllowedLibraries: []core.LibraryID{lib}}, {ID: 8, MaxContentRating: "PG"}} {
+			shown, err := a.viewerLocalMovies(ctx, viewer, []core.RatingKey{key})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, inLibrary := shown[key]
+			err = a.startAllowed(ctx, viewer, &x)
+			if inLibrary && err != nil || viewer.MaxContentRating == "" && (inLibrary != tc.starts || (err == nil) != tc.starts) {
+				t.Errorf("%s, viewer %d: shown %t, start %v", tc.name, viewer.ID, inLibrary, err)
+			}
+		}
+	}
+	if err := a.catalog.SetLibraryPolicies(ctx, catalog.LibraryPolicies{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.catalog.UpsertDetailedTitle(ctx, *film); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // A folder added in the console of a running server shows and plays its files
 // at once: the first one, a second one in the same library, and no longer once
@@ -211,6 +261,7 @@ func TestLocalFolderAddedToRunningServer(t *testing.T) {
 	expect("second folder removed", films[0], true)
 	second = addSecond()
 	expect("second folder back", films[1], true)
+	startsAsShown(t, a, lib.ID, films[0].key)
 
 	// The file moves away and a link takes its place, into a folder the owner
 	// allows for this library.

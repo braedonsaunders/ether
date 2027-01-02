@@ -102,9 +102,10 @@ type spsFacts struct {
 	// refs is max_num_ref_frames (H.264) or the highest temporal layer's
 	// max_dec_pic_buffering (H.265). hasRefs is false when the SPS did not
 	// reach that field.
-	refs       int
-	hasRefs    bool
-	interlaced *bool
+	refs        int
+	hasRefs     bool
+	interlaced  *bool
+	fieldHeight uint64
 }
 
 // avcSPS parses an H.264 sequence parameter set NAL (header byte included).
@@ -272,6 +273,13 @@ func matrixName(code int) string {
 		return "bt2020c"
 	}
 	return ""
+}
+
+// HEVCScan reads a program change's SPS using the same evidence as a probe.
+// An incomplete header cannot establish that a field sequence ended.
+func HEVCScan(nal []byte) (fields, interlaced, known bool) {
+	f, err := hevcSPS(nal)
+	return f.fieldHeight > 0, f.interlaced != nil && *f.interlaced, err == nil
 }
 
 // hevcSPS parses an HEVC sequence parameter set NAL (2-byte header
@@ -482,6 +490,7 @@ func parseHEVCSPS(nal []byte, strict bool) (spsFacts, error) {
 		// affirmative field sequence proves interlacing on its own.
 		if fieldSeq {
 			f.interlaced = &fieldSeq
+			f.fieldHeight = height - (crop[2]+crop[3])*subHeight
 		}
 		r.skip(1) // frame_field_info_present_flag
 		if strict {

@@ -80,6 +80,7 @@ func testCopyRangeWritesViews(t *testing.T, copyViews bool) {
 	h.m.deps.Engine = &viewEngine{Engine: h.engine, source: src}
 	ps := h.prepare(owner, movieKey, "views")
 	g := h.m.lookup(ps.ID).current()
+	<-g.indexReady // exclude container header reads from the range counters
 	const off, length = 1000, 5<<20 + 17
 	lent, copied := src.lent.Load(), src.copied.Load()
 	w := &recordWriter{}

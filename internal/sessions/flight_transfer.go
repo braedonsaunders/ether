@@ -193,14 +193,17 @@ func (b *Broker) admitSessionBarrier(ctx context.Context, viewer int64, protocol
 		}
 	}
 	h := b.newSessionBarrier(viewer, protocol, device, playID, sessionID)
-	return b.persistSessionBarrier(ctx, h, false)
+	return b.persistSessionBarrier(ctx, h)
 }
 
 func (b *Broker) newSessionBarrier(viewer int64, protocol, device, playID, sessionID string) capability.Header {
 	return capability.Header{HeaderScope: capability.HeaderScope{Namespace: brokerTransferNamespace, ViewerID: viewer, Surface: protocol, DeviceID: device}, Digest: lazyHash(playID + "\x00" + sessionID), ExpiresMillis: b.deps.Now().Add(2 * time.Hour).UnixMilli()}
 }
 
-func (b *Broker) persistSessionBarrier(ctx context.Context, h capability.Header, replay bool) (*capability.Header, error) {
+// persistSessionBarrier saves the ticket, or extends it when it is there
+// already: from an earlier write whose answer was lost, or from a start that
+// failed after it. Only a ticket of the same viewer, surface and device counts.
+func (b *Broker) persistSessionBarrier(ctx context.Context, h capability.Header) (*capability.Header, error) {
 	now := b.deps.Now()
 	h.ExpiresMillis = now.Add(2 * time.Hour).UnixMilli()
 	tx, err := b.deps.DB.BeginTx(ctx, nil)
@@ -208,30 +211,28 @@ func (b *Broker) persistSessionBarrier(ctx context.Context, h capability.Header,
 		return nil, err
 	}
 	defer tx.Rollback()
-	if replay {
-		held, err := capability.RenewHeaderInTx(ctx, b.deps.DB, tx, h, now.UnixMilli())
-		if err != nil {
-			return nil, err
-		}
-		if held {
-			return &h, tx.Commit()
-		}
-		if err := capability.DropHeadersInTx(ctx, tx, h.HeaderScope, []string{h.Digest}); err != nil {
-			return nil, err
-		}
-	}
-	if err = b.evictIdleTransferTickets(ctx, tx, h.ViewerID, h.Surface); err != nil {
-		return nil, err
-	}
-	if err = capability.AdmitHeadersInTx(ctx, b.deps.DB, tx, []capability.Header{h}, capability.Limits{PerScope: transferViewerCap, PerShard: sessionBarrierLimit}); err != nil {
-		return nil, tagCapacityDomain(err, "transfer")
-	}
-	claimed, err := capability.ClaimHeaderInTx(ctx, b.deps.DB, tx, h, capability.RetirementOwnerClaim, now.UnixMilli())
+	held, err := capability.RenewHeaderInTx(ctx, b.deps.DB, tx, h, now.UnixMilli())
 	if err != nil {
 		return nil, err
 	}
-	if !claimed {
-		return nil, core.ErrNotAvailable
+	if !held {
+		// An expired ticket keeps its row until something replaces it.
+		if err = capability.DropHeadersInTx(ctx, tx, h.HeaderScope, []string{h.Digest}); err != nil {
+			return nil, err
+		}
+		if err = b.evictIdleTransferTickets(ctx, tx, h.ViewerID, h.Surface); err != nil {
+			return nil, err
+		}
+		if err = capability.AdmitHeadersInTx(ctx, b.deps.DB, tx, []capability.Header{h}, capability.Limits{PerScope: transferViewerCap, PerShard: sessionBarrierLimit}); err != nil {
+			return nil, tagCapacityDomain(err, "transfer")
+		}
+		claimed, err := capability.ClaimHeaderInTx(ctx, b.deps.DB, tx, h, capability.RetirementOwnerClaim, now.UnixMilli())
+		if err != nil {
+			return nil, err
+		}
+		if !claimed {
+			return nil, core.ErrNotAvailable
+		}
 	}
 	if beforeTransferCommit != nil {
 		if err = beforeTransferCommit(tx); err != nil {
@@ -239,9 +240,6 @@ func (b *Broker) persistSessionBarrier(ctx context.Context, h capability.Header,
 		}
 	}
 	if err = tx.Commit(); err != nil {
-		if replay {
-			return &h, err
-		}
 		return &h, fmt.Errorf("%w: %w", errTransferCommitUnknown, err)
 	}
 	return &h, nil
@@ -299,7 +297,7 @@ func (b *Broker) applySessionBarrier(ctx context.Context, _ string, job sessionB
 	if job.drop {
 		return dropTransferHeader(ctx, b.deps.DB, job.header)
 	}
-	_, err = b.persistSessionBarrier(ctx, job.header, true)
+	_, err = b.persistSessionBarrier(ctx, job.header)
 	return err
 }
 

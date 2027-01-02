@@ -1094,6 +1094,26 @@ func waitPerfPlexLiveHome(t *testing.T, a *App, scale string, fixture perfharnes
 	}
 }
 
+// waitPerfSearchFile waits, once, until the file of names is whole. A new server fills it
+// behind, and for a large library that takes longer than a step may wait for work to end.
+func waitPerfSearchFile(t *testing.T, a *App, scale string) {
+	t.Helper()
+	began := time.Now()
+	for idle := a.catalog.BackgroundIdle(); idle != nil; idle = a.catalog.BackgroundIdle() {
+		select {
+		case <-idle:
+		case <-t.Context().Done():
+			t.Fatalf("%s: the file of names is not made: %v", scale, t.Context().Err())
+		}
+	}
+	// Asked once and at the end: the file is filled more slowly while somebody searches.
+	ctx, more := core.WithSearchPending(t.Context())
+	if ready, err := a.catalog.StoredSearchReady(ctx); err != nil || !ready || more.Pending() {
+		t.Fatalf("%s: the file of names is not whole: ready %t, more to come %t, %v", scale, ready, more.Pending(), err)
+	}
+	t.Logf("%s: the file of names was whole after %s", scale, time.Since(began).Round(time.Millisecond))
+}
+
 func runPerfScaleWithSeed(t *testing.T, name string, scale perfharness.Scale, quick bool, seed *perfScaleSeed, routeReplay ...perfRouteReplay) []*perfharness.Row {
 	start := time.Now()
 	sweep := len(routeReplay) != 0
@@ -1251,18 +1271,6 @@ func runPerfScaleWithSeed(t *testing.T, name string, scale perfharness.Scale, qu
 		// Plex only exposes the guide to servers with an entitled owner.
 		// Use the matrix's offline Plex account on the serving App only.
 		options.plextvHTTP = &http.Client{Transport: perfMatrixPlexTV{}}
-		cfg, err := config.Open(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		err = cfg.Update(func(c *config.Config) error {
-			c.Plex.Token, c.Plex.Claimed = "fixture-plex-owner", true
-			return nil
-		})
-		cfg.Close()
-		if err != nil {
-			t.Fatal(err)
-		}
 	}
 	a, err = New(ctx, options)
 	if err != nil {
@@ -1270,6 +1278,14 @@ func runPerfScaleWithSeed(t *testing.T, name string, scale perfharness.Scale, qu
 	}
 	defer a.Close()
 	if live {
+		// Through the App: with PostgreSQL the settings are in the database, and
+		// what config.json says about the account is not read.
+		if err := a.cfg.Update(func(c *config.Config) error {
+			c.Plex.Token, c.Plex.Claimed = "fixture-plex-owner", true
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 		if err := a.registrar.RefreshOwner(ctx); err != nil {
 			t.Fatalf("%s: refresh fixture Plex subscription: %v", name, err)
 		}
@@ -1433,6 +1449,7 @@ func runPerfScaleWithSeed(t *testing.T, name string, scale perfharness.Scale, qu
 			}
 		}
 	}
+	waitPerfSearchFile(t, a, name)
 	// A cold Home measures an uncached page with the seeded guide ready.
 	// Start and join the live availability check for each Plex viewer without
 	// requesting a Home screen. General quiescence only drains work already queued.

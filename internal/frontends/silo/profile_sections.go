@@ -41,7 +41,7 @@ func profileSectionInvalid(w http.ResponseWriter, detail string) {
 func (i *instance) profileSections(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	service := i.host.ProfileRowPages

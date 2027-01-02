@@ -21,7 +21,7 @@ import (
 func TestViewerCalendarWindowQueryShape(t *testing.T) {
 	db := store.OpenTest(t)
 	ctx := t.Context()
-	const series = `WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<25000) `
+	const series = `each of 25000 series: `
 	for _, q := range []struct {
 		query string
 		args  []any
@@ -51,8 +51,19 @@ func TestViewerCalendarWindowQueryShape(t *testing.T) {
 		{`ANALYZE catalog_order_episodes`, nil}, {`ANALYZE catalog_order_seasons`, nil},
 		{`ANALYZE catalog_titles`, nil}, {`ANALYZE catalog_home_release`, nil},
 	} {
-		if _, err := db.ExecContext(ctx, q.query, q.args...); err != nil {
-			t.Fatal(err)
+		rest, many := strings.CutPrefix(q.query, series)
+		if !many {
+			if _, err := db.ExecContext(ctx, q.query, q.args...); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		// In parts, as Ether writes titles: PostgreSQL holds locks for each until it commits.
+		for first := 1; first <= 25000; first += 1000 {
+			part := fmt.Sprintf(`WITH RECURSIVE seq(n) AS (SELECT %d UNION ALL SELECT n+1 FROM seq WHERE n<%d) `, first, first+999)
+			if _, err := db.ExecContext(ctx, part+rest, q.args...); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	cat, err := catalog.New(db, nil, config.Catalog{}, nil)

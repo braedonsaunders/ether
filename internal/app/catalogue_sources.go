@@ -195,6 +195,11 @@ func (c *librariesConsole) handleCatalogueSources(w http.ResponseWriter, r *http
 					}
 				}
 				for _, kind := range e.Contributes.MediaKinds {
+					// A kind that only gives its plugin a cache is no catalogue.
+					if !kind.HasLibrary() && len(kind.SearchCategories) == 0 &&
+						!slices.ContainsFunc(e.Contributes.Integrations, func(s plugins.ContentIntegration) bool { return slices.Contains(s.MediaKinds, kind.Key) }) {
+						continue
+					}
 					label := c.catalogueLabel(r.Context(), rec.ID, kind.Label, rec.Name)
 					src := catalogueSource{ID: "plugin:" + rec.ID + ":" + kind.Key, Name: c.catalogueLabel(r.Context(), rec.ID, kind.Label, rec.Name), Owner: rec.Name, Group: "plugin", PluginID: rec.ID, KindKey: kind.Key, KindLabel: label, SearchCategories: kind.SearchCategories, MediaTypes: []string{kind.Key}, Enabled: rec.Enabled, Health: "unknown", Libraries: []catalogueLibrary{}}
 					if kind.Library.Name != "" {

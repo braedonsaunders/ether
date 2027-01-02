@@ -137,50 +137,7 @@ func (h *Handler) handleVelaWordmark(w http.ResponseWriter, r *http.Request) {
 			upload = u.UploadVelaWordmark
 		}
 	}
-	if upload == nil {
-		writeError(w, http.StatusServiceUnavailable, "unavailable", "wordmark storage unavailable")
-		return
-	}
-	// Bound total upload envelope (512 KB image + multipart framing).
-	r.Body = http.MaxBytesReader(w, r.Body, (512<<10)+(64<<10))
-	ct, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if ct == "multipart/form-data" {
-		mr, err := r.MultipartReader()
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "bad_upload", "send the wordmark as a multipart file field")
-			return
-		}
-		for {
-			part, err := mr.NextPart()
-			if err != nil {
-				var maxErr *http.MaxBytesError
-				if errors.As(err, &maxErr) {
-					writeError(w, http.StatusRequestEntityTooLarge, "too_large", "wordmark must be 512 KB or smaller")
-					return
-				}
-				writeError(w, http.StatusBadRequest, "bad_upload", "the upload has no file field")
-				return
-			}
-			if part.FormName() != "file" {
-				_ = part.Close()
-				continue
-			}
-			wm, err := upload(r.Context(), part)
-			_ = part.Close()
-			if err != nil {
-				h.writeVelaWordmarkError(w, err)
-				return
-			}
-			writeJSON(w, http.StatusOK, wm)
-			return
-		}
-	}
-	wm, err := upload(r.Context(), r.Body)
-	if err != nil {
-		h.writeVelaWordmarkError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, wm)
+	uploadVelaImage(w, r, "wordmark", upload, h.writeVelaWordmarkError)
 }
 
 func (h *Handler) writeVelaWordmarkError(w http.ResponseWriter, err error) {
@@ -208,50 +165,7 @@ func (h *Handler) handleVelaIcon(w http.ResponseWriter, r *http.Request) {
 			upload = u.UploadVelaIcon
 		}
 	}
-	if upload == nil {
-		writeError(w, http.StatusServiceUnavailable, "unavailable", "app icon storage unavailable")
-		return
-	}
-	// Bound total upload envelope (512 KB image + multipart framing).
-	r.Body = http.MaxBytesReader(w, r.Body, (512<<10)+(64<<10))
-	ct, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if ct == "multipart/form-data" {
-		mr, err := r.MultipartReader()
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "bad_upload", "send the app icon as a multipart file field")
-			return
-		}
-		for {
-			part, err := mr.NextPart()
-			if err != nil {
-				var maxErr *http.MaxBytesError
-				if errors.As(err, &maxErr) {
-					writeError(w, http.StatusRequestEntityTooLarge, "too_large", "app icon must be 512 KB or smaller")
-					return
-				}
-				writeError(w, http.StatusBadRequest, "bad_upload", "the upload has no file field")
-				return
-			}
-			if part.FormName() != "file" {
-				_ = part.Close()
-				continue
-			}
-			icon, err := upload(r.Context(), part)
-			_ = part.Close()
-			if err != nil {
-				h.writeVelaIconError(w, err)
-				return
-			}
-			writeJSON(w, http.StatusOK, icon)
-			return
-		}
-	}
-	icon, err := upload(r.Context(), r.Body)
-	if err != nil {
-		h.writeVelaIconError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, icon)
+	uploadVelaImage(w, r, "app icon", upload, h.writeVelaIconError)
 }
 
 func (h *Handler) writeVelaIconError(w http.ResponseWriter, err error) {
@@ -266,4 +180,46 @@ func (h *Handler) writeVelaIconError(w http.ResponseWriter, err error) {
 		h.log.Warn("vela app icon upload", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal", "the app icon upload failed")
 	}
+}
+
+func uploadVelaImage[T any](w http.ResponseWriter, r *http.Request, label string,
+	upload func(context.Context, io.Reader) (T, error), writeUploadError func(http.ResponseWriter, error)) {
+	if upload == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", label+" storage unavailable")
+		return
+	}
+	// Allow 64 KB of multipart framing in addition to the 512 KB image.
+	r.Body = http.MaxBytesReader(w, r.Body, (512<<10)+(64<<10))
+	var image io.Reader = r.Body
+	if ct, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); ct == "multipart/form-data" {
+		mr, err := r.MultipartReader()
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "bad_upload", "send the "+label+" as a multipart file field")
+			return
+		}
+		for {
+			part, err := mr.NextPart()
+			if err != nil {
+				var maxErr *http.MaxBytesError
+				if errors.As(err, &maxErr) {
+					writeUploadError(w, err)
+				} else {
+					writeError(w, http.StatusBadRequest, "bad_upload", "the upload has no file field")
+				}
+				return
+			}
+			if part.FormName() == "file" {
+				defer part.Close()
+				image = part
+				break
+			}
+			_ = part.Close()
+		}
+	}
+	out, err := upload(r.Context(), image)
+	if err != nil {
+		writeUploadError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
 }

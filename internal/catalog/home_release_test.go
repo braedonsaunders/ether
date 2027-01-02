@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -400,6 +401,7 @@ func TestLegacyHomeReleaseRefreshClassifiesTVAndTheatricalMovies(t *testing.T) {
 func TestReleaseDatesAreReadOutsideDigitalMode(t *testing.T) {
 	ctx := t.Context()
 	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	started := now
 	cinema := `"release_date":"2026-12-15","release_dates":{"results":[{"iso_3166_1":"US","release_dates":[{"type":3,"release_date":"2026-12-15T00:00:00Z"}]}]}`
 	client := &releaseClient{details: map[int64]*tmdb.MovieDetails{
 		1: releaseDetail(t, `{"id":1,"title":"Cinema",`+cinema+`}`),
@@ -419,7 +421,7 @@ func TestReleaseDatesAreReadOutsideDigitalMode(t *testing.T) {
 	read := func(id int64) *core.Title {
 		t.Helper()
 		title, err := c.ReadReleaseDates(ctx, core.MovieKey(id))
-		if err != nil {
+		if err != nil && (id != 3 || title == nil || !errors.Is(err, ErrReleaseDatesUnanswered)) {
 			t.Fatal(err)
 		}
 		return title
@@ -440,6 +442,13 @@ func TestReleaseDatesAreReadOutsideDigitalMode(t *testing.T) {
 		t.Fatalf("asked %d times more on the same day", client.calls-asked)
 	}
 
+	now = now.Add(ReleaseDatesRetry)
+	read(1)
+	read(3)
+	if client.calls != asked+1 {
+		t.Fatalf("asked %d times after %s, want only the one without an answer again", client.calls-asked, ReleaseDatesRetry)
+	}
+
 	// What a Play reads. The film was never opened before.
 	if got, err := c.Get(ctx, core.MovieKey(2)); err != nil || !got.HomeReleaseChecked || !got.TheatricalReleaseKnown {
 		t.Fatalf("title at Play: %+v, %v", got, err)
@@ -456,5 +465,199 @@ func TestReleaseDatesAreReadOutsideDigitalMode(t *testing.T) {
 	}
 	if got, err := c.CachedTitle(ctx, core.MovieKey(1)); err != nil || got.HomeVideoReleased.IsZero() {
 		t.Fatalf("new home date not stored: %+v, %v", got, err)
+	}
+
+	// After a start each film is asked once more on the same day.
+	asked = client.calls
+	read(1)
+	if client.calls != asked {
+		t.Fatal("asked again on the same day")
+	}
+	now = now.Add(time.Hour)
+	c.startedAt = now.Unix()
+	c.datesAsked.Clear()
+	for range 3 {
+		read(1)
+	}
+	if client.calls != asked+1 || !now.After(started) {
+		t.Fatalf("asked %d times after a start, want once", client.calls-asked)
+	}
+}
+
+// The day on which a film was first seen at a watch provider stays, also when the
+// provider is gone. The same answer writes nothing.
+func TestWatchProviderDayIsKept(t *testing.T) {
+	ctx, db := t.Context(), store.OpenTest(t)
+	film := core.Title{Key: core.MovieKey(1)}
+	save := func(listed bool, now int64) {
+		t.Helper()
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dates := &tmdb.ReleaseDates{Listed: listed}
+		if err := json.Unmarshal([]byte(`{"results":[{"iso_3166_1":"US","release_dates":[{"type":3,"release_date":"2026-11-11T00:00:00Z"}]}]}`), dates); err != nil {
+			t.Fatal(err)
+		}
+		if err := saveHomeReleases(ctx, tx, film, dates, now); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func() (rows int, listed int64) {
+		t.Helper()
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(MAX(CASE WHEN kind=7 THEN released_ts END),0) FROM catalog_home_release_dates`).Scan(&rows, &listed); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	save(false, 1000)
+	if rows, listed := read(); rows != 1 || listed != 0 {
+		t.Fatalf("%d rows, listed %d before any provider", rows, listed)
+	}
+	save(true, 2000)
+	if rows, listed := read(); rows != 2 || listed != 2000 {
+		t.Fatalf("%d rows, listed %d, want 2 and 2000", rows, listed)
+	}
+	if store.DialectOf(db) == store.SQLite {
+		for _, event := range []string{"INSERT", "DELETE"} {
+			if _, err := db.ExecContext(ctx, `CREATE TRIGGER no_`+event+` BEFORE `+event+` ON catalog_home_release_dates BEGIN SELECT RAISE(ABORT,'written again'); END`); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	save(true, 3000)
+	save(false, 4000)
+	if rows, listed := read(); rows != 2 || listed != 2000 {
+		t.Fatalf("%d rows, listed %d, want the same 2 and 2000", rows, listed)
+	}
+}
+
+// Films known by one name from the same year or one beside it are told to each other.
+func TestFilmNamesakes(t *testing.T) {
+	c, err := New(store.OpenTest(t), nil, config.Catalog{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	add := func(id int64, title string, year int, popularity float64) core.Title {
+		t.Helper()
+		film := core.Title{Key: core.MovieKey(id), Type: core.TypeMovie, Title: title, Year: year, Popularity: popularity, Released: time.Date(year, 3, 1, 0, 0, 0, 0, time.UTC)}
+		if err := c.UpsertTitle(t.Context(), film, true); err != nil {
+			t.Fatal(err)
+		}
+		return film
+	}
+	runner := add(1, "Lighthouse", 2026, 30)
+	add(2, "LIGHTHOUSE", 2026, 1)
+	add(3, "The Lighthouse", 2025, 5)
+	add(4, "Lighthouse", 2019, 50)
+	add(5, "Lighthouse Up", 2026, 50)
+	got, err := c.FilmNamesakes(t.Context(), &runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keys []core.RatingKey
+	for _, film := range got {
+		keys = append(keys, film.Key)
+	}
+	if want := []core.RatingKey{core.MovieKey(3), core.MovieKey(2)}; !slices.Equal(keys, want) {
+		t.Errorf("films of the same name %v, want %v", keys, want)
+	}
+}
+
+// The question about other films of a name is answered for a remake, too.
+func TestOtherFilmNamed(t *testing.T) {
+	c, err := New(store.OpenTest(t), nil, config.Catalog{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, film := range map[int64]struct {
+		title string
+		year  int
+	}{1: {"The Baker and the Thief", 2026}, 2: {"The Baker and the Thief", 2023}, 3: {"Beneath the Harbour", 2026}} {
+		title := core.Title{Key: core.MovieKey(id), Type: core.TypeMovie, Title: film.title, Year: film.year, Released: time.Date(film.year, 3, 1, 0, 0, 0, 0, time.UTC)}
+		if err := c.UpsertTitle(t.Context(), title, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		year  int
+		other bool
+	}{
+		{"The Baker and the Thief", 2024, true}, {"The.Baker.and.the.Thief", 2023, true}, {"The Baker and the Thief", 2026, false},
+		{"Beneath the Harbour", 2026, true}, {"Beneath the Harbour", 2020, false},
+	} {
+		if got, err := c.OtherFilmNamed(t.Context(), core.MovieKey(1), tc.name, tc.year, 1); err != nil || got != tc.other {
+			t.Errorf("%s %d: %v, %v, want %v", tc.name, tc.year, got, err, tc.other)
+		}
+	}
+	if got, err := c.OtherFilmNamed(t.Context(), core.MovieKey(1), "The Baker and the Thief", 2024, 0); err != nil || got {
+		t.Errorf("a film of 2023 counts for exactly 2024: %v, %v", got, err)
+	}
+	if _, err := c.OtherFilmNamed(t.Context(), core.MovieKey(1), "", 2026, 1); err == nil {
+		t.Error("an answer without a name")
+	}
+}
+
+// A film whose year the catalogue doesn't know can be any film of its name, but it
+// isn't one of exactly this year.
+func TestOtherFilmWithoutAYear(t *testing.T) {
+	c, err := New(store.OpenTest(t), nil, config.Catalog{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.UpsertTitle(t.Context(), core.Title{Key: core.MovieKey(2), Type: core.TypeMovie, Title: "Harbor Restored"}, true); err != nil {
+		t.Fatal(err)
+	}
+	for beside, want := range []bool{false, true} {
+		if other, err := c.OtherFilmNamed(t.Context(), core.MovieKey(1), "Harbor Restored", 2026, beside); err != nil || other != want {
+			t.Errorf("%d years beside: another film=%v, %v, want %v", beside, other, err, want)
+		}
+	}
+}
+
+// Up to 0.4.1 only a film's home dates were kept. They don't say when a film that was in
+// cinemas was first shown.
+func TestHomeDateIsNoFirstScreening(t *testing.T) {
+	ctx, now := t.Context(), time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	c, err := New(store.OpenTest(t), nil, config.Catalog{}, nil, WithNow(func() time.Time { return now }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	released, premiere, home := now.AddDate(0, 0, -40), now.AddDate(0, 0, -50), now.AddDate(0, 0, 3)
+	for id, tc := range map[int64]struct {
+		theatrical int
+		dates      map[int]time.Time
+		want       time.Time
+	}{
+		1: {1, map[int]time.Time{4: home}, time.Time{}},
+		2: {-1, map[int]time.Time{4: home}, time.Time{}},
+		3: {0, map[int]time.Time{4: home}, home},
+		4: {1, map[int]time.Time{1: premiere, 4: home}, premiere},
+		5: {1, map[int]time.Time{3: released, 4: home}, released},
+	} {
+		key := core.MovieKey(id)
+		if err := c.UpsertTitle(ctx, core.Title{Key: key, Type: core.TypeMovie, IDs: core.IDs{TMDB: id}, Title: "Movie", Year: 2026, Released: released}, true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.db.ExecContext(ctx, `INSERT INTO catalog_home_release(key,checked,earliest_ts,theatrical) VALUES(?,1,?,?)`, int64(key), home.Unix(), tc.theatrical); err != nil {
+			t.Fatal(err)
+		}
+		for kind, day := range tc.dates {
+			if _, err := c.db.ExecContext(ctx, `INSERT INTO catalog_home_release_dates(key,country,kind,released_ts) VALUES(?,'US',?,?)`, int64(key), kind, day.Unix()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		title, err := c.CachedTitle(ctx, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !title.FirstPublicScreening.Equal(tc.want) {
+			t.Errorf("film %d: first shown %v, want %v", id, title.FirstPublicScreening, tc.want)
+		}
 	}
 }

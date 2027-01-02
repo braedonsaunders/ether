@@ -172,6 +172,7 @@ func init() {
 	store.Register("catalog_unicode_fold", 1, "SELECT 1;")
 	store.RegisterDialect("catalog_unicode_fold", 1, store.Postgres, "SELECT 1;")
 	store.RegisterSQLiteApply("catalog_unicode_fold", 1, applyCatalogUnicodeFoldSQLite)
+	store.RegisterOnlinePlace("catalog_unicode_fold", store.OnlineLate)
 	store.Register("catalog_unicode_fold", 3, "")
 	store.RegisterSQLiteChunks("catalog_unicode_fold", 3, migrateUnicodeFoldPage)
 	var legacy, folds strings.Builder
@@ -527,8 +528,12 @@ func foldUnicodePage(ctx context.Context, tx *sql.Tx, pos *unicodeFoldCursor) er
 			after, args = " WHERE "+key+">?", []any{pos.Key}
 		}
 	}
+	order, err := store.KeyOrder(ctx, tx, spec.table, strings.Split(key, ",")...)
+	if err != nil {
+		return err
+	}
 	rows, err := tx.QueryContext(ctx, "SELECT "+cols+","+spec.foldCol+
-		" IS NULL FROM "+spec.table+after+" ORDER BY "+key+" LIMIT ?", append(args, unicodeFoldBatchSize)...)
+		" IS NULL FROM "+spec.table+order+after+" ORDER BY "+key+" LIMIT ?", append(args, unicodeFoldBatchSize)...)
 	if err != nil {
 		return err
 	}
@@ -557,12 +562,9 @@ func foldUnicodePage(ctx context.Context, tx *sql.Tx, pos *unicodeFoldCursor) er
 	}
 	rows.Close()
 	if len(values) > 0 {
-		match := "p.source=t." + spec.col
-		if spec.pkKind != foldPKText {
-			match += " AND p.k=t." + spec.pkCol
-		}
-		if _, err := tx.ExecContext(ctx, "WITH page(k,source,folded) AS (VALUES "+strings.Join(values, ",")+") UPDATE "+spec.table+
-			" AS t SET "+spec.foldCol+"=p.folded FROM page p WHERE "+match+" AND t."+spec.foldCol+" IS NULL", updates...); err != nil {
+		update, at := unicodeFoldPageUpdate(spec, order, values)
+		ends := []any{updates[at], updates[len(updates)-3+at]}
+		if _, err := tx.ExecContext(ctx, update, append(updates, ends...)...); err != nil {
 			return err
 		}
 	}
@@ -573,6 +575,20 @@ func foldUnicodePage(ctx context.Context, tx *sql.Tx, pos *unicodeFoldCursor) er
 		pos.Started = true
 	}
 	return nil
+}
+
+// unicodeFoldPageUpdate folds the rows of values. The ends of the page, its last two
+// arguments, keep SQLite from reading the whole table to match some hundreds of values;
+// at is where a row of values has the column they are of.
+func unicodeFoldPageUpdate(spec unicodeFoldColumn, order string, values []string) (query string, at int) {
+	match, column := "p.source=t."+spec.col, spec.col
+	if spec.pkKind == foldPKText {
+		at = 1
+	} else {
+		match, column = match+" AND p.k=t."+spec.pkCol, spec.pkCol
+	}
+	return "WITH page(k,source,folded) AS (VALUES " + strings.Join(values, ",") + ") UPDATE " + spec.table +
+		" AS t" + order + " SET " + spec.foldCol + "=p.folded FROM page p WHERE " + match + " AND t." + column + " BETWEEN ? AND ? AND t." + spec.foldCol + " IS NULL", at
 }
 
 func foldUnicodeShadowsTx(ctx context.Context, tx *sql.Tx) error {

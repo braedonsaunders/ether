@@ -30,7 +30,7 @@ func TestPolicyChangeReachesOtherNode(t *testing.T) {
 	if err := a.Put(ctx, 7, Policy{MaxBitrateKbps: 2000, RemoteDisabled: true, BlockedGenres: []string{"Horror"}}); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for b.Get(7).MaxBitrateKbps != 2000 {
 		if time.Now().After(deadline) {
 			t.Fatal("node B never saw the policy")

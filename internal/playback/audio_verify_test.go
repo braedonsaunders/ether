@@ -3,6 +3,7 @@ package playback
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -39,6 +40,29 @@ func TestPlexAudioEvidenceForPermafrost(t *testing.T) {
 	if got := plexAudioEvidence(core.Release{Name: "Permafrost.2026.iTA-SWE.WEBDL.2160p.HEVC.HDR.x265-CYBER"},
 		core.MediaInfo{}, []string{"sv"}, "sv", true); got != core.AudioNamed {
 		t.Errorf("original Swedish evidence = %v, want AudioNamed", got)
+	}
+}
+
+// Subtitles that an audio track's title names are neither evidence of audio in that language
+// nor the language to go on with in another file.
+func TestAudioTitleSubtitlesAreNoAudio(t *testing.T) {
+	info := core.MediaInfo{Streams: []core.StreamInfo{{Type: "audio", Language: "und", Title: "Spanish [English subtitles]"}}}
+	if got := plexAudioEvidence(core.Release{}, info, []string{"en"}, "", false); got != core.AudioUnknown {
+		t.Errorf("evidence of English = %v, want AudioUnknown", got)
+	}
+	for name, decision := range map[string]*core.Decision{"playing": {AudioStream: 0}, "first": nil} {
+		if got := failoverAudioLanguages(info, decision, nil); !slices.Equal(got, []string{"es"}) {
+			t.Errorf("%s track is in %v, want [es]", name, got)
+		}
+	}
+	info.Streams[0].Default = true
+	info.Streams = append(info.Streams, core.StreamInfo{Index: 1, Type: "audio", Language: "eng", Title: "English"},
+		core.StreamInfo{Index: 2, Type: "subtitle", Language: "und", Title: "English subtitles"})
+	if got := matchingFallbackTrack(info, "audio", []string{"en"}); got != 1 {
+		t.Errorf("English audio to fall back to = %d, want 1", got)
+	}
+	if got := matchingFallbackTrack(info, "subtitle", []string{"en"}); got != 2 {
+		t.Errorf("English subtitles to fall back to = %d, want 2", got)
 	}
 }
 

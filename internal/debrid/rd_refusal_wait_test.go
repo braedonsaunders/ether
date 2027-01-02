@@ -198,6 +198,31 @@ func TestRDRefusalWaitExposesItsEnd(t *testing.T) {
 	}
 }
 
+func TestRDAdapterMediaKeepsRefusalWait(t *testing.T) {
+	p := &accountPacer{kind: "realdebrid"}
+	clock := newRDTestClock(p)
+	p.now = clock.now
+	ctx := core.WithViewerWaitingForAdapterMedia(t.Context())
+	_, _, until, err := p.noteRDAddDecline(t.Context(), clock.now(), hashN(1), admission{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The first wait still allows the existing Play trial. A second refusal
+	// starts the wait that holds all new adds, including this app's.
+	clock.set(until)
+	_, _, until, err = p.noteRDAddDecline(t.Context(), clock.now(), hashN(2), admission{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, release, err := p.reserve(ctx, true)
+	if release != nil {
+		release()
+	}
+	if !errors.Is(err, errRDAddPaused) || !core.SourceRetryAt(err).Equal(until) {
+		t.Fatalf("adapter add returned %v, want a refusal wait until %v", err, until)
+	}
+}
+
 // A release's mark: a few hours on the first refusal, a day when it is
 // refused again on a later day, then a week; refusals the same day keep
 // the level. Each refusal here starts its own wait (the ladder is reset by

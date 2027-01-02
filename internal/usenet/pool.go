@@ -39,14 +39,17 @@ type pool struct {
 	bodyFlights          map[bodyKey]*bodyFlight
 	bodyAdmission        *prioSem
 	bodySpillClaims      atomic.Int32
-	raisedBodies         int           // registered raised flights, guarded by bodyMu
-	raisedChanged        chan struct{} // closed on completion or capacity changes
+	onArrived            func(from *pool, size int64, took time.Duration) // Fetcher.noteArrived; nil in some tests
+	raisedBodies         int                                              // registered raised flights, guarded by bodyMu
+	raisedChanged        chan struct{}                                    // closed on completion or capacity changes
 	bodyBatches          atomic.Int64
 	bodyPipelined        atomic.Int64
 	speculativeBodyUntil atomic.Int64
 	lastPlaybackTimeout  atomic.Int64
-	key                  string // unique per pool instance (provider id + generation)
-	cfg                  config.UsenetProvider
+	key                  string                // unique per pool instance (provider id + generation)
+	cfg                  config.UsenetProvider // what the pool works by
+	saved                config.UsenetProvider // as the owner saved it, guarded by Fetcher.mu
+	byTheGigabyte        atomic.Bool           // the owner's mark in saved, for those who don't hold Fetcher.mu
 	sockets              *socketBudget
 	socketOwner          socketOwner
 	dialGen              uint64 // fetcher dial generation; a bump drops warm connections
@@ -360,6 +363,9 @@ func (p *pool) dialHandshake(ctx context.Context, message string, probe bool, po
 			"greeting", attempt.greeting, "auth", attempt.auth,
 			"total", time.Since(start), "probe", probe)
 	}
+	if err == nil {
+		p.brk.loginAccepted()
+	}
 	return c, err
 }
 
@@ -381,6 +387,11 @@ func (p *pool) get(ctx context.Context, prio core.Priority) (*Conn, error) {
 }
 
 func (p *pool) getFor(ctx context.Context, prio core.Priority, body *bodyFlight, yield *context.CancelCauseFunc, preferFresh bool) (_ *Conn, resultErr error) {
+	defer func() {
+		if resultErr == nil {
+			core.NoteProviderAsked(ctx)
+		}
+	}()
 	if prio == core.PriorityLive {
 		defer func() { p.reportThrottleImpact(ctx, resultErr) }()
 	}
@@ -567,6 +578,57 @@ func (p *pool) backoffWait() (ready, disabled, hasTimer bool, wait time.Duration
 	return false, false, hasTimer, wait, brkCh, iCh
 }
 
+// returnedSince reports whether a connection came back after mark was taken; nil is
+// no mark yet.
+func (p *pool) returnedSince(mark <-chan struct{}) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.idleWake != mark
+}
+
+// waitReady waits until this pool may serve: its rest and any trial login end or,
+// where signed-in connections may still be used, one of them comes back. A free one
+// that was already there at seen, the mark of the last wait, does not count: the
+// read could not use it. returned reports a connection that came back since then.
+func (p *pool) waitReady(ctx context.Context, seen <-chan struct{}) (mark <-chan struct{}, returned bool, _ error) {
+	last := seen
+	for {
+		if err := ctxErr(ctx); err != nil {
+			return nil, false, err
+		}
+		p.mu.Lock()
+		closed, free, back := p.closed, len(p.idle) > 0, p.idleWake
+		p.mu.Unlock()
+		if closed {
+			return nil, false, ErrPoolClosed
+		}
+		free = free && back != last
+		ready, disabled, hasTimer, wait, changed := p.brk.backoffWait(free)
+		if ready {
+			return back, free && seen != nil, nil
+		}
+		if disabled {
+			return nil, false, p.brk.authDisabled()
+		}
+		if p.brk.idleAllowed() != nil {
+			back = nil
+		}
+		var due <-chan time.Time
+		if hasTimer {
+			due = time.After(wait)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, false, ctxErr(ctx)
+		case <-back:
+			// Whoever takes it first, this was a return.
+			last, seen = back, back
+		case <-changed:
+		case <-due:
+		}
+	}
+}
+
 // takeIdle returns a live idle connection, or (nil, nil) when the caller
 // must dial. The caller already holds a semaphore slot.
 func (p *pool) takeIdle() (*Conn, error) {
@@ -678,7 +740,11 @@ func (p *pool) accountDialFailure(dialCtx context.Context, err error, probe uint
 		return atLimitError{err: err}
 	case errors.Is(err, ErrAuthFailed):
 		p.errs.Add(1)
-		d := p.brk.authFailureProbe(probe, err)
+		d, wrong := p.brk.loginRefused(probe, err)
+		if !wrong {
+			p.log.Warn("usenet: provider refused a login it accepted before; new connections rest", "outcome", logredact.ErrorKind(err), "retry_in", d)
+			return cmp.Or(p.brk.allow(), err)
+		}
 		p.log.Error("usenet: provider rejected credentials; disabled until a login probe succeeds or its settings change", "outcome", logredact.ErrorKind(err), "retry_in", d)
 	case errors.Is(err, ErrConnectionLimit):
 		if kind := p.refused(err, ticket); kind != refusalFailed {
@@ -695,6 +761,9 @@ func (p *pool) accountDialFailure(dialCtx context.Context, err error, probe uint
 		p.brk.releaseProbe(probe)
 	default:
 		p.connectFailed(probe, err)
+		if isNetworkError(err) {
+			return connectError{err}
+		}
 	}
 	return err
 }
@@ -837,13 +906,6 @@ func (p *pool) depositDetachedConn(c *Conn) {
 const maxPoolHandshakes = 8
 
 func (p *pool) reserveDial(ctx context.Context, probe uint64, prio core.Priority, hedge, wakeIdle bool) (dialTicket, error) {
-	// Only a pool whose last handshake failed waits here; cold dials start
-	// at once and in parallel. Speculative hedges never wait on a dial pause.
-	if probe == 0 && !hedge {
-		if err := p.paceDial(ctx); err != nil {
-			return dialTicket{}, err
-		}
-	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if hedge {
@@ -867,8 +929,17 @@ func (p *pool) reserveDial(ctx context.Context, probe uint64, prio core.Priority
 			return dialTicket{}, errAtLimit
 		}
 	} else {
+		// Only a pool whose last handshake failed waits here; cold dials start
+		// at once and in parallel.
 		if err := p.waitForDialLocked(ctx, probe, prio, wakeIdle); err != nil {
 			return dialTicket{}, err
+		}
+		now := time.Now()
+		p.forgetOldRefusalsLocked(now)
+		if l := &p.limit; l.asking > 0 {
+			if l.started++; l.started >= l.asking {
+				p.pauseRefusedLocked(now, prio == core.PriorityLive)
+			}
 		}
 	}
 	if p.limit.dialing == 0 {
@@ -876,7 +947,7 @@ func (p *pool) reserveDial(ctx context.Context, probe uint64, prio core.Priority
 	}
 	p.live++
 	p.limit.dialing++
-	return dialTicket{widenGeneration: p.limit.widenGeneration, refusalRound: p.limit.refusalRound}, nil
+	return dialTicket{widenGeneration: p.limit.widenGeneration, refusalRound: p.limit.refusalRound, viewer: prio == core.PriorityLive}, nil
 }
 
 // waitForDialLocked waits for teardown and a handshake slot with p.mu held
@@ -920,14 +991,21 @@ func (p *pool) waitForDialLocked(ctx context.Context, probe uint64, prio core.Pr
 		if !tearingDown && !waitingOnDetached && p.live >= p.effectiveLocked() {
 			return errAtLimit
 		}
-		blocked := p.handshakesLocked() >= maxPoolHandshakes ||
+		// Reads delayed by the first failed dial wake together. Count
+		// that attempt in their wave until a successful sign-in resets it.
+		// Always leave room for the recovery probe.
+		width := max(1, maxPoolHandshakes-p.limit.dialFails)
+		blocked := p.handshakesLocked() >= width ||
 			(probe == 0 && prio != core.PriorityLive && p.limit.liveDialWaiters > 0)
-		// A refusal or failed handshake while this dial waited (or since
-		// paceDial let it through) paces it too: every normal dial is
-		// reserved outside a dial pause, so refusal rounds are a pause apart.
+		// A refusal or failed handshake while this dial waited paces it too:
+		// every normal dial is reserved outside a dial pause.
 		var delay time.Duration
 		if probe == 0 {
-			delay = time.Until(p.limit.dialAfter)
+			delay = time.Until(p.limit.pausedUntil(prio))
+		} else {
+			// The breaker's own wait came before this one. It says nothing
+			// about a server that answers now, but only to refuse.
+			delay = time.Until(p.limit.lastRefusal.Add(p.o.limits.refusalPause))
 		}
 		if !tearingDown && !waitingOnDetached && !blocked && delay <= 0 {
 			return nil

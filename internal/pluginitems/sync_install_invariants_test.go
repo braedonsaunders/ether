@@ -1,10 +1,12 @@
 package pluginitems
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -255,6 +257,65 @@ func TestUpsertKindIndexShapeChangeReindexesInBackground(t *testing.T) {
 	}
 	if len(page.Items) != 1 || page.Items[0].ID != "a1" {
 		t.Fatalf("expected newly indexed field to match after background reindex, got %+v", page.Items)
+	}
+}
+
+// v0.4.1 reads the filter of a tab strictly: one field it doesn't know and it opens none of
+// the plugin's libraries. So a kind is stored in the form that version knows, and one that
+// a beta stored is put right by the next registration, without a new index.
+func TestStoredKindCanBeReadByAnEarlierVersion(t *testing.T) {
+	ctx := t.Context()
+	s, _ := openTestService(t, Options{})
+	defer s.Close()
+	decl := musicAlbumDecl()
+	filter := &core.TabFilter{Match: "any"}
+	decl.Library.Tabs = []plugins.KindLibraryTab{{Key: "new", Label: "New", Kind: core.TabView, Filters: filter}}
+	register := func() string {
+		t.Helper()
+		if _, err := s.UpsertKind(ctx, "music.plugin", 22, decl, false); err != nil {
+			t.Fatal(err)
+		}
+		var stored string
+		if err := s.db.QueryRowContext(ctx, `SELECT decl FROM plugin_kinds WHERE kind_key='albums' AND fts_version=?`, currentFTSVersion).Scan(&stored); err != nil {
+			t.Fatal(err)
+		}
+		return stored
+	}
+	readable := func(stored string) error {
+		var kind struct {
+			Library struct {
+				Tabs []struct{ Filters json.RawMessage }
+			}
+		}
+		if err := json.Unmarshal([]byte(stored), &kind); err != nil {
+			t.Fatal(err)
+		}
+		dec := json.NewDecoder(bytes.NewReader(kind.Library.Tabs[0].Filters))
+		dec.DisallowUnknownFields()
+		return dec.Decode(&struct { // v0.4.1's
+			Match                  string
+			Rules, Exclude, Groups []json.RawMessage
+			VisibilityDefault      string
+		}{})
+	}
+	stored := register()
+	if err := readable(stored); err != nil {
+		t.Errorf("%v: %s", err, stored)
+	}
+	beta := strings.Replace(stored, `"match":"any"`, `"match":"any","showSpecials":false`, 1)
+	if _, err := s.db.ExecContext(ctx, `UPDATE plugin_kinds SET decl=?,decl_hash='beta'`, beta); err != nil {
+		t.Fatal(err)
+	}
+	if again := register(); again != stored {
+		t.Errorf("a beta's kind stays as %s", again)
+	}
+	var on core.TabFilter
+	if err := json.Unmarshal([]byte(`{"match":"any","showSpecials":true}`), &on); err != nil {
+		t.Fatal(err)
+	}
+	*filter = on
+	if again := register(); again != stored {
+		t.Errorf("a filter that names it is stored as %s", again)
 	}
 }
 

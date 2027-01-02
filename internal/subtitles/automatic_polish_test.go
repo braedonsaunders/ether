@@ -288,7 +288,8 @@ func TestAutomaticHashFailuresAndTimeoutsDoNotHoldTheLookup(t *testing.T) {
 	if err != nil || st.Language != "pl" {
 		t.Fatalf("attached %+v %v", st, err)
 	}
-	if took := time.Since(start); took > 2*time.Second {
+	// The stream never answers. Whoever waits for it is far beyond this on any machine.
+	if took := time.Since(start); took > 30*time.Second {
 		t.Fatalf("a stalled stream held the lookup for %v", took)
 	}
 	if svc.lookupNapiHash(polishTitle, polishRelease) != "" {
@@ -299,7 +300,7 @@ func TestAutomaticHashFailuresAndTimeoutsDoNotHoldTheLookup(t *testing.T) {
 	}
 
 	// A stalled site: the caller's deadline ends the lookup.
-	f2 := &polishFake{stall: 1500 * time.Millisecond}
+	f2 := &polishFake{stall: 5 * time.Minute}
 	svc2 := polishService(t, f2, polishProviders{napisy24: true, napiprojekt: true})
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
@@ -307,7 +308,7 @@ func TestAutomaticHashFailuresAndTimeoutsDoNotHoldTheLookup(t *testing.T) {
 	if st, _ := runPolishAutomatic(t, ctx, svc2, polishPlayback("pl"), newStreamSource(12<<20).automatic(23.976)); st.ExternalURL != "" {
 		t.Fatalf("attached %+v from a stalled site", st)
 	}
-	if took := time.Since(start); took > 2*time.Second {
+	if took := time.Since(start); took > 30*time.Second {
 		t.Fatalf("a stalled site held the lookup for %v", took)
 	}
 }

@@ -74,7 +74,11 @@ func (s *Service) catalogSummary(ctx context.Context, out *Summary, user int64) 
 	// Otherwise its episode-type index can lead it to scan the entire episode
 	// catalogue and then rescan plays for every episode, even for an empty day.
 	// The equality in WHERE also keeps this valid SQL on PostgreSQL.
-	titles, args := reportTitles.period(out.Since, out.Until, user, 3600)
+	ready, err := s.reportReady(ctx)
+	if err != nil {
+		return err
+	}
+	titles, args := reportTitles.period(ready, out.Since, out.Until, user, 3600)
 	period := ` FROM ` + titles + ` CROSS JOIN catalog_titles t `
 	if store.DialectOf(s.db) == store.SQLite {
 		// Keep the integer primary-key lookup; a selective-looking type

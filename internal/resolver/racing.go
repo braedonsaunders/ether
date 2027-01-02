@@ -23,13 +23,19 @@ type candidate struct {
 	media              core.MediaInfo
 	rangeFit           int
 	hybridDV           bool
-	sourcePreferred    bool     // source routing deliberately selected this candidate as the leader
-	knownCachedHint    bool     // caller already knows this torrent candidate is cached on debrid
-	seasonEvidence     bool     // release names the requested season or episode of a named season
-	identityWeak       bool     // shared title without evidence identifying this show
-	localFirst         bool     // a granted local file the owner plays before any fetched release
-	audioUnverified    bool     // required audio language is unverified in the release name (probe required)
-	unverifiedLangs    []string // required audio languages awaiting probe verification
+	sourcePreferred    bool       // source routing deliberately selected this candidate as the leader
+	knownCachedHint    bool       // caller already knows this torrent candidate is cached on debrid
+	seasonEvidence     bool       // release names the requested season or episode of a named season
+	loose              bool       // a new film's copy under a name that fits only loosely
+	behind             bool       // a film's copy that counts only since the film is out for long
+	cinema             bool       // recorded in a cinema: doesn't show the film
+	identityWeak       bool       // shared title without evidence identifying this show
+	localFirst         bool       // a granted local file the owner plays before any fetched release
+	audioRequired      bool       // the profile or its release rules require an audio language
+	heard              audioHeard // what is known of the wanted audio
+	nextInLine         bool       // the copy already found right, see oneGamble
+	audioUnverified    bool       // required audio language is unverified in the release name (probe required)
+	unverifiedLangs    []string   // required audio languages awaiting probe verification
 	belowScore         bool
 	counted            int
 	fallback           bool
@@ -45,6 +51,7 @@ type candidate struct {
 	trackPreference    int             // evidence for the profile's preferred or original audio
 	audioKnownWrong    bool            // the release declares its audio languages and the wanted one is absent
 	langRank           int             // 1-based viewer-language rank (1 = first choice, 2 = second, ...; 0 = unmatched)
+	overPreferred      bool            // larger than the player takes in comfortably (SameHeightBitrateKbps)
 	starved            bool            // below its resolution's bitrate floor (bitrateScore) or a presumed upscale
 	bandwidth          int             // fits client cap (+1), unknown (0), or exceeds hard cap / stall limit (-1)
 	sizeFit            int             // fits requested output box (+1), unknown (0), or exceeds it (-1)
@@ -57,7 +64,6 @@ type candidate struct {
 	graceStart         time.Time       // discovery start, set only when preparation overran the grace
 	fallbacks          []candidate     // quiet fallbacks inside the same near-duplicate repost group
 
-	playbackSlowness     int
 	preDeliveryBandwidth int
 	deliveryDemotion     core.AutoSelectionReason
 	autoReason           core.AutoSelectionReason
@@ -252,6 +258,12 @@ func preScoreWinnerReason(cands []candidate, winner int, tr *Trace) string {
 		return "stronger title identity match"
 	case win.localFirst && !best.localFirst:
 		return "local file preferred"
+	case (win.audioRequired || best.audioRequired) && !win.lacksAudio() && best.lacksAudio():
+		return "accepted audio language"
+	case (win.audioRequired || best.audioRequired) && !win.belowScore && best.belowScore:
+		return "meets profile minimum custom format score"
+	case (win.audioRequired || best.audioRequired) && !win.fallback && best.fallback:
+		return "matches profile preferred quality"
 	case !win.audioUnverified && best.audioUnverified:
 		return "verified required audio language"
 	case win.audioEvidence > best.audioEvidence:
@@ -339,6 +351,10 @@ func (s *Service) resolutionSkipping(key core.RatingKey, cands []candidate, winn
 		alternates = append(alternates, alt)
 	}
 	slices.SortStableFunc(alternates, func(a, b alternate) int {
+		// Recovery from a gamble goes straight to the copy already found right.
+		if order := comparePreferred(cands[a.index].nextInLine, cands[b.index].nextInLine); order != 0 {
+			return order
+		}
 		if preferEdition && a.cutRank != b.cutRank {
 			return a.cutRank - b.cutRank
 		}
@@ -412,7 +428,7 @@ func (s *Service) applyFallbackValidations(ctx context.Context, tr *Trace, fbs [
 				}
 			}
 		}
-		if errors.Is(fv.val.err, core.ErrReleaseIdentity) || fv.val.healthy && fv.val.err == nil {
+		if skipCandidate(fv.val.err) || fv.val.healthy && fv.val.err == nil {
 			continue
 		}
 		if fv.val.err != nil && !permanentFailure(fv.val.err) {
@@ -520,15 +536,23 @@ func (s *Service) validateCandidates(ctx context.Context, cands []candidate, tr 
 	var transient error
 	budgetHit := false
 	// With a preferred audio language the first copy runs alone. Once it has
-	// failed, the next ones share the places of any other Play.
-	share := width == 1 && ownerRace != 1 && languagePlay(ctx)
+	// failed, the next ones share the places of any other Play. A preparation
+	// goes on in line until a viewer's Play joins it.
+	share := width == 1 && ownerRace != 1 && core.PlaybackAudioSearch(ctx) != nil
+	if share && languagePlay(ctx) && len(cands) > 0 && plainUsenet(cands[0].rel) && cands[0].keys.addonOrder == 0 {
+		return s.validateRankedFrom(ctx, cands, 0, tr)
+	}
+	var places *checkPlaces
 	if share {
-		places := newCheckPlaces(ctx, coldPlayCheckWidth(ownerRace))
+		places = newCheckPlaces(ctx, coldPlayCheckWidth(ownerRace))
+		viewer := ctx
+		places.wanted = func() bool { return languagePlay(viewer) }
+		places.waited() // a Play that is here from the start stays one
 		places.enter(true)
 		ctx = withCheckPlaces(ctx, places)
 	}
 	for base := 0; base < limit && !core.PlaybackAudioSearch(ctx).Exhausted(); {
-		if share && base > 0 {
+		if base > 0 && places.waited() {
 			winner, nzb, err := s.validateRankedFrom(ctx, cands, base, tr)
 			if winner < 0 {
 				if errors.Is(err, errHealthBudget) && transient != nil {
@@ -677,7 +701,7 @@ func (s *Service) validateCandidates(ctx context.Context, cands []candidate, tr 
 			} else {
 				ct.Reason = "health: unhealthy"
 			}
-			if errors.Is(v.err, core.ErrReleaseIdentity) {
+			if skipCandidate(v.err) {
 				continue
 			}
 			if v.err != nil && !permanentFailure(v.err) {

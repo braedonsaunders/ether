@@ -17,7 +17,7 @@ func TestTargetKeyFields(t *testing.T) {
 		"BroadcastDate": key, "CanonicalSeason": key, "CanonicalEpisode": key, "SeasonSplit": key, "EpisodeOrder": key,
 		"FileIndex": key, "ExactFile": key, "FileSelector": key, "AllowNonVideo": key, "Member": key, "MemberIndex": key,
 		"Track": key, "MIME": key, "FileName": key, "AbsoluteEpisode": key, "Cour": key, "CourEpisode": key,
-		"Season": key, "Episode": key, "PackID": key, "Anime": key,
+		"Season": key, "Episode": key, "PackID": key, "Anime": key, "ThroughNumbered": key,
 		"AddonSpecialEpisode": key,          // replaces the episode number of a special (debrid ChooseFile)
 		"CrosswalkPack":       "presence",   // compared as set or not; its candidates are catalogue data
 		"Aliases":             "alias",      // other numbers of the same canonical episode
@@ -25,15 +25,19 @@ func TestTargetKeyFields(t *testing.T) {
 		"MovieYear":           "same-title",
 		"WantedLanguages":     "ranking", // orders language versions of the same title
 		"OriginalLanguage":    "ranking",
-		"PackTitles":          "ranking",  // orders the files of a pack of several shows, and is not stored
-		"ArchivePassword":     "unstored", // never serialized
-		"AirDate":             "check",    // date evidence for the same episode; selection uses the pick's stored target
+		"AddonFile":           "same-title", // the add-on's name for its FileIndex, which is keyed
+		"PackTitles":          "ranking",    // orders the files of a pack of several shows, and is not stored
+		"ArchivePassword":     "unstored",   // never serialized
+		"AirDate":             "check",      // date evidence for the same episode; selection uses the pick's stored target
 		"ShowYear":            "check",
 		"EpisodeTitle":        "check",
 		"ShowTitles":          "check",
 		"SpecialTitles":       "check",
 		"ExpectedIDs":         "check",
 		"ReportedIDs":         "check",
+		"SeasonLocal":         "check", // how the release counts the wanted episode, read when it opens
+		"TitleLanguages":      "check", // evidence for the open-time file check; cannot name another file
+		"OtherEpisodeTitles":  "check", // evidence for the open-time file check, rebuilt from the catalogue; cannot name another file
 	}
 	typ := reflect.TypeFor[core.ReleaseTarget]()
 	for i := range typ.NumField() {
@@ -77,5 +81,19 @@ func nonZero(v reflect.Value) {
 		nonZero(v.Field(0))
 	default:
 		panic("nonZero: " + v.Kind().String())
+	}
+}
+
+func TestTargetKeyThroughNumbered(t *testing.T) {
+	// The key for this stored beta.1 target must stay byte-for-byte stable.
+	const stored = `{"season":2,"episode":5,"absoluteEpisode":70,"packId":"parent"}`
+	const old = `{"Season":2,"Episode":5,"CanonicalSeason":0,"CanonicalEpisode":0,"AbsoluteEpisode":70,"Cour":0,"CourEpisode":0,"SeasonSplit":false,"Anime":false,"EpisodeOrder":{"source":"","kind":""},"Crosswalk":false,"PackID":"parent","BroadcastDate":"","FileIndex":null,"MemberIndex":null,"ExactFile":"","Member":"","FileName":"","FileSelector":null,"Track":null,"AllowNonVideo":false,"MIME":"","AddonSpecialEpisode":0}`
+	target := core.ReleaseTarget{Season: 2, Episode: 5, AbsoluteEpisode: 70, PackID: "parent"}
+	if got, ok := TargetKey(stored); !ok || got != old || TargetKeyOf(&target) != old {
+		t.Fatalf("legacy target key changed: %s", got)
+	}
+	target.ThroughNumbered = true
+	if TargetKeyOf(&target) == old {
+		t.Fatal("season and series numbering select the same key")
 	}
 }

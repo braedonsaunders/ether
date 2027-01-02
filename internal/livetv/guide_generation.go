@@ -398,12 +398,12 @@ func (s *Service) reclaimIdleGuides(ctx context.Context) {
 		if err != nil {
 			return
 		}
-		release, err := s.acquireRefresh(ctx, source)
+		lease, err := s.acquireRefresh(ctx, source)
 		if err != nil {
 			return
 		}
 		ids, err := s.retiredGuides(ctx, source)
-		release()
+		lease.release()
 		if err == nil {
 			err = s.deleteGuides(ctx, source, ids)
 		}

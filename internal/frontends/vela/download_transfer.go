@@ -80,6 +80,9 @@ func (i *instance) servePrepared(w http.ResponseWriter, r *http.Request) {
 	}
 	access := ticketAccess{viewerID: j.Viewer, device: ticket.Device, key: j.Title, scope: ticket.Scope}
 	if _, err := i.preparedViewer(ctx, access, j); err != nil {
+		if frontend.SignInUnanswered(w, err) {
+			return
+		}
 		http.NotFound(w, r)
 		return
 	}

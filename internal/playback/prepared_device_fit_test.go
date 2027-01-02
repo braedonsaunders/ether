@@ -125,6 +125,7 @@ func TestVelaReplayRechecksRememberedSourceAndRecordsSelection(t *testing.T) {
 	if err != nil || first.Resolution.Release.ID != sdr.ID {
 		t.Fatalf("initial play = %v, %v", first, err)
 	}
+	h.m.MarkSurfaceOpened(first.ID)
 	h.m.waitResumeSaves()
 	rechecks := 0
 	h.m.deps.Resolver = preparedVelaResolver{h.resolver, func(primary *core.Resolution) *core.Resolution {

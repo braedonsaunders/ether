@@ -14,3 +14,8 @@ go run ./cmd/ether plugin pack -o /tmp/canada-live.etherpkg sdk/examples/canada-
 ```
 
 Install the package in Server → Plugins, or copy these three files into a Studio draft. Review permissions and configure the installed plugin in Setup. The source and English strings are editable in Studio.
+
+For a stream that starts at an owner-approved address, Ether can follow the
+broadcaster's redirects and playlist references to public delivery hosts for that playback. For starts
+authorized by the manifest alone, you can allow additional delivery hosts in
+the source's Playback CDN domains.

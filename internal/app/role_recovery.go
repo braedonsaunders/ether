@@ -105,6 +105,26 @@ func (a *App) rollbackPendingRoleChange(cause error) bool {
 	return true
 }
 
+// takeWaitingRoles gives this server the roles it was waiting for when it stopped for
+// another reason: an update, a restart by hand or a power cut.
+func (a *App) takeWaitingRoles() {
+	marker, err := readPendingRoleRecovery(a.opts.DataDir)
+	if err != nil {
+		return
+	}
+	now := a.cfg.Get().Server.NodeRoles
+	if a.cfg.Locked("server.nodeRoles") || nodeRolesEqual(now, marker.TargetRoles) || !nodeRolesEqual(now, marker.PreviousRoles) {
+		return
+	}
+	a.log.Info("taking the server role that waited for a restart", "roles", marker.TargetRoles)
+	if err := a.cfg.Update(func(c *config.Config) error {
+		c.Server.NodeRoles = slices.Clone(marker.TargetRoles)
+		return nil
+	}); err != nil {
+		a.log.Error("could not save this server's new role; it keeps the one it has", "err", err)
+	}
+}
+
 // confirmPendingRoleChange removes role_pending.json after New() completes
 // cleanly, confirming the new node role booted without error.
 func (a *App) confirmPendingRoleChange() {

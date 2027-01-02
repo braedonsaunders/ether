@@ -664,6 +664,7 @@ export type TitleSearchAction = "add" | "open" | "select";
 export function TitleSearch({
   onPick,
   onRemove,
+  removeButton,
   onResults,
   filterResults,
   type,
@@ -681,6 +682,8 @@ export function TitleSearch({
 }: {
   onPick: (title: TitleCard) => void;
   onRemove?: (title: TitleCard) => void;
+  /** Remove an added title with an X beside "Added" instead of by clicking its row. */
+  removeButton?: boolean;
   onResults?: (items: TitleCard[]) => void;
   filterResults?: (item: TitleCard) => boolean;
   type?: string;
@@ -799,15 +802,16 @@ export function TitleSearch({
               (useItemRef && !!item.itemRef && excludeKeys?.has(item.itemRef));
             const rowBusy = busyKey === item.key;
             const removable = Boolean(added && onRemove);
+            const rowRemoves = removable && !removeButton;
             return (
-              <li key={item.key}>
+              <li key={item.key} className="flex items-center gap-1">
                 <button
                   type="button"
-                  disabled={(added && !onRemove) || disabled || rowBusy}
-                  aria-pressed={onRemove ? added : undefined}
-                  title={removable ? t("Remove from library") : added ? undefined : actionHint}
-                  onClick={() => (removable ? onRemove!(item) : onPick(item))}
-                  className="flex w-full items-center gap-2.5 rounded-md p-1.5 text-left text-sm hover:bg-surface-hover disabled:opacity-60"
+                  disabled={(added && !rowRemoves) || disabled || rowBusy}
+                  aria-pressed={onRemove && !removeButton ? added : undefined}
+                  title={rowRemoves ? t("Remove from library") : added ? undefined : actionHint}
+                  onClick={() => (rowRemoves ? onRemove!(item) : onPick(item))}
+                  className="flex min-w-0 flex-1 items-center gap-2.5 rounded-md p-1.5 text-left text-sm hover:bg-surface-hover disabled:opacity-60"
                 >
                   <Artwork
                     src={item.poster}
@@ -862,6 +866,20 @@ export function TitleSearch({
                     </span>
                   )}
                 </button>
+                {removable && removeButton ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="size-7 shrink-0 max-md:size-10"
+                    disabled={disabled || rowBusy}
+                    title={t("Remove")}
+                    aria-label={t("Remove {name}", { name: item.title })}
+                    onClick={() => onRemove!(item)}
+                  >
+                    <X size={14} aria-hidden />
+                  </Button>
+                ) : null}
               </li>
             );
           })}
@@ -935,6 +953,16 @@ export function TitleListPicker({
             if (excludeKeys.has(key) || value.length >= MAX_RULE_TITLES) return;
             onChange([...toNamed(value), { key, title: picked.title }]);
           }}
+          removeButton
+          // Only collection rules use item refs; other rule lists remove with the chips above.
+          onRemove={
+            useItemRef
+              ? (title) =>
+                  onChange(
+                    toNamed(value.filter((v) => v.key !== title.key && v.key !== title.itemRef)),
+                  )
+              : undefined
+          }
         />
       ) : null}
     </div>

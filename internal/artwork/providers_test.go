@@ -164,3 +164,44 @@ func TestProviderRejectsRedirectAndNonRaster(t *testing.T) {
 		t.Fatal("followed redirect")
 	}
 }
+
+// The links apps like PostersPlus write for their own placeholders work as a custom
+// template: an optional value the title lacks takes its parameter along.
+func TestCustomPosterPlaceholders(t *testing.T) {
+	const optional = "https://p.example/poster?tmdb_id={tmdb_id?}&imdb_id={imdb_id?}&stremio_id={id}&type={type}&shape={shape}&vpcb=e0b84f&key={api_key}"
+	both, tmdb, imdb := core.IDs{TMDB: 123, IMDB: "tt1234567"}, core.IDs{TMDB: 123}, core.IDs{IMDB: "tt1234567"}
+	for _, c := range []struct {
+		name, template string
+		ids            core.IDs
+		want           string
+	}{
+		{"Discover+", "https://p.example/poster?tmdb_id={tmdb_id}&type={type}", both, "https://p.example/poster?tmdb_id=123&type=tv"},
+		{"both ids", optional, both, "https://p.example/poster?tmdb_id=123&imdb_id=tt1234567&stremio_id=tt1234567&type=tv&shape=poster&vpcb=e0b84f&key=a%26b"},
+		{"no IMDb id", optional, tmdb, "https://p.example/poster?tmdb_id=123&stremio_id=tmdb%3A123&type=tv&shape=poster&vpcb=e0b84f&key=a%26b"},
+		{"no TMDB id", optional, imdb, "https://p.example/poster?imdb_id=tt1234567&stremio_id=tt1234567&type=tv&shape=poster&vpcb=e0b84f&key=a%26b"},
+		{"in the path", "https://p.example/{type?}/{imdb_id?}.jpg?k={api_key}", both, "https://p.example/tv/tt1234567.jpg?k=a%26b"},
+		{"an id it lacks", "https://p.example/{imdb_id?}.jpg", tmdb, ""},
+		{"an id that could be a film", "https://p.example/?id={id}", tmdb, ""},
+		{"no id at all", optional, core.IDs{}, ""},
+	} {
+		p := config.Posters{Enabled: true, Source: "custom", APIKey: "a&b", URLTemplate: c.template}
+		if err := p.Validate(); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		got, ok := providerURL(p, &core.Title{Type: core.TypeShow, IDs: c.ids})
+		if ok != (c.want != "") || ok && got != c.want {
+			t.Errorf("%s: %q %v, want %q", c.name, got, ok, c.want)
+		}
+	}
+	for template, want := range map[string]string{
+		"https://p.example/poster":                             "The link needs {imdb_id}, or {tmdb_id} and {type}, so each title gets its own poster.",
+		"https://p.example/poster?tmdb_id={tmdb_id}":           "The link needs {imdb_id}, or {tmdb_id} and {type}, so each title gets its own poster.",
+		"https://p.example/{imdb_id}?anilist_id={anilist_id?}": "Ether can't fill in {anilist_id?}.",
+		"p.example/{imdb_id}":                                  "Enter a web address that starts with http:// or https://.",
+	} {
+		err := (config.Posters{Enabled: true, Source: "custom", URLTemplate: template}).Validate()
+		if err == nil || err.Error() != want {
+			t.Errorf("%s: %v, want %q", template, err, want)
+		}
+	}
+}

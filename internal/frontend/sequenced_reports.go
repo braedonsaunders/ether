@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"time"
@@ -17,6 +18,10 @@ type ProgressSample struct {
 	// Stop finalizes playback under the same ownership gate as sample ordering.
 	Stop bool
 }
+
+// ErrStaleLiveReport lets the Silo timeline acknowledge an ignored sequence
+// without claiming the broker applied it.
+var ErrStaleLiveReport = errors.New("stale live report")
 
 type ReportOutcome string
 

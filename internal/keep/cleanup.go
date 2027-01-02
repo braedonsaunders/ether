@@ -18,18 +18,6 @@ import (
 // record that names a torrent some title is to have, or may go back to, belongs in one
 // of the two; TestTorrentsOfEveryRecord lists them.
 
-// cleanupStep has the indexes that let a clean-up ask about one torrent.
-const cleanupStep = 62
-
-// CleanupStep is the version of Keep's schema a clean-up needs. Its indexes are built
-// after readiness, and a clean-up is refused until then.
-const CleanupStep = cleanupStep
-
-func init() {
-	store.Register("keep", cleanupStep, `CREATE INDEX keep_jobs_failed_pick ON keep_jobs(keep_id,title_key,id) WHERE status='failed' AND reason='picked';
-CREATE INDEX keep_replaced_content ON keep_replaced(content_key) WHERE protocol='torrent';`)
-}
-
 // reTorrent finds the torrents a record names, whatever shape it has: a release picked or
 // put back (Pick), one a search found (withAnswer), what the feeds brought and the record
 // beside it (fedOffer.Was), the release an automatic job goes on with (match.Resume), and

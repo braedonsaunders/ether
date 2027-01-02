@@ -2,8 +2,10 @@ package experience
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"slices"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -11,6 +13,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
 	"github.com/braedonsaunders/ether/internal/perftrace"
 )
+
+// searchTotalPatience is how long the apps that show the number of results wait
+// for the exact one.
+const searchTotalPatience = 3 * time.Second
 
 // All indexed clients use one page/count contract. An adapter needs to
 // declare its indexed rank source and admission policy.
@@ -32,6 +38,17 @@ func (s *Service) storedSearch(ctx context.Context) (bool, error) {
 		return true, nil
 	}
 	return s.d.StoredSearchReady(ctx)
+}
+
+// searchedLive reports that err comes from an update that hasn't been through all stored
+// items of the plugins' libraries yet, for hours on a slow disk. The stored index can't
+// rank them until then, and the search is answered the way the previous release answered it.
+func (s *Service) searchedLive(ctx context.Context, err error) bool {
+	if !errors.Is(err, core.ErrLibraryPageUnavailable) {
+		return false
+	}
+	p, ok := s.d.PluginLibraries.(interface{ TitleProjectionReady(context.Context) bool })
+	return ok && !p.TitleProjectionReady(ctx)
 }
 
 // Plex keeps its existing hub and descriptive-result presentation. Its
@@ -61,7 +78,7 @@ func (s *Service) indexedResolvedTitles(ctx context.Context, v *core.User, query
 	}
 	ctx = core.WithPublishedAvailability(core.WithExplicitSearch(ctx))
 	page, _, err := s.searchStoredPage(ctx, v, query, types, scope, frontend.ItemQuery{
-		Types: types, SearchView: view, Limit: limit, CatalogueOnly: true,
+		Types: types, SearchView: view, Limit: limit, CatalogueOnly: true, NoTotal: true,
 		// The renderer checks cached Plex ratings too. Apply that check
 		// to stored hits before the page cut, including in global search.
 		Filter: core.Filter{SaferPlexRating: v.MaxContentRating != "" && core.PlexSaferRating(ctx)},
@@ -78,6 +95,11 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 	order := core.SearchPageOrder{
 		Sort: q.Sort, Desc: q.Desc, SeriesTitleSort: q.SeriesTitleSort, EpisodeTitleTieBreak: q.EpisodeTitleTieBreak,
 		StartAt: q.StartAt, AdjacentTo: q.AdjacentTo,
+		NoTotal: q.NoTotal && !q.CheapTotal && !q.CountOnly,
+	}
+	if s.d.Protocol == "jellyfin" || s.d.Protocol == "emby" || s.d.Protocol == "silo" {
+		// They show the number and do not ask for it again.
+		order.TotalWait = searchTotalPatience
 	}
 	order.MatchEpisodeParents = s.d.Protocol == "vela" && q.CatalogueOnly && slices.Equal(q.Types, []core.MediaType{core.TypeShow}) &&
 		slices.Contains(types, core.TypeShow) && !catalog.IsExternalTitleSearch(query)
@@ -333,13 +355,39 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 	if err := s.hydrateStoredPluginSearchPage(ctx, &page, libs, q); err != nil {
 		return frontend.SearchPage{}, false, true, err
 	}
+	if page.Items, err = s.answerableTitles(ctx, v, page.Items); err != nil {
+		return frontend.SearchPage{}, false, true, err
+	}
 	if err := ctx.Err(); err != nil {
 		return frontend.SearchPage{}, false, true, err
 	}
 
 	result := canonicalSearchWindowPage(page, q, pending.Pending())
-	result.TotalExact, result.Page.TotalExact = !result.Pending, !result.Pending
+	result.TotalExact = !result.Pending && !page.NoTotal
+	result.Page.TotalExact = result.TotalExact
 	return result, page.Named, true, nil
+}
+
+// answerableTitles is the last check behind every search answer, the one
+// behind lists and pages: SQL has chosen these titles by the viewer's limits,
+// and here each is asked once more. A title turned down leaves its place
+// empty; a total may count it. Whether a new title waits for a release stays
+// with SQL, which knows the library it was found in: the owner's Radarr can
+// have what the catalogue still holds back.
+func (s *Service) answerableTitles(ctx context.Context, v *core.User, titles []core.Title) ([]core.Title, error) {
+	if len(titles) == 0 {
+		return titles, nil
+	}
+	allowed, err := s.permittedTitles(s.preparePageVisibility(ctx, v, titles), v, titles, s.d.CachedGetMany, nil)
+	if err != nil {
+		return nil, err
+	}
+	keep := make(map[core.RatingKey]bool, len(allowed))
+	for i := range allowed {
+		keep[allowed[i].Key] = true
+	}
+	// The titles as search read them, with their places and scores.
+	return slices.DeleteFunc(titles, func(title core.Title) bool { return !keep[title.Key] }), nil
 }
 
 func (s *Service) hydrateStoredPluginSearchPage(ctx context.Context, page *core.CanonicalSearchPage, libs []core.Library, q frontend.ItemQuery) error {

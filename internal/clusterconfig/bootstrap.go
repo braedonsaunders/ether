@@ -15,6 +15,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/dburl"
+	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -40,6 +41,37 @@ func openPostgres(ctx context.Context, url string, log *slog.Logger, progress fu
 // see config.Store.AttachShared for the options.
 func Attach(ctx context.Context, cfg *config.Store, db *sql.DB, o config.SharedOptions) error {
 	return cfg.AttachShared(ctx, NewShared(db), o)
+}
+
+type initLoggerKey struct{}
+
+func init() {
+	// Database.Clustered requires PostgreSQL. A SQLite source can only
+	// contain remnants of another cluster. Both online moves and Init
+	// run this hook on the verified copy, before any node attaches.
+	store.RegisterRestore("clusterconfig", func(ctx context.Context, _ *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
+		if store.RestoreSourceDialect(ctx) != store.SQLite || store.BackupRestore(ctx) {
+			return nil, nil
+		}
+		return func(ctx context.Context, tx *sql.Tx) error {
+			var replaced bool
+			for _, table := range []string{"clusterconfig_shared", "clusterconfig_secrets", "clusterconfig_join_tokens", "cluster_nodes"} {
+				if !store.RestoreImportedTable(ctx, table) {
+					continue
+				}
+				res, err := tx.ExecContext(ctx, "DELETE FROM "+table)
+				if err != nil {
+					return err
+				}
+				n, _ := res.RowsAffected()
+				replaced = replaced || n > 0
+			}
+			if log, _ := ctx.Value(initLoggerKey{}).(*slog.Logger); replaced && log != nil {
+				log.Warn("Ignored old cluster records from SQLite. Using the current config.json and credentials.")
+			}
+			return nil
+		}, nil
+	})
 }
 
 // InitOptions configure Init.
@@ -125,6 +157,7 @@ func Init(ctx context.Context, o InitOptions) error {
 			}
 		}
 		store.WorkProgress(ctx, "cluster_copy", 0, 0)
+		ctx = context.WithValue(ctx, initLoggerKey{}, log)
 		verifying := false
 		if o.CopyProgress == nil {
 			err = copyDatabase(ctx, lite, pg)
@@ -188,7 +221,7 @@ func Init(ctx context.Context, o InitOptions) error {
 		mode = config.DatabaseModeStandalone
 	} else {
 		store.WorkProgress(ctx, "cluster_settings", 0, 0)
-		if err := Attach(ctx, cfgStore, pg, config.SharedOptions{PollInterval: -1, Logger: log}); err != nil {
+		if err := initShared(ctx, cfgStore, pg, log); err != nil {
 			return setupStage(errSetupSettings, err)
 		}
 	}
@@ -202,6 +235,18 @@ func Init(ctx context.Context, o InitOptions) error {
 		return nil
 	}); err != nil {
 		return setupStage(errSetupSave, err)
+	}
+	return nil
+}
+
+func initShared(ctx context.Context, cfg *config.Store, db *sql.DB, log *slog.Logger) error {
+	if err := Attach(ctx, cfg, db, config.SharedOptions{PollInterval: -1, Logger: log}); err != nil {
+		return err
+	}
+	// Plex issues a new certificate when none is shared, so a damaged file
+	// doesn't undo a finished copy.
+	if err := plextv.SeedSharedCertificate(ctx, filepath.Join(filepath.Dir(cfg.Path()), "certs"), NewSecrets(db, cfg), log); err != nil {
+		log.Warn("cluster init: the plex.direct certificate was not carried over", "err", err)
 	}
 	return nil
 }

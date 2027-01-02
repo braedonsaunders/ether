@@ -3,7 +3,9 @@ package migrate
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 
@@ -68,16 +70,34 @@ func (s *Service) Handler() http.Handler {
 			ID string `json:"id"`
 		}
 		e := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&q)
-		var p Plan
+		var st ImportStatus
 		if e == nil {
-			p, e = s.Import(r.Context(), q.ID)
+			st, e = s.StartImport(r.Context(), q.ID)
 		}
-		reply(w, p, e)
+		reply(w, st, e)
+	})
+	m.HandleFunc("GET /import/{id}", func(w http.ResponseWriter, r *http.Request) {
+		st, e := s.ImportStatus(r.Context(), r.PathValue("id"))
+		if errors.Is(e, sql.ErrNoRows) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]string{"code": "not_found", "message": "import not found"}})
+			return
+		}
+		reply(w, st, e)
+	})
+	// A page that opens or reloads asks what is already under way.
+	m.HandleFunc("GET /jobs", func(w http.ResponseWriter, r *http.Request) {
+		viewer, _ := strconv.ParseInt(r.URL.Query().Get("viewer"), 10, 64)
+		reply(w, s.ViewerJobs(viewer, r.URL.Query().Get("source")), nil)
 	})
 	m.HandleFunc("POST /csv/preview", func(w http.ResponseWriter, r *http.Request) {
 		viewer, _ := strconv.ParseInt(r.URL.Query().Get("viewer"), 10, 64)
 		ctx := context.WithValue(r.Context(), csvLocaleKey{}, rowtext.Locale(r.Header.Get("Accept-Language")))
 		p, e := s.PreviewCSV(ctx, viewer, r.URL.Query().Get("format"), r.URL.Query().Get("kind"), http.MaxBytesReader(w, r.Body, 16<<20))
+		if e == nil {
+			s.jobsMu.Lock()
+			s.forgetImports(viewer, "csv")
+			s.jobsMu.Unlock()
+		}
 		reply(w, p, e)
 	})
 	m.HandleFunc("GET /csv/export", func(w http.ResponseWriter, r *http.Request) {

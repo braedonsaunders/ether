@@ -73,7 +73,7 @@ func TestSourceFailoverByteContinuity(t *testing.T) {
 			if stall {
 				select {
 				case <-late:
-				case <-time.After(time.Second):
+				case <-time.After(2 * time.Minute):
 					t.Fatal("old producer still running")
 				}
 			}

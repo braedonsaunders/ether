@@ -4,12 +4,26 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"path"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
+
+// noteAsked records what a Plex app asked for at each decision and start: the
+// same app asks for HLS or for one continuous stream, and nothing else logs
+// which. The query is left out; it carries the token. A "session" would put the
+// line in the history of a play that may never start.
+func (s *Server) noteAsked(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		pr, q := FromContext(r.Context()), r.URL.Query()
+		s.log.Info("plex app asked", "path", r.URL.Path, "protocol", q.Get("protocol"), "extension", strings.TrimPrefix(path.Ext(r.URL.Path), "."),
+			"appSession", q.Get("session"), "product", pr.Product, "version", pr.Version, "platform", pr.Platform, "platformVersion", pr.PlatformVersion)
+		next(w, r)
+	}
+}
 
 // handleStartHTTP is /video/:/transcode/universal/start (no extension):
 // Plex for Mac / Desktop's protocol=http Matroska stream.
@@ -51,7 +65,7 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !s.startDecisionArmed(r, pr, p) {
 		// admitStart decided; a stop since then ended this delivery.
-		writePlaybackStatus(w, http.StatusBadRequest)
+		s.refuseLateStart(w, r, pr, &p, "decision_no_longer_armed")
 		return
 	}
 	p.protocol = frontend.ProtocolHTTP
@@ -97,7 +111,7 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err, failed := s.transcodes.takeFailure(p.sessionID, pr.User.ID, p.key, s.now()); failed && !errors.Is(err, frontend.ErrPrepareSlow) && !errors.Is(err, frontend.ErrPreparing) && !errors.Is(err, frontend.ErrJobsBusy) {
-		s.log.Info("start playback failed", "key", p.key, "reason", playbackMessage(err), "err", err, "decision", "remembered")
+		s.log.Info("start playback failed", "key", p.key, "reason", s.logReason(pr, err), "err", err, "decision", "remembered")
 		s.writeStartErr(w, r, pr, err)
 		return
 	}
@@ -130,13 +144,31 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 	if entry != nil && entry.key == p.key && entry.userID == pr.User.ID {
 		p.inheritAudioProcessing(expected.audioProcessing)
 	}
-	if !ok || ps == nil || !p.sameSettings(expected) {
+	settings := p
+	if ok && ps != nil && entry.started && !entry.requested.restartEncoder && entry.offset == p.offset && s.progressiveStreamLive(p.sessionID) {
+		// The admitted source fields are stored by prepare, not supplied
+		// by the loader. The source binding was checked above.
+		settings.sourceRevision, settings.sourceRelease = expected.sourceRevision, expected.sourceRelease
+	}
+	if rejoins := ok && ps != nil && entry.started && !entry.requested.restartEncoder && entry.offset == p.offset && settings.sameSettings(expected); !rejoins {
+		// A stream that another server converts ends before a new one starts.
+		// The play goes on, unless it was read from another server.
+		if ender, can := s.currentPlexEncoder().(frontend.ContinuousStreamEnder); can {
+			ender.EndContinuousStream(ctx, p.sessionID)
+		}
+		if ps != nil {
+			if _, alive := s.playback().Session(ps.ID); !alive {
+				ok, ps = false, nil
+			}
+		}
+	}
+	if !ok || ps == nil || !settings.sameSettings(expected) {
 		_, ps, _, err = s.prepare(ctx, startPR, &p)
 		if playbackAdmissionInterrupted(w, r, ctx) {
 			return
 		}
 		if err != nil {
-			s.log.Info("start playback failed", "key", p.key, "reason", playbackMessage(err), "err", err)
+			s.log.Info("start playback failed", "key", p.key, "reason", s.logReason(pr, err), "err", err)
 			s.writeStartErr(w, r, pr, err)
 			return
 		}
@@ -188,7 +220,7 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 				s.notePlexEncoder(p.sessionID, frontend.StreamHTTP, dec, p.offset)
 				unlockEncoder()
 				unlockOwner()
-				w, finish := frontend.TrackEncodedResponse(w, r, s.playback(), ps.ID)
+				w, finish := frontend.TrackEncodedStream(w, r, s.playback(), ps.ID)
 				defer finish()
 				hs.ServeHTTP(w, r)
 				return
@@ -196,11 +228,11 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		s.stopPlexHLS(p.sessionID)
 	}
-	startAt := ps.SourcePosition(p.offset)
+	startAt := ps.SourceResumePosition(p.offset)
 	if restartAt := directRestartOffset(ps, p, entry, priorEntry); restartAt > 0 {
 		startAt = restartAt
 	}
-	hs, err := s.startPlexHLS(ctx, pr.User, ps.ID, p.sessionID, frontend.HLSRequest{
+	q := frontend.HLSRequest{
 		SessionID:        p.sessionID,
 		ReleaseID:        ps.SourceReleaseID(),
 		InputURL:         s.playback().InputURL(ps.ID),
@@ -210,7 +242,8 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 		StartOffset:      startAt,
 		Protocol:         frontend.ProtocolHTTP,
 		CopyTimestamps:   p.copyTimestamps,
-	})
+	}
+	hs, err := s.startPlexHLS(ctx, pr.User, ps.ID, p.sessionID, q)
 	if err != nil {
 		s.writeStartErr(w, r, pr, err)
 		return
@@ -227,9 +260,24 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 	s.bindTranscodeStarted(entry, dec, p.offset)
 	s.progressiveStops.clear(pr.User.ID, pr.ClientID, pr.SessionID, p.key)
 	s.notePlexEncoder(p.sessionID, frontend.StreamHTTP, dec, p.offset)
+	s.saveFilm(ctx, entry, q, hs)
 	unlockEncoder()
 	unlockOwner()
-	w, finish := frontend.TrackEncodedResponse(w, r, s.playback(), ps.ID)
+	w, finish := frontend.TrackEncodedStream(w, r, s.playback(), ps.ID)
 	defer finish()
 	stream.ServeHTTP(w, r)
+}
+
+// progressiveStreamLive reports whether a repeated start can join the running
+// progressive output. A stopped or failed one has to be prepared again.
+func (s *Server) progressiveStreamLive(sessionID string) bool {
+	existing, ok := s.plexHLSSession(sessionID)
+	if !ok || existing == nil || frontend.OutputStopped(existing) {
+		return false
+	}
+	if _, progressive := existing.(frontend.HTTPSession); !progressive {
+		return false
+	}
+	failed, ok := existing.(frontend.ProgressiveFailureSession)
+	return !ok || !failed.ProgressiveFailed()
 }

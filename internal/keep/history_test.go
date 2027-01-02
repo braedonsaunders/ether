@@ -17,7 +17,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-	"weak"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -648,30 +647,6 @@ func TestHistoryCostsReadersNothing(t *testing.T) {
 	}
 }
 
-// Before its step an upgrading server works and records nothing.
-func TestHistoryBeforeMigration(t *testing.T) {
-	db := store.OpenTest(t)
-	ctx := t.Context()
-	must(db.ExecContext(ctx, `ALTER TABLE keep_history RENAME TO keep_later`))
-	must(db.ExecContext(ctx, `UPDATE schema_migrations SET version=926 WHERE component='keep' AND version=26`))
-	clock := &testClock{t: testEpoch, db: testEpoch}
-	s := clock.store(db)
-	j, d := openAdd(t, s, clock, 1)
-	must(s.SettleDispatch(ctx, inline(j), Settlement{DispatchID: d.ID, Receipt: Receipt{Outcome: ReceiptUnsent}}, park))
-	heldFilms(t, s, 2)
-	readAccount(t, s, clock, 2)
-	readAccount(t, s, clock, 2)
-	pruneAll(t, s)
-	if got := historyOf(t, s, j.TitleKey); len(got) != 0 {
-		t.Fatalf("%+v", got)
-	}
-	must(s.RemoveReason(ctx, j.KeepID, must(s.Reasons(ctx, j.KeepID))[0]))
-	must(db.ExecContext(ctx, `ALTER TABLE keep_later RENAME TO keep_history`))
-	must(db.ExecContext(ctx, `UPDATE schema_migrations SET version=26 WHERE component='keep' AND version=926`))
-	must(s.Add(ctx, Keep{TitleKey: core.MovieKey(9)}, owner))
-	wantSaid(t, s, core.MovieKey(9), "kept owner")
-}
-
 // A server of the version before ends a keep and says nothing; a backup
 // brings events without their keep. Their history goes all the same, and
 // that of kept titles stays.
@@ -703,28 +678,11 @@ func TestHistoryPruneIsFenced(t *testing.T) {
 	wantSaid(t, s, core.MovieKey(1))
 }
 
-// While two versions run, the older one settles an add the newer one
-// started and says nothing: the add is not pending for ever. One the older
-// began has its end alone.
-func TestHistoryBesideOlderServer(t *testing.T) {
+// An add whose beginning nobody wrote down has its end alone.
+func TestHistoryEndWithoutItsBeginning(t *testing.T) {
 	s, db, clock := newTestStore(t)
 	ctx := t.Context()
-	j, d := openAdd(t, s, clock, 1)
-	if a := HistoryAttempts(historyOf(t, s, j.TitleKey)); len(a) != 1 || a[0].Result != "pending" {
-		t.Fatalf("%+v", a)
-	}
-	version := func(from, to int) {
-		must(db.ExecContext(ctx, `UPDATE schema_migrations SET version=? WHERE component='keep' AND version=?`, to, from))
-	}
-	version(26, 926)
-	appliedSteps.Delete(appliedStep{weak.Make(db), "keep", 26}) // the older server knows no such step
-	must(clock.store(db).SettleDispatch(ctx, inline(j), Settlement{DispatchID: d.ID, Receipt: Receipt{Outcome: ReceiptRejected}}, park))
-	version(926, 26)
-	wantSaid(t, s, j.TitleKey, "kept owner", "add-started")
-	if a := HistoryAttempts(historyOf(t, s, j.TitleKey)); len(a) != 1 || a[0].Result != "unknown" {
-		t.Fatalf("%+v", a)
-	}
-	j, d = openAdd(t, s, clock, 2)
+	j, d := openAdd(t, s, clock, 2)
 	must(db.ExecContext(ctx, `DELETE FROM keep_history WHERE title_key=?`, int64(j.TitleKey)))
 	must(s.SettleDispatch(ctx, inline(j), Settlement{DispatchID: d.ID, Receipt: Receipt{Outcome: ReceiptRejected}}, park))
 	if a := HistoryAttempts(historyOf(t, s, j.TitleKey)); len(a) != 1 || a[0].Result != "refused" {

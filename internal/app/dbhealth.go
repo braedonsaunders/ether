@@ -224,12 +224,24 @@ type databaseCheck struct {
 
 var errIntegrityDeferred = errors.New("database check deferred until the SQLite upgrade finishes")
 
-// A full SQLite integrity reader pins a snapshot. Upgrade chunks can hit
-// their WAL hold before the scan reaches its own WAL-growth cutoff.
-func (a *App) databaseIntegrityDeferred(ctx context.Context) bool {
-	return a.db != nil && store.DialectOf(a.db) == store.SQLite &&
-		(a.upgradeSpacePending.Load() || store.OnlineUpgrade(ctx, a.db).Pending())
+// databaseStepsPending reports whether steps of an SQLite upgrade are left. A full
+// integrity reader pins a snapshot, and their chunks can hit their WAL hold before the
+// scan reaches its own WAL-growth cutoff.
+func (a *App) databaseStepsPending(ctx context.Context) bool {
+	return a.db != nil && store.DialectOf(a.db) == store.SQLite && store.OnlineUpgrade(ctx, a.db).Pending()
 }
+
+// databaseIntegrityDeferred reports whether a check that nobody asked for has to wait.
+// Returning the space of an upgrade can take weeks where somebody always watches. The
+// check waits a day for it, as a backup does. One that the owner starts doesn't: the
+// space waits for that (databaseBeingChecked).
+func (a *App) databaseIntegrityDeferred(ctx context.Context) bool {
+	return a.databaseStepsPending(ctx) ||
+		a.db != nil && store.DialectOf(a.db) == store.SQLite && a.upgradeSpaceDefersBackup(ctx, time.Now())
+}
+
+// databaseBeingChecked reports whether a check or the database's maintenance runs.
+func (a *App) databaseBeingChecked() bool { return a.integrityChecking.Load() }
 
 func (a *App) databaseUpgrade() *databaseUpgrade {
 	// The progress is counted in memory; this reads no rows.
@@ -370,7 +382,7 @@ func (a *App) checkDatabase(ctx context.Context) (any, error) {
 	if a.db == nil {
 		return nil, fmt.Errorf("database is not available")
 	}
-	if a.databaseIntegrityDeferred(ctx) {
+	if a.databaseStepsPending(ctx) {
 		health := a.databaseHealth()
 		// The upgrade can finish while building the status. This request
 		// still deferred instead of starting a check.
@@ -401,7 +413,7 @@ func (a *App) runDatabaseCheck(run *checkRun) {
 	defer a.publishDashboard()
 	defer run.end()
 	ctx := run.ctx
-	if a.databaseIntegrityDeferred(ctx) {
+	if a.databaseStepsPending(ctx) {
 		return
 	}
 	// The owner's wish also wakes the automatic check, if it rests.
@@ -426,7 +438,7 @@ func (a *App) runDatabaseCheck(run *checkRun) {
 
 // databaseCheckState is the Check of the database status.
 func (a *App) databaseCheckState() *databaseCheck {
-	if a.databaseIntegrityDeferred(context.Background()) {
+	if a.databaseStepsPending(context.Background()) {
 		return &databaseCheck{Deferred: true}
 	}
 	if a.integrityChecking.Load() {
@@ -465,34 +477,55 @@ func (a *App) startDatabaseMonitor(ctx context.Context, rawURL string) error {
 	go func() {
 		defer close(done)
 		defer db.Close()
-		tick := time.NewTicker(time.Second)
-		defer tick.Stop()
-		const failuresBeforeOutage = 3
-		failures := 0
-		for monitorCtx.Err() == nil {
-			check, cancel := context.WithTimeout(monitorCtx, time.Second)
-			err := db.PingContext(check)
-			cancel()
-			if monitorCtx.Err() != nil {
-				return
-			}
+		watchDatabase(monitorCtx, db.PingContext, func(err error) {
+			outage.SetReachable(err == nil)
 			if err == nil {
-				failures = 0
-				outage.SetReachable(true)
 				availability.OK()
 			} else {
-				failures++
-				if failures >= failuresBeforeOutage {
-					outage.SetReachable(false)
-					availability.Fail(err)
-				}
+				availability.Fail(err)
 			}
-			select {
-			case <-monitorCtx.Done():
-				return
-			case <-tick.C:
-			}
-		}
+		})
 	}()
 	return nil
+}
+
+// watchDatabase asks the database every second and tells whether it can be reached.
+// Three seconds without an answer are an outage.
+//
+// A question that ran out of time gives the next one longer. The connection is lost with
+// it, and a server that takes a quarter of a second for each answer needs more than a
+// second to open another: asked for one second at a time, it stayed out of reach for good
+// after a single halt.
+func watchDatabase(ctx context.Context, ping func(context.Context) error, tell func(error)) {
+	const failuresBeforeOutage = 3
+	failures, seconds := 0, 1
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for ctx.Err() == nil {
+		check, cancel := context.WithTimeout(ctx, time.Duration(seconds)*time.Second)
+		err := ping(check)
+		late := check.Err() != nil
+		cancel()
+		if ctx.Err() != nil {
+			return
+		}
+		switch {
+		case err == nil:
+			failures, seconds = 0, 1
+			tell(nil)
+		case late:
+			failures += seconds
+			seconds = min(2*seconds, 4)
+		default:
+			failures++
+		}
+		if failures >= failuresBeforeOutage {
+			tell(err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
 }

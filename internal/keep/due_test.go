@@ -176,44 +176,6 @@ func TestDueAtFollowsEveryWrite(t *testing.T) {
 	}
 }
 
-// Migration 3 fills due_at and the park class for the jobs already stored:
-// every passive wait stored before it waits for evidence.
-func TestDueAtBackfill(t *testing.T) {
-	s, db, clock := newTestStore(t)
-	ctx := t.Context()
-	now := must(s.DatabaseTime(ctx))
-	for i, j := range []Job{
-		{}, {RetryAt: now.Add(time.Hour)},
-		{Status: JobParked, WaitUntil: now.Add(time.Minute)},
-		{Status: JobParked, WaitUntil: now.Add(time.Minute), RetryAt: now.Add(time.Hour)},
-		{Status: JobParked, WaitUntil: now.Add(time.Hour), RetryAt: now.Add(time.Minute)},
-		{Status: JobParked, WaitUntil: Passive, Park: ParkEvidence, Reason: ReasonUnverified},
-		{Status: JobParked, WaitUntil: Passive, Park: ParkEvidence, Reason: ReasonPicked},
-		{Status: JobParked, WaitUntil: Passive, Park: ParkEvidence},
-		{Status: JobRunning, OwnerNode: "a", LeaseUntil: clock.t.Add(time.Hour)},
-		{Status: JobDone}, {Status: JobFailed}, {Status: JobCancelled},
-	} {
-		episodeJob(t, s, 7, i+1, j)
-	}
-	for _, q := range []string{
-		`DROP INDEX keep_jobs_due_at`, `DROP INDEX keep_jobs_rank`, `DROP INDEX keep_jobs_lease`, `DROP INDEX keep_jobs_owner`, `DROP INDEX keep_jobs_parked`,
-		`ALTER TABLE keep_jobs DROP COLUMN due_at`, `ALTER TABLE keep_jobs DROP COLUMN park`,
-		`CREATE INDEX keep_jobs_due ON keep_jobs(status,retry_at,wait_until,id) WHERE status IN ('queued','waiting')`,
-		`DELETE FROM schema_migrations WHERE component='keep' AND version=3`,
-	} {
-		must(db.ExecContext(ctx, q))
-	}
-	check(t, store.Migrate(ctx, db))
-	var filled, evidence, permanent int
-	check(t, db.QueryRowContext(ctx, `SELECT COUNT(due_at), SUM(CASE WHEN park='evidence' THEN 1 ELSE 0 END), SUM(CASE WHEN park='permanent' THEN 1 ELSE 0 END) FROM keep_jobs`).Scan(&filled, &evidence, &permanent))
-	// Before migration 3 only evidence waits were passive: the runner
-	// parked nothing for good.
-	if filled != 5 || evidence != 3 || permanent != 0 {
-		t.Fatalf("%d jobs due, %d evidence and %d permanent parks; want 5, 3 and 0", filled, evidence, permanent)
-	}
-	checkDue(t, db, "migration")
-}
-
 // A binding or unbinding cancels the title's permanent park outright; a
 // rekey keeps the job's intent and releases it with the binding revisions
 // the rekey wrote. Other titles and evidence waits stay as they are.

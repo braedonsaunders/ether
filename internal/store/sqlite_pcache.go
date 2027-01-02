@@ -57,6 +57,13 @@ type sqliteCache struct {
 	pages               map[uint32]*sqliteCachedPage
 	lru                 list.List // unpinned pages, most recently unpinned first
 
+	// The pages' memory, in blocks of this cache's own (sqlitePageBlock).
+	// open has a free slot; spare is one whole block kept for the next page.
+	slotSize types.Size_t
+	blocks   map[*sqlitePageBlock]struct{}
+	open     []*sqlitePageBlock
+	spare    *sqlitePageBlock
+
 	// Deletion can leave this upper bound high. Truncate recomputes it
 	// during any sweep, so discard and LRU eviction never need a scan.
 	maxKey uint32
@@ -66,7 +73,31 @@ type sqliteCachedPage struct {
 	stub, buf, extra uintptr
 	key              uint32
 	lru              *list.Element // nil while pinned
+	block            *sqlitePageBlock
+	slot             uint32
 }
+
+// sqlitePageBlock is one allocation that holds the buffer, the extra space
+// and the stub of several pages of one cache.
+//
+// libc's allocator hands small requests out of slabs that every connection
+// shares, and gives a slab back only when nothing in it is used. Pages that
+// were allocated one by one, while several connections filled their caches,
+// lay side by side in those slabs: closing thirteen of sixteen connections
+// returned a quarter of their page cache and kept the rest resident for as
+// long as a neighbour's page stayed. A block is a region of its own, so a
+// cache that is destroyed, or shrinks, returns what it held.
+type sqlitePageBlock struct {
+	mem  uintptr
+	free []uint32 // slots nobody uses
+	open int      // its place in sqliteCache.open, or -1
+}
+
+// sqlitePageBlockBytes is what a block asks of the allocator: more than its
+// largest slab slot, and just under a power of two, to which it rounds up.
+const sqlitePageBlockBytes = 256<<10 - 64
+
+func sqliteRound8(n types.Size_t) types.Size_t { return (n + 7) &^ 7 }
 
 // SQLite sees the leading sqlite3_pcache_page fields. The trailing key lets
 // xUnpin find the entry without a second map keyed by the stub address.
@@ -85,7 +116,9 @@ func createSQLitePCache(_ *libc.TLS, pageSize, extraSize, purgeable int32) uintp
 		purgeable: purgeable != 0,
 		wait:      upgradePageCacheWait(purgeable != 0),
 		pages:     make(map[uint32]*sqliteCachedPage),
+		blocks:    make(map[*sqlitePageBlock]struct{}),
 	}
+	c.slotSize = sqliteRound8(c.pageSize) + sqliteRound8(c.extraSize) + sqliteRound8(types.Size_t(unsafe.Sizeof(sqlitePageStub{})))
 
 	r := &sqlitePageCache
 	r.mu.Lock()
@@ -237,9 +270,10 @@ func destroySQLitePCache(_ *libc.TLS, handle uintptr) {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, p := range c.pages {
-		c.free(p)
+	for b := range c.blocks {
+		libc.Xfree(c.tls, b.mem)
 	}
+	c.pages, c.blocks, c.open, c.spare = nil, nil, nil, nil
 	c.tls.Close()
 }
 
@@ -255,27 +289,46 @@ func shrinkSQLitePCache(_ *libc.TLS, handle uintptr) {
 }
 
 func (c *sqliteCache) allocate(key uint32) *sqliteCachedPage {
-	buf := libc.Xmalloc(c.tls, c.pageSize)
-	if buf == 0 {
-		return nil
+	if len(c.open) == 0 {
+		b := c.spare
+		if c.spare = nil; b == nil {
+			if b = c.newBlock(); b == nil {
+				return nil
+			}
+		}
+		b.open = 0
+		c.open = append(c.open, b)
 	}
+	b := c.open[len(c.open)-1]
+	slot := b.free[len(b.free)-1]
+	if b.free = b.free[:len(b.free)-1]; len(b.free) == 0 {
+		b.open = -1
+		c.open = c.open[:len(c.open)-1]
+	}
+	buf := b.mem + uintptr(slot)*uintptr(c.slotSize)
+	extra := buf + uintptr(sqliteRound8(c.pageSize))
+	stub := extra + uintptr(sqliteRound8(c.extraSize))
 	// SQLite checks the beginning of pExtra to detect a fresh page.
-	extra := libc.Xcalloc(c.tls, 1, c.extraSize)
-	if extra == 0 {
-		libc.Xfree(c.tls, buf)
-		return nil
-	}
-	stub := libc.Xmalloc(c.tls, types.Size_t(unsafe.Sizeof(sqlitePageStub{})))
-	if stub == 0 {
-		libc.Xfree(c.tls, extra)
-		libc.Xfree(c.tls, buf)
-		return nil
-	}
+	libc.Xmemset(c.tls, extra, 0, c.extraSize)
 	libc.AssignPtrUintptr(stub+unsafe.Offsetof(sqlite3.Tsqlite3_pcache_page{}.FpBuf), buf)
 	libc.AssignPtrUintptr(stub+unsafe.Offsetof(sqlite3.Tsqlite3_pcache_page{}.FpExtra), extra)
 	libc.AssignPtrUint32(stub+sqlitePageStubKey, key)
 	sqlitePageCache.alloc.Add(1)
-	return &sqliteCachedPage{stub: stub, buf: buf, extra: extra, key: key}
+	return &sqliteCachedPage{stub: stub, buf: buf, extra: extra, key: key, block: b, slot: slot}
+}
+
+func (c *sqliteCache) newBlock() *sqlitePageBlock {
+	slots := max(1, sqlitePageBlockBytes/c.slotSize)
+	mem := libc.Xmalloc(c.tls, slots*c.slotSize)
+	if mem == 0 {
+		return nil
+	}
+	b := &sqlitePageBlock{mem: mem, free: make([]uint32, slots), open: -1}
+	for i := range b.free {
+		b.free[i] = uint32(len(b.free) - 1 - i) // lowest address first
+	}
+	c.blocks[b] = struct{}{}
+	return b
 }
 
 func (c *sqliteCache) pin(p *sqliteCachedPage) {
@@ -292,9 +345,26 @@ func (c *sqliteCache) remove(p *sqliteCachedPage) {
 }
 
 func (c *sqliteCache) free(p *sqliteCachedPage) {
-	libc.Xfree(c.tls, p.buf)
-	libc.Xfree(c.tls, p.extra)
-	libc.Xfree(c.tls, p.stub)
+	b := p.block
+	if b.free = append(b.free, p.slot); b.open < 0 {
+		b.open = len(c.open)
+		c.open = append(c.open, b)
+	}
+	if len(b.free) < cap(b.free) {
+		return
+	}
+	// Nothing of the block is used. One such block waits for the next page,
+	// so that a cache at its limit does not return and ask for the same
+	// region with every page it exchanges.
+	last := c.open[len(c.open)-1]
+	c.open[b.open], last.open = last, b.open
+	c.open, b.open = c.open[:len(c.open)-1], -1
+	if c.spare == nil {
+		c.spare = b
+		return
+	}
+	delete(c.blocks, b)
+	libc.Xfree(c.tls, b.mem)
 }
 
 func (c *sqliteCache) evictOldest() bool {

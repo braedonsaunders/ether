@@ -136,7 +136,7 @@ export const STREAM_LIMITS: FieldGroup[] = localized(() => [
         kind: "select",
         defaultValue: "auto",
         help: t(
-          "This setting applies to all playback apps. In Auto, an app can play straight from the source to save upload bandwidth or start sooner. Ether does not count this traffic in its bandwidth stats. TorBox files always play through Ether.",
+          "This setting applies to all playback apps. In Auto, an app can play straight from the source to save upload bandwidth or start sooner. Ether does not count this traffic in its bandwidth stats. It covers add-on and Debridge files. Real-Debrid, AllDebrid and Premiumize are chosen on the debrid account; files from TorBox and other debrid services play through Ether. A link that contains your account's key never leaves Ether.",
         ),
         options: [
           { value: "relay", label: t("Relay through Ether") },
@@ -400,7 +400,7 @@ export const CATALOG: FieldGroup[] = localized(() => [
     title: t("What's browsable"),
     description: t("Hide obscure titles from libraries. They stay searchable."),
     fields: [
-      { key: "includeAdult", label: t("Include adult titles"), kind: "bool" },
+      { key: "includeAdult", label: t("Include erotic films and shows"), kind: "bool" },
       {
         key: "hideFranchiseCollections",
         label: t("Hide automatic franchise collections"),
@@ -565,6 +565,15 @@ export const TRANSCODE: FieldGroup[] = localized(() => {
     help: t("Show thumbnails when scrubbing."),
   };
 
+  const SEEK_PREVIEWS_AHEAD = {
+    key: "seekPreviewsAhead",
+    label: t("Thumbnails ahead of time"),
+    kind: "bool" as const,
+    help: t(
+      "Makes thumbnails before anyone seeks, from video that has already loaded. Each one takes some processor time, and playing always goes first.",
+    ),
+  };
+
   const VIDEO_TRANSCODING = {
     key: "videoTranscoding",
     label: t("Video transcoding"),
@@ -669,7 +678,7 @@ export const TRANSCODE: FieldGroup[] = localized(() => {
     {
       id: "convert",
       title: t("Converting for the app"),
-      fields: [SEEK_PREVIEWS, VIDEO_TRANSCODING, HW_ACCEL],
+      fields: [SEEK_PREVIEWS, SEEK_PREVIEWS_AHEAD, VIDEO_TRANSCODING, HW_ACCEL],
       more: [
         {
           key: "plexMediaDir",
@@ -1012,6 +1021,7 @@ export const SPIKE: FieldGroup[] = localized(() => [
     title: t("Test playback with a local file"),
     description: t("Play a local file in Plex to see if the problem is the app or the stream."),
     fields: [
+      { key: "enabled", label: t("Serve test files"), kind: "bool" },
       {
         key: "localFiles",
         label: t("Test files"),

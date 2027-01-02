@@ -35,40 +35,40 @@ func LoadRelated(ctx context.Context, viewer *core.User, visibility Visibility, 
 		}
 		out := make([]RelatedCandidate, 0, len(rows))
 		more := false
-		var ordinary, matches, collections []core.Title
+		var ordinary, whole []core.Title // whole rows keep titles that another row has too
 		for _, row := range rows {
 			switch {
-			case core.IsDetailCollectionRow(row.ID):
-				collections = append(collections, row.Items...)
-			case core.IsTMDBMatchRow(row.ID):
-				matches = append(matches, row.Items...)
+			case core.IsDetailCollectionRow(row.ID), core.IsTMDBMatchRow(row.ID):
+				whole = append(whole, row.Items...)
 			default:
 				ordinary = append(ordinary, row.Items...)
 			}
 		}
 		visible := visibility.VisibleTitleMask(ctx, viewer, ordinary)
-		matchCtx, admitted := visibility.AdmitTitles(ctx, viewer, matches)
+		wholeCtx, admitted := visibility.AdmitTitles(ctx, viewer, whole)
 		available := make(map[core.RatingKey]bool, len(admitted))
 		if len(admitted) > 0 {
-			for _, item := range visibility.Available(matchCtx, viewer, admitted) {
+			for _, item := range visibility.Available(wholeCtx, viewer, admitted) {
 				available[item.Key] = true
 			}
 		}
-		collectionCtx := visibility.PrepareTitles(core.WithDetailCollectionPolicy(ctx), viewer, collections)
 		for _, row := range rows {
 			var items []core.Title
 			switch {
 			case core.IsDetailCollectionRow(row.ID):
 				for _, item := range row.Items {
-					if visibility.Playable(collectionCtx, viewer, &item) {
+					if available[item.Key] && visibility.Playable(wholeCtx, viewer, &item) {
 						items = append(items, item)
 					}
+				}
+				if core.DetailCollectionAlone(items, row.Current) {
+					items = nil
 				}
 				items = core.LimitDetailCollection(items, row.Current, count)
 			case core.IsTMDBMatchRow(row.ID):
 				rowSeen := map[core.RatingKey]bool{row.Current: true}
 				for _, item := range row.Items {
-					if !rowSeen[item.Key] && available[item.Key] && visibility.Playable(matchCtx, viewer, &item) {
+					if !rowSeen[item.Key] && available[item.Key] && visibility.Playable(wholeCtx, viewer, &item) {
 						rowSeen[item.Key] = true
 						items = append(items, item)
 						if count > 0 && len(items) >= count {

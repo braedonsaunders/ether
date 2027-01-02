@@ -750,8 +750,8 @@ func (a *App) handleDatabaseTransition(kind string) http.HandlerFunc {
 				drain.SetDraining(false)
 			}
 		}()
-		if a.activeSessionCount() > 0 {
-			fail(409, extend.T("Wait for active streams to finish, then try again.").Source)
+		if a.restartActive() > 0 {
+			fail(409, inUse)
 			return
 		}
 		st := databaseMoveStatus{Kind: kind, State: "running", Stage: "backup"}

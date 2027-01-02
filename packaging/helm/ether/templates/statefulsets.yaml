@@ -92,6 +92,9 @@ spec:
             {{- if hasKey (default dict $resources.limits) "nvidia.com/gpu" }}
             - {name: NVIDIA_DRIVER_CAPABILITIES, value: "compute,video,utility"}
             {{- end }}
+            {{- with $root.Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           ports:
             {{- if has $role (list "full" "server" "delivery") }}
             - {name: public, containerPort: 32400}
@@ -122,6 +125,9 @@ spec:
             - {name: database, mountPath: /run/ether/database, readOnly: true}
             - {name: cluster, mountPath: /run/ether/cluster, readOnly: true}
             - {name: authority, mountPath: /run/ether/authority, readOnly: true}
+            {{- with $root.Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
       volumes:
         - name: deployment
           configMap: {name: {{ include "ether.name" $root }}-{{ $role }}}
@@ -150,6 +156,9 @@ spec:
         {{- if eq $cache.type "emptyDir" }}
         - name: cache
           emptyDir: {sizeLimit: {{ $cache.size | quote }}}
+        {{- end }}
+        {{- with $root.Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
         {{- end }}
   volumeClaimTemplates:
     - metadata: {name: data}

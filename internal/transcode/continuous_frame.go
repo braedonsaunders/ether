@@ -15,9 +15,9 @@ import (
 // outside the budget so consumers can always make progress.
 //
 // rawLookaheadBytes holds three kinds of charge: fixed queue depths
-// (ReserveRawLookahead), guarantees (GuaranteeRawLookahead) and optional
-// per-picture charges (TryRawLookahead). What they leave is the elastic pool
-// that decoded-input queues share evenly per output (RawShare).
+// (ReserveRawLookahead), guarantees (GuaranteeRawLookahead) and the pictures
+// waiting for an encoder (RawBacklog). What they leave is the elastic pool that
+// decoded-input queues share evenly per output (RawShare).
 var rawLookaheadBytes atomic.Int64
 
 // rawFixedBytes is the part of rawLookaheadBytes held by fixed depths and
@@ -80,19 +80,6 @@ func ReserveRawLookahead(format RawFormat, minimum, preferred int) (int, func())
 	}
 }
 
-// TryRawLookahead accounts for an optional picture in a nonblocking queue.
-// ReleaseRawLookahead returns the same charge when it leaves that queue.
-// The outputs' decoded-input allowances (RawShare) are reserved against it,
-// so an optional charge never takes lookahead a decoder is entitled to.
-func TryRawLookahead(size int64) bool {
-	claimed := rawElasticClaim()
-	if rawLookaheadBytes.Add(size)+claimed <= rawLookaheadLimit() {
-		return true
-	}
-	ReleaseRawLookahead(size)
-	return false
-}
-
 // GuaranteeRawLookahead charges memory that must always be available, such as
 // the pictures an output's encoders may still be taking when its next tick
 // is published. It is never refused: elastic decoded-input queues give way
@@ -117,8 +104,8 @@ func ReleaseRawLookahead(size int64) {
 }
 
 // rawLookaheadLimit scales with what the running outputs need: their fixed
-// buffers plus one second of decoded pictures each at its own format
-// (RawShare). With few or small outputs it stays at the floor, which a
+// buffers plus one second of decoded pictures each at its own format (RawShare),
+// and one second in front of each encoder (RawBacklog). With few or small outputs it stays at the floor, which a
 // low-memory host still caps at a sixteenth of its optional memory; it only
 // grows above that while outputs need it, and never past an eighth.
 func rawLookaheadLimit() int64 {

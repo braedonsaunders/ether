@@ -88,7 +88,9 @@ func measureIndex(titles []measureTitle) *titleIndex {
 		}
 		b.add(names)
 	}
-	b.finish(ix)
+	if err := b.finish(context.Background(), ix); err != nil {
+		panic(err)
+	}
 	return ix
 }
 

@@ -92,7 +92,9 @@ func TestPreparedAutoRanksReadySourcesBeforeLiveSearchFinishes(t *testing.T) {
 		wantCopy       bool
 		videoOff       bool
 		preferredAudio bool
+		checkOnly      bool
 	}{
+		{name: "a check of the copies alone does not hold the start back", mode: "strong", checkOnly: true},
 		{name: "only prefers SDR copy with the encoder available", mode: "only", wantCopy: true},
 		{name: "strong keeps higher-scoring UHD", mode: "strong"},
 		{name: "iPhone starts the prepared release with a cold cache", mode: "strong", mobile: true},
@@ -171,19 +173,40 @@ func TestPreparedAutoRanksReadySourcesBeforeLiveSearchFinishes(t *testing.T) {
 						return decide(info, res)
 					},
 				})
+				if tc.checkOnly {
+					ctx = core.WithSourceDecision(ctx, core.SourceDecision{
+						Options:        core.DecideOptions{AudioStream: 2, SubtitleStream: -1},
+						CheckVideoCopy: func(context.Context, *core.PlaySession) error { return nil },
+						CheckOnly:      true,
+					})
+				}
+				type outcome struct {
+					res *core.Resolution
+					err error
+				}
+				answer := make(chan outcome, 1)
+				go func() {
+					res, err := s.RecheckPreparedAuto(ctx, core.ResolveRequest{Title: title, Client: caps},
+						&core.Resolution{Release: dv, NZB: []byte("stored-payload"), HealthVerified: true})
+					answer <- outcome{res, err}
+				}()
 				var got *core.Resolution
 				var err error
-				go func() {
-					got, err = s.RecheckPreparedAuto(ctx, core.ResolveRequest{Title: title, Client: caps},
-						&core.Resolution{Release: dv, NZB: []byte("stored-payload"), HealthVerified: true})
-				}()
-				synctest.Wait()
+				settle := func() {
+					synctest.Wait()
+					select {
+					case o := <-answer:
+						got, err = o.res, o.err
+					default:
+					}
+				}
+				settle()
 				if tc.preferredAudio {
 					if got != nil || err != nil {
 						t.Fatalf("selected wrong audio before live results: %+v, %v", got, err)
 					}
 					close(finish)
-					synctest.Wait()
+					settle()
 					if err != nil || got == nil || got.Release.ID != later.ID {
 						t.Fatalf("after live search got %+v, %v, want %q", got, err, later.ID)
 					}
@@ -192,6 +215,13 @@ func TestPreparedAutoRanksReadySourcesBeforeLiveSearchFinishes(t *testing.T) {
 				wantID, wantPayload := dv.ID, "stored-payload"
 				if tc.wantCopy {
 					wantID, wantPayload = hdID, "nzb:"+hdID
+					// The 1080p copy is below the cutoff: it waits for the
+					// indexers, and plays when none has answered in time.
+					if got != nil || err != nil {
+						t.Fatalf("a copy below the cutoff skipped discovery: %+v, %v", got, err)
+					}
+					time.Sleep(core.PlayStartBudget + time.Second)
+					settle()
 				}
 				if err != nil || got == nil || got.Release.ID != wantID || string(got.NZB) != wantPayload {
 					t.Fatalf("before releasing live search got %+v, %v, want ready release %q", got, err, wantID)
@@ -200,7 +230,7 @@ func TestPreparedAutoRanksReadySourcesBeforeLiveSearchFinishes(t *testing.T) {
 					t.Fatal("live results appeared in cache before the indexer answered")
 				}
 				close(finish)
-				synctest.Wait()
+				settle()
 				if results, ok := s.peekSearchCacheFor(searchRequestFor(title)); !ok || len(results) != 1 || results[0].ID != "later" {
 					t.Fatalf("background discovery did not populate the cache: %+v, hit=%t", results, ok)
 				}
@@ -232,7 +262,7 @@ func TestPreparedAutoMobileQualificationGuards(t *testing.T) {
 	}
 	probed := func(r core.Release) (core.MediaInfo, bool) {
 		video := core.StreamInfo{Type: "video", Codec: "h264", Width: 1920, Height: 1080}
-		if r.ID == dv.ID {
+		if r.ID == dv.ID || r.ID == "debrid-uhd" {
 			video = core.StreamInfo{Type: "video", Codec: "hevc", Width: 3840, Height: 2160}
 		}
 		return core.MediaInfo{Container: "mkv", Streams: []core.StreamInfo{
@@ -333,8 +363,9 @@ func TestPreparedAutoMobileQualificationGuards(t *testing.T) {
 	t.Run("debrid payload validates expiry and provider allowlist", func(t *testing.T) {
 		clock := &fakeClock{t: time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)}
 		debridRel := withParsed(core.Release{
-			ID: "debrid-hd", Protocol: core.ProtocolTorrent,
-			Name: "Dune.2021.1080p.BluRay.x264-DEBRID", Size: 12000 << 20,
+			// Only a copy at the cutoff starts before discovery.
+			ID: "debrid-uhd", Protocol: core.ProtocolTorrent,
+			Name: "Dune.2021.2160p.UHD.BluRay.x265-DEBRID", Size: 40000 << 20,
 			InfoHash:     "0123456789abcdef0123456789abcdef01234567",
 			DebridCached: []string{config.DebridRealDebrid},
 		})
@@ -972,5 +1003,38 @@ func TestPlaybackHealthJoinsCheckUntilVerdict(t *testing.T) {
 				t.Errorf("admission = %v, want ErrArticleMissing", err)
 			}
 		}
+	})
+}
+
+// Once a copy of a title turned out to be broken, only what passed a check after that is
+// still taken as whole, and one new check is enough.
+func TestAnOldPassedCheckIsDoubtedAfterACopyBroke(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		whole := true
+		s := New(nil, preparedHealthFunc(func(context.Context, []byte) (bool, error) {
+			calls.Add(1)
+			return whole, nil
+		}), nil, testCfg(), Options{})
+		defer s.Close()
+		ctx := core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback)
+		check := func(ctx context.Context, verified bool, want error, wantCalls int32) {
+			t.Helper()
+			res := &core.Resolution{Release: core.Release{ID: "copy", Protocol: core.ProtocolUsenet}, NZB: []byte("payload"), HealthVerified: verified}
+			if err := s.VerifyPlaybackResolution(ctx, res); !errors.Is(err, want) || calls.Load() != wantCalls {
+				t.Fatalf("answer %v after %d checks, want %v after %d", err, calls.Load(), want, wantCalls)
+			}
+		}
+		check(ctx, false, nil, 1)
+		time.Sleep(time.Second)
+		check(ctx, false, nil, 1)
+		doubt := core.WithHealthSince(ctx, time.Now())
+		time.Sleep(time.Second)
+		check(doubt, true, nil, 2)
+		check(doubt, true, nil, 2)
+		whole = false
+		later := core.WithHealthSince(ctx, time.Now())
+		time.Sleep(time.Second)
+		check(later, true, core.ErrArticleMissing, 3)
 	})
 }

@@ -213,7 +213,7 @@ func (g *Grants) RevokeSurface(ctx context.Context, viewerID int64, surface, has
 		return false, err
 	}
 	if n == 1 {
-		g.noteRevocation()
+		g.noteRevocation(viewerID)
 		return true, nil
 	}
 	return false, nil

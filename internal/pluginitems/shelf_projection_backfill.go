@@ -3,6 +3,7 @@ package pluginitems
 import (
 	"context"
 	"database/sql"
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -31,18 +32,5 @@ func shelfProjectionItemPage(ctx context.Context, tx *sql.Tx, after string, lock
 	if lock {
 		query += " FOR SHARE"
 	}
-	rows, err := tx.QueryContext(ctx, query, after, store.ChunkRows(ctx, shelfProjectionItemChunk))
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var refs []string
-	for rows.Next() {
-		var ref string
-		if err := rows.Scan(&ref); err != nil {
-			return nil, err
-		}
-		refs = append(refs, ref)
-	}
-	return refs, rows.Err()
+	return rowset.Values[string](tx.QueryContext(ctx, query, after, store.ChunkRows(ctx, shelfProjectionItemChunk)))
 }

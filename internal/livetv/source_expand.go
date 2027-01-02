@@ -35,6 +35,10 @@ func (s *Service) expandProgramSource(ctx context.Context, src *ProgramSource, d
 		}
 		var titles []core.Title
 		titles, err = s.o.Catalog.Grandchildren(ctx, src.ShowKey)
+		if errors.Is(err, core.ErrNotFound) && len(src.Items) > 0 {
+			// The series no longer exists at its provider. The channel keeps its episodes.
+			return append([]Item(nil), src.Items...), nil
+		}
 		for _, title := range titles {
 			if title.Type == core.TypeEpisode && !title.Adult && title.Runtime > 0 && (title.Season > src.StartSeason || title.Season == src.StartSeason && title.Episode >= src.StartEpisode) {
 				items = append(items, itemFromTitle(title))

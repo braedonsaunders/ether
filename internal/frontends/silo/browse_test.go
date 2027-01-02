@@ -372,6 +372,8 @@ func TestBrowseAndMutationsUseViewer(t *testing.T) {
 	viewer := &frontend.Viewer{ID: 5}
 	key := frontend.RatingKey(1000000000000001)
 	var played, dismissed frontend.RatingKey
+	var seen frontend.ContinueCard
+	var overtaken bool
 	var excluded bool
 	ident := frontendtest.Identity{ResolveFunc: func(_ context.Context, s string) (*frontend.Viewer, error) {
 		if s != "grant" {
@@ -403,15 +405,15 @@ func TestBrowseAndMutationsUseViewer(t *testing.T) {
 		}
 		played = k
 		return nil
-	}, RemoveFromContinueFunc: func(_ context.Context, v *frontend.Viewer, k frontend.RatingKey) error {
+	}, DismissContinueFunc: func(_ context.Context, v *frontend.Viewer, k frontend.RatingKey, card frontend.ContinueCard) (bool, error) {
 		if v.ID != 5 {
 			t.Fatal("wrong dismissal owner")
 		}
 		if k != key {
-			return frontend.ErrNotFound
+			return false, frontend.ErrNotFound
 		}
-		dismissed = k
-		return nil
+		dismissed, seen = k, card
+		return !overtaken, nil
 	}, SetNotInterestedFunc: func(_ context.Context, v *frontend.Viewer, k frontend.RatingKey, on bool) error {
 		if v.ID != 5 {
 			t.Fatal("wrong exclusion owner")
@@ -473,14 +475,37 @@ func TestBrowseAndMutationsUseViewer(t *testing.T) {
 	if w := call("PUT", "/api/v2/not-interested/"+ids.RatingKeyGUID(key+1)); w.Code != 404 || excluded {
 		t.Fatalf("hidden exclusion %d", w.Code)
 	}
-	if w := call("PUT", "/api/v2/home/dismissals/next_up/"+ids.RatingKeyGUID(key)); w.Code != 204 || dismissed != key {
-		t.Fatalf("dismiss %d %d", w.Code, dismissed)
+	dismiss := func(surface string, k frontend.RatingKey, body string) int {
+		r := httptest.NewRequest("PUT", "/api/v2/home/dismissals/"+surface+"/"+ids.RatingKeyGUID(k), strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer grant")
+		w := httptest.NewRecorder()
+		inst.Handler().ServeHTTP(w, r)
+		return w.Code
 	}
-	if w := call("PUT", "/api/v2/home/dismissals/watchlist/"+ids.RatingKeyGUID(key)); w.Code != 404 {
-		t.Fatalf("unknown dismissal surface %d", w.Code)
+	if code := dismiss("next_up", key, `{"series_id":"show"}`); code != 204 || dismissed != key || !seen.ProgressAt.IsZero() {
+		t.Fatalf("next up dismissal %d %d %v", code, dismissed, seen)
 	}
-	if w := call("PUT", "/api/v2/home/dismissals/continue_watching/"+ids.RatingKeyGUID(key+1)); w.Code != 404 {
-		t.Fatalf("hidden dismissal %d", w.Code)
+	at := time.Date(2026, 12, 21, 9, 10, 52, 543000000, time.UTC)
+	if code := dismiss("continue_watching", key, `{"progress_updated_at":"2026-12-21T09:10:52.543Z"}`); code != 204 || !seen.ProgressAt.Equal(at) {
+		t.Fatalf("continue dismissal %d %v", code, seen)
+	}
+	// A card overtaken by newer progress still answers 204, so the app reads
+	// Home again and shows the newer card.
+	overtaken = true
+	if code := dismiss("continue_watching", key, `{"progress_updated_at":"2026-12-21T09:10:52.543Z"}`); code != 204 {
+		t.Fatalf("overtaken dismissal %d", code)
+	}
+	if code := dismiss("watchlist", key, `{"series_id":"show"}`); code != 404 {
+		t.Fatalf("unknown dismissal surface %d", code)
+	}
+	if code := dismiss("next_up", key+1, `{"series_id":"show"}`); code != 404 {
+		t.Fatalf("hidden dismissal %d", code)
+	}
+	dismissed = 0
+	for surface, body := range map[string]string{"continue_watching": `{"series_id":"show"}`, "next_up": `{}`} {
+		if code := dismiss(surface, key, body); code != 422 || dismissed != 0 {
+			t.Fatalf("%s without its anchor: %d %d", surface, code, dismissed)
+		}
 	}
 }
 

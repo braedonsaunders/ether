@@ -116,7 +116,7 @@ func NewService(client *http.Client) *Service {
 // NewServiceWithOptions returns a Service built from o.
 func NewServiceWithOptions(o Options) *Service {
 	if o.Client == nil {
-		o.Client = egress.Client(egress.CapStremio, defaultTimeout)
+		o.Client = (&safefetch.Guard{}).OwnerClient(egress.Client(egress.CapStremio, defaultTimeout))
 	}
 	if o.NZBClient == nil {
 		o.NZBClient = (&safefetch.Guard{}).Client(egress.Client(egress.CapStremio, nzbTimeout))
@@ -170,8 +170,17 @@ func (s *Service) Backend(cfg config.Indexer) (newznab.Backend, error) {
 
 // Test checks that the addon at cfg.URL can be searched.
 func (s *Service) Test(ctx context.Context, cfg config.Indexer) error {
-	_, err := FetchManifest(ctx, s.client, cfg.URL)
+	base, err := BaseURL(cfg.URL)
+	if err != nil {
+		return err
+	}
+	_, err = FetchManifest((&Backend{base: base}).owned(ctx), s.client, cfg.URL)
 	return err
+}
+
+// owned names the add-on's address as the owner's, for the way there (OwnerClient).
+func (b *Backend) owned(ctx context.Context) context.Context {
+	return safefetch.WithTrustedOrigin(ctx, b.base.String())
 }
 
 // Search implements newznab.Backend. Movies are looked up by id and
@@ -196,6 +205,10 @@ func (b *Backend) Search(ctx context.Context, req core.SearchRequest, reserve fu
 		if rl := rateLimited(err); rl != nil {
 			return nil, rl
 		}
+		if rf := accountRefused(err); rf != nil {
+			core.NoteSearchIncomplete(ctx)
+			return nil, rf
+		}
 		if ctx.Err() == nil {
 			core.NoteSearchIncomplete(ctx)
 			slog.Default().Warn("stremio: manifest not read, title not asked", "host", b.base.Host, "err", err)
@@ -208,6 +221,7 @@ func (b *Backend) Search(ctx context.Context, req core.SearchRequest, reserve fu
 	var merged []core.Release
 	seen := map[string]bool{}
 	var totalNoHash, totalAmbiguous int
+	var dropped Dropped
 	var firstErr error
 	incomplete := false
 	succeeded := 0
@@ -227,7 +241,7 @@ func (b *Backend) Search(ctx context.Context, req core.SearchRequest, reserve fu
 			return nil, err
 		}
 		var answer StreamAnswer
-		err := getJSON(ctx, b.client, b.base, "/stream/"+look.kind+"/"+url.PathEscape(look.id)+".json", maxStreams, &answer)
+		err := getJSON(b.owned(ctx), b.client, b.base, "/stream/"+look.kind+"/"+url.PathEscape(look.id)+".json", maxStreams, &answer)
 		if core.KeepWork(ctx) {
 			outcome := err
 			var he *httpError
@@ -251,6 +265,21 @@ func (b *Backend) Search(ctx context.Context, req core.SearchRequest, reserve fu
 				}
 				return nil, rl
 			}
+			if rf := accountRefused(err); rf != nil && !(rf.Code == http.StatusForbidden && succeeded > 0) {
+				// A bare 403 after an answer in this same search is
+				// about that title: the remaining lookups go on
+				// below as an ordinary failure.
+				if succeeded > 0 {
+					incomplete = true
+					if firstErr == nil {
+						firstErr = rf
+					}
+					newznab.NoteBackendAccountRefused(ctx, rf)
+					slog.Default().Warn("stremio: stream lookup refused", "host", b.base.Host, "kind", look.kind, "id", look.id, "err", err)
+					break
+				}
+				return nil, rf
+			}
 			if ctx.Err() != nil {
 				return nil, err
 			}
@@ -267,7 +296,7 @@ func (b *Backend) Search(ctx context.Context, req core.SearchRequest, reserve fu
 		}
 		rels, skippedNoHash, skippedAmbiguous := convertWith(answer.Streams, req, look.packs, convertOptions{
 			lookupID: look.id, origin: b.origin(), instance: b.instance, season: look.season, entryEpisode: look.entryEpisode, specialEpisode: look.specialEpisode,
-			subtitleSealer: b.svc.sealer,
+			subtitleSealer: b.svc.sealer, dropped: &dropped,
 		})
 		totalNoHash += skippedNoHash
 		totalAmbiguous += skippedAmbiguous
@@ -288,8 +317,18 @@ func (b *Backend) Search(ctx context.Context, req core.SearchRequest, reserve fu
 	if len(merged) == 0 && firstErr != nil {
 		return nil, firstErr
 	}
-	b.logSkipped(totalNoHash, totalAmbiguous)
+	b.logSkipped(totalNoHash, totalAmbiguous, dropped)
 	return merged, nil
+}
+
+// accountRefused is err as an account refusal when the addon turned
+// Ether away (401/403), else nil. The indexer client rests it then.
+func accountRefused(err error) *newznab.AccountRefusedError {
+	var he *httpError
+	if errors.As(err, &he) && (he.status == http.StatusUnauthorized || he.status == http.StatusForbidden) {
+		return &newznab.AccountRefusedError{Code: he.status, Err: err}
+	}
+	return nil
 }
 
 // rateLimited is err as a rate limit when the addon asked Ether to wait,
@@ -302,27 +341,32 @@ func rateLimited(err error) *newznab.RateLimitError {
 	return nil
 }
 
-// logSkipped warns about skipped streams (no usable torrent, NZB or HTTP
-// link, or conflicting hashes) at most once per skipWarnInterval per
-// Backend; later searches inside the window are demoted to Debug. Only
-// the host is logged: the addon URL can carry credentials in its path or
-// query.
-func (b *Backend) logSkipped(skippedNoHash, skippedAmbiguous int) {
-	if skippedNoHash == 0 && skippedAmbiguous == 0 {
+// logSkipped writes one line for the streams a search did not use. Those with
+// no usable torrent, NZB or HTTP link, or with conflicting hashes, are a warning
+// at most once per skipWarnInterval.
+func (b *Backend) logSkipped(skippedNoHash, skippedAmbiguous int, dropped Dropped) {
+	unusable := skippedNoHash > 0 || skippedAmbiguous > 0
+	if !unusable && dropped == (Dropped{}) {
 		return
 	}
-	now := b.now()
-	b.mu.Lock()
-	throttled := b.skipWarned && now.Sub(b.lastSkipWarn) < skipWarnInterval
-	if !throttled {
-		b.lastSkipWarn, b.skipWarned = now, true
+	level := slog.LevelInfo
+	if unusable {
+		now := b.now()
+		b.mu.Lock()
+		throttled := b.skipWarned && now.Sub(b.lastSkipWarn) < skipWarnInterval
+		if !throttled {
+			b.lastSkipWarn, b.skipWarned = now, true
+		}
+		b.mu.Unlock()
+		switch {
+		case !throttled:
+			level = slog.LevelWarn
+		case dropped == (Dropped{}):
+			level = slog.LevelDebug
+		}
 	}
-	b.mu.Unlock()
-	if throttled {
-		slog.Default().Debug("stremio: streams skipped without a usable torrent, NZB or HTTP link", "host", b.base.Host, "skippedNoHash", skippedNoHash, "skippedAmbiguous", skippedAmbiguous)
-		return
-	}
-	slog.Default().Warn("stremio: streams skipped without a usable torrent, NZB or HTTP link", "host", b.base.Host, "skippedNoHash", skippedNoHash, "skippedAmbiguous", skippedAmbiguous)
+	slog.Default().Log(context.Background(), level, "stremio: streams not used", append([]any{"host", b.base.Host,
+		"skippedNoHash", skippedNoHash, "skippedAmbiguous", skippedAmbiguous}, dropped.Attrs()...)...)
 }
 
 // currentManifest is the addon's manifest, fetched at most hourly. One
@@ -334,7 +378,7 @@ func (b *Backend) currentManifest(ctx context.Context) (*Manifest, error) {
 	if m == nil || b.now().Sub(at) > manifestTTL {
 		var fetched Manifest
 		mctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err := getJSON(mctx, b.client, b.base, "/manifest.json", maxManifest, &fetched)
+		err := getJSON(b.owned(mctx), b.client, b.base, "/manifest.json", maxManifest, &fetched)
 		cancel()
 		if err == nil && !fetched.Valid() && len(fetched.Resources) == 0 {
 			// Such as an error object. Some addons leave out their id, so
@@ -428,7 +472,9 @@ type convertOptions struct {
 	specialEpisode int
 	// sources, when set, receives the index of the stream each release
 	// came from.
-	sources        *[]int
+	sources *[]int
+	// dropped, when set, counts the streams that named something else.
+	dropped        *Dropped
 	downloadsOnly  bool
 	pluginMetadata bool
 	subtitleSealer config.FieldSealer
@@ -473,6 +519,7 @@ func convertWith(streams []stream, req core.SearchRequest, packs bool, opts conv
 		httpEpisodeLookup = episodeRouteIDs(opts.lookupID, req)
 	}
 	aliases := append([]string{req.OriginalTitle, req.EnglishTitle}, req.AlternativeTitles...)
+	dropped := cmp.Or(opts.dropped, new(Dropped))
 	for i := range streams {
 		prepared, languages := prepareStream(streams[i], opts.pluginMetadata)
 		s := &prepared
@@ -489,11 +536,13 @@ func convertWith(streams []stream, req core.SearchRequest, packs bool, opts conv
 		var name string
 		if packs {
 			if !isSeasonPack(torrent, cmp.Or(opts.season, req.Season)) {
+				dropped.NotASeasonPack++
 				continue
 			}
 			name = torrent
 		} else if name = pickName(req, file, torrent); name == "" {
 			if episodeIMDb == "" || req.Season == 0 {
+				dropped.Unnamed++
 				continue
 			}
 		}
@@ -505,12 +554,16 @@ func convertWith(streams []stream, req core.SearchRequest, packs bool, opts conv
 				// file the addon chose for that episode, whatever the folder
 				// or file name says. The title checks below still apply.
 				httpPack := httpEpisodeLookup != (core.IDs{}) && addonPackCoversRequest(fileInfo, req) && httpOnlyStream(s)
-				if httpPack && !httpEpisodeLabelsMatch(req, aliases, torrent, s.ReleaseLabel) {
-					continue
+				if httpPack {
+					if ok, otherTitle := httpEpisodeLabelsMatch(req, aliases, torrent, s.ReleaseLabel); !ok {
+						dropped.other(otherTitle)
+						continue
+					}
 				}
-				if (!httpPack && !releaseparse.EpisodeMatchesRequest(fileInfo, req)) ||
-					releaseparse.SeriesTitleConflicts(fileInfo.Title, req.Title, nil, aliases) ||
-					releaseparse.SeriesTitleConflicts(labelInfo.Title, req.Title, nil, aliases) {
+				otherTitle := releaseparse.SeriesTitleConflicts(fileInfo.Title, req.Title, nil, aliases) ||
+					releaseparse.SeriesTitleConflicts(labelInfo.Title, req.Title, nil, aliases)
+				if otherTitle || !httpPack && !releaseparse.EpisodeMatchesRequest(fileInfo, req) {
+					dropped.other(otherTitle)
 					continue
 				}
 				if !releaseparse.EpisodeMatchesRequest(labelInfo, req) {
@@ -566,6 +619,7 @@ func convertWith(streams []stream, req core.SearchRequest, packs bool, opts conv
 			var keep bool
 			rel, keep = specialRelease(rel, req, file, torrent, opts.specialEpisode)
 			if !keep {
+				dropped.OtherEpisode++
 				continue
 			}
 		}
@@ -575,10 +629,12 @@ func convertWith(streams []stream, req core.SearchRequest, packs bool, opts conv
 		if req.Type == core.TypeEpisode && req.Season > 0 && !req.Anime {
 			if releaseparse.SeriesTitleConflicts(rel.Info.Title, req.Title, nil, aliases) ||
 				(s.ReleaseLabel != "" && releaseparse.SeriesTitleConflicts(releaseparse.Parse(s.ReleaseLabel).Title, req.Title, nil, aliases)) {
+				dropped.OtherTitle++
 				continue
 			}
 			if !packs && req.Episode > 0 {
 				if !releaseparse.EpisodeNumberingUnknown(rel.Info) && !rel.Info.FullSeason && !releaseparse.EpisodeMatchesRequest(rel.Info, req) {
+					dropped.OtherEpisode++
 					continue
 				}
 			}
@@ -604,7 +660,7 @@ func convertWith(streams []stream, req core.SearchRequest, packs bool, opts conv
 			rel.Protocol = core.ProtocolTorrent
 			rel.InfoHash = hash
 			if req.Type == core.TypeMovie && s.FileIdx != nil {
-				rel.Target = &core.ReleaseTarget{FileIndex: s.FileIdx}
+				rel.Target = &core.ReleaseTarget{FileIndex: s.FileIdx, AddonFile: &file}
 			}
 			rel.MagnetURL = newznab.MagnetFor(hash, cmp.Or(torrent, name), streamTrackers(s))
 			if streamURL != "" && !packs {
@@ -628,7 +684,8 @@ func convertWith(streams []stream, req core.SearchRequest, packs bool, opts conv
 			if httpEpisodeLookup != (core.IDs{}) && addonPackCoversRequest(rel.Info, req) {
 				// The route identifies the episode served by the HTTP link.
 				// Check every supplied label before filling in its numbers.
-				if !httpEpisodeLabelsMatch(req, aliases, torrent, file, s.ReleaseLabel) {
+				if ok, otherTitle := httpEpisodeLabelsMatch(req, aliases, torrent, file, s.ReleaseLabel); !ok {
+					dropped.other(otherTitle)
 					continue
 				}
 				rel.StremioHTTPEpisodeLookup = httpEpisodeLookup
@@ -684,24 +741,24 @@ func episodeRouteIDs(id string, req core.SearchRequest) core.IDs {
 	return ids
 }
 
-func httpEpisodeLabelsMatch(req core.SearchRequest, aliases []string, labels ...string) bool {
+func httpEpisodeLabelsMatch(req core.SearchRequest, aliases []string, labels ...string) (ok, otherTitle bool) {
 	for _, label := range labels {
 		if label == "" {
 			continue
 		}
 		info := releaseparse.Parse(label)
 		if releaseparse.SeriesTitleConflicts(info.Title, req.Title, nil, aliases) {
-			return false
+			return false, true
 		}
 		if info.FullSeason {
 			if !addonPackCoversRequest(info, req) {
-				return false
+				return false, false
 			}
 		} else if !releaseparse.EpisodeNumberingUnknown(info) && !releaseparse.EpisodeMatchesRequest(info, req) {
-			return false
+			return false, false
 		}
 	}
-	return true
+	return true, false
 }
 
 // addonPackCoversRequest reports whether info is a season pack that includes

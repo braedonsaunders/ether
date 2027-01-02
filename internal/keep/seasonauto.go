@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // The season search nobody asked for: SearchSeason's search, store and ranking
@@ -25,12 +24,6 @@ import (
 // any time: it then finds itself replaced when it ends, and stores nothing.
 
 const (
-	// seasonAutoStep is the keep version that adds what is said of searches in
-	// the background. Until then a press works as before and there are none.
-	seasonAutoStep = 38
-	// seasonUnaskedStep says by version which of its sources could not be asked. Its column
-	// is there, and counts as there, before a server listens.
-	seasonUnaskedStep = 60
 	// seasonPace is the time between the starts of two of them, of any season. One
 	// runs at a time: whoever starts them waits for each.
 	seasonPace = 2 * time.Minute
@@ -50,30 +43,6 @@ const (
 	unaskedFor  = 24 * time.Hour
 	unaskedHeld = time.Hour
 )
-
-func init() {
-	// Of an episode: searches is how many searches that a source answered
-	// ranked it, a person's too, and searched_at when the last ended; tries is how
-	// many in the background ended for it since without such an answer, and
-	// tried_at when the last did (SeasonWait).
-	//
-	// Of a season: automatic says that its last search was one in the background;
-	// unasked_until is not read any more (seasonUnaskedStep). When the last of those began, and when a person's
-	// search made the season's lists, is there since keep/31.
-	store.Register("keep", seasonAutoStep, `
-ALTER TABLE keep_season_candidates ADD COLUMN searches INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE keep_season_candidates ADD COLUMN searched_at BIGINT NOT NULL DEFAULT 0;
-ALTER TABLE keep_season_candidates ADD COLUMN tries INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE keep_season_candidates ADD COLUMN tried_at BIGINT NOT NULL DEFAULT 0;
-ALTER TABLE keep_season_searches ADD COLUMN automatic INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE keep_season_searches ADD COLUMN unasked_until BIGINT NOT NULL DEFAULT 0;
-`)
-
-	// Of an episode in one version: unasked_until is until when it is not searched for because
-	// none of the sources of its profile could be asked by the last search with that, -1 for
-	// until there is one. The versions of an episode can have different sources.
-	store.Register("keep", seasonUnaskedStep, `ALTER TABLE keep_season_candidates ADD COLUMN unasked_until BIGINT NOT NULL DEFAULT 0;`)
-}
 
 // SeasonWait is what decides when a missing episode is searched for next.
 type SeasonWait struct {
@@ -201,7 +170,7 @@ func (s Service) SearchSeasonAuto(ctx context.Context, show core.RatingKey, numb
 	if s.ReviewSeason == nil || s.Season == nil || s.CatalogTitle == nil {
 		return SeasonSearch{}, ErrSearchFailed
 	}
-	if ok, err := s.Store.applied(ctx, "keep", 22, seasonStep, seasonAutoStep, seasonTurnStep); err != nil || !ok {
+	if ok, err := s.Store.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return SeasonSearch{}, cmp.Or(err, ErrPending)
 	}
 	ctx, done, ok := s.enter(ctx)
@@ -310,7 +279,7 @@ func (q seasonStarts) free(now time.Time) (until time.Time) {
 // seasonStarts reads the season's row; empty before its first search or before
 // the step.
 func (s *Store) seasonStarts(ctx context.Context, season seasonKey) (q seasonStarts, err error) {
-	if ok, err := s.applied(ctx, "keep", seasonAutoStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return q, err
 	}
 	err = s.db.QueryRowContext(ctx, `SELECT state,automatic,started_at,person_listed_at FROM keep_season_searches WHERE show_key=? AND season=?`,

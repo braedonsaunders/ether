@@ -28,6 +28,16 @@ import (
 
 func liveFixture(t *testing.T, transcoders ...core.Transcoder) (*fixture, *livetv.Service, livetv.Channel) {
 	t.Helper()
+	return namedLiveFixture(t, "Owner channel", transcoders...)
+}
+
+func namedLiveFixture(t *testing.T, name string, transcoders ...core.Transcoder) (*fixture, *livetv.Service, livetv.Channel) {
+	t.Helper()
+	return liveFixtureWithGuide(t, name, `<tv><channel id="owner"><display-name>Owner channel</display-name></channel><programme channel="owner" start="20261018110000 +0000" stop="20261018130000 +0000"><title>Owner programme</title><desc>Owner-supplied guide</desc><icon src="https://dtil.tmsimg.com/example.png"/><rating><value>PG</value></rating></programme></tv>`, transcoders...)
+}
+
+func liveFixtureWithGuide(t *testing.T, name, guide string, transcoders ...core.Transcoder) (*fixture, *livetv.Service, livetv.Channel) {
+	t.Helper()
 	f := newFixture()
 	t.Cleanup(func() { f.srv.Close() })
 	db, e := store.OpenMemory(context.Background())
@@ -37,7 +47,8 @@ func liveFixture(t *testing.T, transcoders ...core.Transcoder) (*fixture, *livet
 	t.Cleanup(func() { db.Close() })
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
-		fmt.Fprint(w, "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nsegment.ts\n")
+		// Plex Web waits for three segments before acknowledging a tune.
+		fmt.Fprint(w, "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nsegment.ts\n#EXTINF:4,\nsecond.ts\n#EXTINF:4,\nthird.ts\n")
 	}))
 	t.Cleanup(up.Close)
 	var tc core.Transcoder
@@ -49,7 +60,7 @@ func liveFixture(t *testing.T, transcoders ...core.Transcoder) (*fixture, *livet
 		t.Fatal(e)
 	}
 	t.Cleanup(func() { service.Close() })
-	src := livetv.Source{Name: "Owner IPTV", Playlist: fmt.Sprintf("#EXTM3U\n#EXTINF:-1 tvg-id=\"owner\" tvg-chno=\"7\",Owner channel\n%s/master.m3u8\n", up.URL), Guide: `<tv><channel id="owner"><display-name>Owner channel</display-name></channel><programme channel="owner" start="20261018110000 +0000" stop="20261018130000 +0000"><title>Owner programme</title><desc>Owner-supplied guide</desc><icon src="https://dtil.tmsimg.com/example.png"/><rating><value>PG</value></rating></programme></tv>`}
+	src := livetv.Source{Name: "Owner IPTV", Playlist: fmt.Sprintf("#EXTM3U\n#EXTINF:-1 tvg-id=\"owner\" tvg-chno=\"7\",%s\n%s/master.m3u8\n", name, up.URL), Guide: guide}
 	if _, e = service.ImportSource(context.Background(), src); e != nil {
 		t.Fatal(e)
 	}
@@ -535,6 +546,7 @@ func TestNativeTuneReturnsRollingSubscription(t *testing.T) {
 		{"Plex for Apple TV", "tvOS", "2026.20.0"},
 		{"Plex for iOS", "iOS", "2026.20.0"},
 		{"Plex for Android", "Android", "2026.20.0"},
+		{"Plex for LG", "webOS", "2027.1.0"},
 		{"Plex for Apple TV", "tvOS", ""},
 	} {
 		for _, format := range []string{"application/json", "application/xml"} {

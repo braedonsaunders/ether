@@ -255,11 +255,6 @@ func (s *Server) applyAudioProcessing(ctx context.Context, pr *Request, p *playR
 		return
 	}
 	processing := p.audioProcessing
-	if processing.Loudness == nil || *processing.Loudness {
-		if measurement, ok := s.videoLoudness(info, p.key, stream); ok {
-			processing.Measurement = &measurement
-		}
-	}
 	filters, _ := prefs.AudioFilters(ctx, pr.User, info, frontend.TrackSelection{Audio: p.audioSel}, processing)
 	p.opts.AudioFilters = filters
 	if len(filters) > 0 && processing.RequestsFilters() {
@@ -296,7 +291,7 @@ func (s *Server) rememberStreamRequest(r *http.Request, user *frontend.Viewer, k
 		if kind == "subtitle" && id == 0 {
 		} else {
 			pr := FromContext(r.Context())
-			binding, rerr := s.resolveIssuedStream(frontend.WithStreamServe(r.Context(), pr.Remote, ""), user, pr.ClientID, id)
+			binding, rerr := s.resolveTitleStream(frontend.WithStreamServe(r.Context(), pr.Remote, ""), pr, key, id)
 			if rerr != nil {
 				if !streamMiss(rerr) {
 					return
@@ -323,9 +318,9 @@ func (s *Server) rememberStreamRequest(r *http.Request, user *frontend.Viewer, k
 		// A timeline "None" from a client that was only ever sent stream
 		// lists without subtitle rows (the pre-playback estimate) is the app's
 		// empty menu, not a choice: saving it would veto automatic subtitles
-		// for the title. Off sent through the part-selection command stays.
+		// for the title. Part selection filters the same echo before recording intent.
 		if kind == "subtitle" && track == nil && r.URL.Path == "/:/timeline" && s.playIDs != nil &&
-			!s.playIDs.listedSubtitles(s.playIdentityFor(FromContext(r.Context()), key), s.now()) {
+			s.playIDs.emptySubtitleMenu(s.playIdentityFor(FromContext(r.Context()), key), s.now()) {
 			continue
 		}
 		// The same holds for audio: a timeline report of the track the

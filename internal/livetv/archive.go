@@ -203,7 +203,9 @@ func (s *Service) ArchiveURL(ctx context.Context, ch Channel, start time.Time, d
 	return a.urlAt(ch, start, dur, s.o.Now())
 }
 
-// ArchiveDays returns the longest enabled input's archive window.
+// ArchiveDays returns the longest enabled input's archive window, and the channel's own
+// when none of them has one. The channel's archive has an address of its own, and plays
+// also when the owner has switched off or removed the input it came with.
 func (ch Channel) ArchiveDays() int {
 	if ch.publicArchiveWindow || len(ch.StreamSources) == 0 {
 		if ch.Archive != nil {
@@ -218,6 +220,9 @@ func (ch Channel) ArchiveDays() int {
 				days = max(days, archive.Days)
 			}
 		}
+	}
+	if days == 0 && ch.Archive != nil {
+		return ch.Archive.Days
 	}
 	return days
 }

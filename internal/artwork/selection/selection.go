@@ -102,3 +102,13 @@ func Pick[T any](p Preference, items []T, pin, canonical string, candidate func(
 	}
 	return best, index
 }
+
+// SameRegion reports whether an image's country is the one the locale names,
+// or the locale's usual one ("fr" means France). An unknown country passes.
+func (p Preference) SameRegion(country string) bool {
+	if country == "" || p.Locale == "" {
+		return true
+	}
+	region, _ := language.Make(p.Locale).Region()
+	return strings.EqualFold(region.String(), country)
+}

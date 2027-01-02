@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -188,6 +189,29 @@ func ReadLocalStartupByte(src MediaSource) error {
 	return nil
 }
 
+type localFileWatchKey struct{}
+
+// LocalFileWatch knows whether an own file is still being opened, on a disk that may
+// sleep. It only tells: the time limits are the startup wait's.
+type LocalFileWatch struct{ opening atomic.Int32 }
+
+func WithLocalFileWatch(ctx context.Context, w *LocalFileWatch) context.Context {
+	return context.WithValue(ctx, localFileWatchKey{}, w)
+}
+
+func (w *LocalFileWatch) Pending() bool { return w.opening.Load() > 0 }
+
+// WatchLocalFile tells the watch of ctx that an own file is being opened until the
+// returned func is called.
+func WatchLocalFile(ctx context.Context) func() {
+	w, _ := ctx.Value(localFileWatchKey{}).(*LocalFileWatch)
+	if w == nil {
+		return func() {}
+	}
+	w.opening.Add(1)
+	return func() { w.opening.Add(-1) }
+}
+
 // The kernel can keep a filesystem call blocked after its waiter leaves.
 // Reserve capacity until the physical call and any late cleanup finish.
 var localStartupWorkers = make(chan struct{}, 32)
@@ -201,6 +225,7 @@ func RunLocalStartupIO[T any](ctx context.Context, checkRoot func() error, clean
 	if err := ctx.Err(); err != nil {
 		return value, err
 	}
+	defer WatchLocalFile(ctx)()
 	finish, active := beginLocalStartupIO(ctx)
 	if !active {
 		if err := ctx.Err(); err != nil {
@@ -214,6 +239,32 @@ func RunLocalStartupIO[T any](ctx context.Context, checkRoot func() error, clean
 	default:
 		return value, ErrStreamLimit
 	}
+	limit := time.NewTimer(LocalStartupLimit)
+	defer limit.Stop()
+	return runLocalIO(ctx, localStartupWorkers, limit.C, checkRoot, cleanup, call)
+}
+
+// RunBoundedLocalIO gives optional file reads their own slots. Waiting for
+// a slot and reading the file share one local startup limit.
+func RunBoundedLocalIO[T any](ctx context.Context, workers chan struct{}, call func(context.Context) (T, error)) (value T, err error) {
+	ctx, cancel := context.WithTimeout(ctx, LocalStartupLimit)
+	defer cancel()
+	select {
+	case workers <- struct{}{}:
+	case <-ctx.Done():
+		return value, ctx.Err()
+	}
+	return runLocalIO(ctx, workers, nil, nil, nil, func() (T, error) {
+		if err := ctx.Err(); err != nil {
+			var zero T
+			return zero, err
+		}
+		return call(ctx)
+	})
+}
+
+// A late call keeps its slot through cleanup.
+func runLocalIO[T any](ctx context.Context, workers chan struct{}, limit <-chan time.Time, checkRoot func() error, cleanup func(T), call func() (T, error)) (value T, err error) {
 	type outcome struct {
 		value T
 		err   error
@@ -222,7 +273,7 @@ func RunLocalStartupIO[T any](ctx context.Context, checkRoot func() error, clean
 	done := make(chan struct{})
 	defer close(done)
 	go func() {
-		defer func() { <-localStartupWorkers }()
+		defer func() { <-workers }()
 		value, err := call()
 		select {
 		case result <- outcome{value, err}:
@@ -232,8 +283,6 @@ func RunLocalStartupIO[T any](ctx context.Context, checkRoot func() error, clean
 			}
 		}
 	}()
-	limit := time.NewTimer(LocalStartupLimit)
-	defer limit.Stop()
 	var ticks <-chan time.Time
 	if checkRoot != nil {
 		ticker := time.NewTicker(time.Second)
@@ -246,7 +295,7 @@ func RunLocalStartupIO[T any](ctx context.Context, checkRoot func() error, clean
 			return r.value, r.err
 		case <-ctx.Done():
 			return value, ctx.Err()
-		case <-limit.C:
+		case <-limit:
 			return value, fmt.Errorf("%w: the file did not answer within %s", ErrSourceUnavailable, LocalStartupLimit)
 		case <-ticks:
 			if err := checkRoot(); err != nil {

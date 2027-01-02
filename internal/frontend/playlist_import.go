@@ -46,6 +46,7 @@ type ImportUnresolved struct {
 
 // PlaylistImport is an import's progress and result.
 type PlaylistImport struct {
+	Applied     *int
 	ID          string
 	State       string // reading | matching | done | failed
 	Name        string
@@ -65,7 +66,7 @@ type PlaylistImport struct {
 
 // PlaylistImports imports playlists from links and files.
 type PlaylistImports interface {
-	PlaylistImportSupport(ctx context.Context) (links []string, files bool)
+	PlaylistImportSupport(ctx context.Context) (links []string, files, exports bool)
 	StartPlaylistImport(ctx context.Context, viewer *core.Viewer, req PlaylistImportRequest) (string, error)
 	PlaylistImport(ctx context.Context, viewer *core.Viewer, id string) (PlaylistImport, error)
 	RetryPlaylistImport(ctx context.Context, viewer *core.Viewer, id string) error

@@ -103,7 +103,7 @@ func unsupported(w http.ResponseWriter, detail string) {
 func (i *instance) systemConnections(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		refused(w, err)
 		return
 	}
 	endpoints := []map[string]string{}
@@ -140,7 +140,7 @@ func (i *instance) setup(w http.ResponseWriter, r *http.Request) {
 func (i *instance) account(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	reply(w, 200, i.user(r, v))
@@ -148,7 +148,7 @@ func (i *instance) account(w http.ResponseWriter, r *http.Request) {
 func (i *instance) requestStatus(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	reply(w, 200, map[string]any{"requests_enabled": false, "rating_restrictions_enforced": false, "follow_supported": false, "season_requests_supported": false, "missing_seasons_requestable": false, "download_progress_supported": false, "watchlist_titles_supported": true, "watchlist_requests": false, "discover_rows_supported": false, "revision": "ether-v1", "state": "unsupported", "allowed": false})
@@ -157,7 +157,7 @@ func (i *instance) requestStatus(w http.ResponseWriter, r *http.Request) {
 func (i *instance) aiCapability(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		refused(w, err)
 		return
 	}
 	if strings.HasSuffix(r.URL.Path, "/metadata-ai") {
@@ -170,7 +170,7 @@ func (i *instance) aiCapability(w http.ResponseWriter, r *http.Request) {
 func (i *instance) optionalCapability(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		refused(w, err)
 		return
 	}
 	base := map[string]any{"revision": "ether-unsupported-v1", "state": "unsupported", "allowed": false}

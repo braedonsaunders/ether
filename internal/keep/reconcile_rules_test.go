@@ -600,11 +600,3 @@ func TestSelectionHandoff(t *testing.T) {
 		})
 	}
 }
-
-func TestAccountFlagMigration(t *testing.T) {
-	checkIndexAfterListening(t, 14, "keep_jobs_flag")
-}
-
-func TestAccountWaitIndex(t *testing.T) {
-	checkIndexAfterListening(t, 17, "keep_jobs_wait_account")
-}

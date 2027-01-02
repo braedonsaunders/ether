@@ -122,6 +122,9 @@ type Layout struct {
 	Container string         `json:"container"` // raw | rar | 7z | split
 	Members   []Member       `json:"members"`
 	Volumes   []VolumeLayout `json:"volumes,omitempty"`
+	// OrderRead: nothing that says the order of the volumes was left unread.
+	// Layouts from before this was kept may hold an order that was guessed.
+	OrderRead bool `json:"orderRead,omitempty"`
 	// FirstArticles are decoded first articles of archive volumes, keyed by
 	// file index, capped by the vault (archive headers only).
 	FirstArticles map[int][]byte `json:"-"`
@@ -194,10 +197,12 @@ type Entry struct {
 	ProfileFP    string // profile fingerprint when it was chosen
 	Info         core.ReleaseInfo
 
-	// Scope is the provider scope a Dead health was seen on, read by Entry
-	// and the stale listing (not by list pages); a conditional health write
-	// compares it. It is never shown.
+	// Scope is the provider scope a Dead health was seen on; a conditional
+	// health write compares it. It is never shown.
 	Scope string
+	// Looks counts the automatic checks since the current providers called the record
+	// Dead. Only DueDead reads it.
+	Looks int
 }
 
 // PutRequest stores a release.
@@ -426,6 +431,12 @@ type Options struct {
 	// to. It is asked in the transaction that writes another layout, with the
 	// record's row locked, and must lock nothing itself.
 	NeededFiles func(ctx context.Context, tx *sql.Tx, key Key) ([]string, error)
+}
+
+// Copier is a vault shared with other servers: CopyToSecond queues a copy of a
+// release to another living server, unless one already has it. It does not wait.
+type Copier interface {
+	CopyToSecond(k Key)
 }
 
 // Capper changes the payload cap at run time (0 = no limit).

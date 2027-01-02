@@ -155,7 +155,7 @@ func seriesYearGuessed(rel core.Release, t *core.Title, sreq core.SearchRequest)
 }
 
 func episodeSeriesYearFor(rel core.Release, t *core.Title, req core.SearchRequest) int {
-	year := releaseparse.EpisodeSeriesYear(rel.Name, rel.Info.Year)
+	year := releaseparse.EpisodeSeriesYearFor(&rel, req.Year)
 	parsedTitle := strings.TrimSpace(rel.Info.Title)
 	if year == 0 || len(parsedTitle) != 4 || parsedTitle != strconv.Itoa(year) ||
 		!releaseparse.EpisodeSeriesYearIsTitle(rel.Name) {

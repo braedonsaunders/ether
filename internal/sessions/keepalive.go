@@ -28,8 +28,8 @@ func (b *Broker) KeepAlive(ctx context.Context, a frontend.SessionAccess, id str
 	if err != nil {
 		return err
 	}
-	if !b.currentMediaPolicy(ctx, v, s) {
-		return core.ErrUnauthorized
+	if err := b.mayGoOn(ctx, v, s); err != nil {
+		return err
 	}
 	// Live sessions have their own backend lifecycle, not a playback source.
 	if s.live {

@@ -123,6 +123,10 @@ func newClipRig(t *testing.T, size, clip, drop int64, hold <-chan struct{}) (cor
 		defer f.bmu.Unlock()
 		return f.runCount == 0
 	})
+	// Those samples say how fast this machine is. They must not count beside it.
+	r.eng.spans.mu.Lock()
+	r.eng.spans.hosts = nil
+	r.eng.spans.mu.Unlock()
 	r.eng.spans.record(urlHost(payload.URL), r.eng.now(), 1200*time.Millisecond, 100*time.Millisecond, 8<<20)
 	return rc, r, log
 }
@@ -148,7 +152,7 @@ func TestReadAheadSpanFallsBackOnClippedRange(t *testing.T) {
 	const size = 128 << 20
 	for _, clip := range []int64{8 << 20, 16 << 20} {
 		t.Run(fmt.Sprintf("clip %d MiB", clip>>20), func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), hangs)
 			defer cancel()
 			rc, r, log := newClipRig(t, size, clip, 0, nil)
 			readSequential(t, ctx, rc, r, 0, 32<<20, log)
@@ -192,7 +196,7 @@ func TestReadAheadSpanFallsBackOnClippedRetry(t *testing.T) {
 
 func readAheadClippedRetry(t *testing.T, drop int64) {
 	const size, clip = 128 << 20, 8 << 20
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), hangs)
 	defer cancel()
 	rc, r, log := newClipRig(t, size, clip, drop, nil)
 	readSequential(t, ctx, rc, r, 0, 48<<20, log)
@@ -221,7 +225,7 @@ func readAheadClippedRetry(t *testing.T, drop int64) {
 // serves gets the right bytes once the span falls back.
 func TestReadAheadSpanFallbackServesWaitingReader(t *testing.T) {
 	const size, clip = 128 << 20, 8 << 20
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), hangs)
 	defer cancel()
 	hold := make(chan struct{})
 	rc, r, log := newClipRig(t, size, clip, 0, hold)
@@ -297,7 +301,7 @@ func TestSpanShortAnswerKeepsRangeChecks(t *testing.T) {
 				return resp, err
 			})
 			r.eng.hc = &client
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), hangs)
 			defer cancel()
 			src, err := r.eng.Open(ctx, r.rel.ID, r.pl)
 			if err != nil {
@@ -320,7 +324,7 @@ func TestSpanShortAnswerKeepsRangeChecks(t *testing.T) {
 // once, not when playback reaches the end of what was served.
 func TestReadAheadSpanClipAsksNextAtOnce(t *testing.T) {
 	const size, clip = 128 << 20, 8 << 20
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), hangs)
 	defer cancel()
 	rc, r, log := newClipRig(t, size, clip, 0, nil)
 	readSequential(t, ctx, rc, r, 1<<20, 2<<20, log)
@@ -348,7 +352,7 @@ func TestReadAheadSpanClipAsksNextAtOnce(t *testing.T) {
 // meets a second clip.
 func TestReadAheadSpanVariableClip(t *testing.T) {
 	const size = 128 << 20
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), hangs)
 	defer cancel()
 	rc, r, log := newClipRig(t, size, 16<<20, 0, nil)
 	log.mu.Lock()
@@ -421,7 +425,7 @@ func TestSeekSpanClipWithHedge(t *testing.T) {
 			r.eng.hc = &http.Client{Transport: leg(false)}
 			r.eng.hedge = &http.Client{Transport: leg(true)}
 			r.eng.hcReplay, r.eng.hedgeReplay = noRedirect(r.eng.hc), noRedirect(r.eng.hedge)
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), hangs)
 			defer cancel()
 			src, err := r.eng.Open(ctx, r.rel.ID, r.pl)
 			if err != nil {

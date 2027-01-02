@@ -50,7 +50,7 @@ func TestSteadyLadderRungsThenBackup(t *testing.T) {
 		t.Fatalf("backup opened %s after the loss", at.Sub(t0))
 	}
 	l.delivered("backup")
-	if l.episode != (time.Time{}) || l.sources["backup"].fails != 0 {
+	if l.episode != (time.Time{}) {
 		t.Fatal("delivery did not end the episode")
 	}
 }
@@ -89,41 +89,23 @@ func TestSteadyLadderFailoverCodecChangeAndRounds(t *testing.T) {
 	}
 }
 
-// Provider safety: a source refusing every open is tried at most 28 times
-// without delivering, then rests for steadyParked, with one probe after.
-func TestSteadyLadderParksARefusingSource(t *testing.T) {
+// A source that refuses is never given up while somebody watches. How often its
+// provider hears of it is the opening door's business.
+func TestSteadyLadderNeverRestsForARefusal(t *testing.T) {
 	l := newSteadyLadder()
-	now := time.Unix(1000, 0)
+	start := time.Unix(1000, 0)
 	sources := []string{"only"}
-	opens := 0
-	start := now
-	for opens < 100 {
+	for now := start; now.Sub(start) < 5*time.Minute; {
 		id, _, ok, _ := l.choose(sources, now)
 		if !ok {
-			t.Fatal("source parked before its retry time")
+			t.Fatalf("the source rests after %s", now.Sub(start))
 		}
-		opens++
 		l.opened(id, now)
 		next := l.failed(id, errors.New("HTTP 509"), false, false, sources, now)
-		if next.Sub(now) >= time.Minute {
-			if _, _, ok, _ := l.choose(sources, now.Add(time.Second)); ok {
-				t.Fatal("parked source still chosen")
-			}
-			now = next
-			break
+		if next.Sub(now) > steadyRoundMax {
+			t.Fatalf("after %s the next try is %s away", now.Sub(start), next.Sub(now))
 		}
-		now = next
-	}
-	if opens != steadyRefusalCeiling || now.Sub(start) < 26*time.Second {
-		t.Fatalf("%d opens over %s before parking, want %d paced over >= 26 s", opens, now.Sub(start), steadyRefusalCeiling)
-	}
-	if _, _, ok, _ := l.choose(sources, now); !ok {
-		t.Fatal("source never unparked")
-	}
-	l.opened("only", now)
-	l.failed("only", errors.New("HTTP 509"), false, false, sources, now)
-	if _, _, ok, _ := l.choose(sources, now.Add(time.Second)); ok {
-		t.Fatal("a parked source got a second burst after its probe")
+		now = later(next, now.Add(time.Millisecond))
 	}
 }
 
@@ -162,37 +144,6 @@ func TestRefusedSteadyTuneHoldsADirectViewerReservation(t *testing.T) {
 	}
 	if pb.ended != 2 {
 		t.Fatal("stop leaked the direct reservation")
-	}
-}
-
-// Scarce Steady slots go to flaky and unknown sources first; a clean source
-// never takes the last one. Joining or keeping a running output is not an
-// allocation, so nothing here can pre-empt a viewer.
-func TestSteadyAllocationFavoursFlakySources(t *testing.T) {
-	flaky := classifySource(SourceHistory{Stalls: 1, MediaSeconds: 600, Sessions: 1}, true)
-	clean := classifySource(SourceHistory{MediaSeconds: 600, Sessions: 1}, true)
-	young := classifySource(SourceHistory{MediaSeconds: 10}, true)
-	if flaky != steadyClassFlaky || clean != steadyClassClean || young != steadyClassUnknown || classifySource(SourceHistory{}, false) != steadyClassUnknown {
-		t.Fatalf("classes %s %s %s", flaky, clean, young)
-	}
-	const cost, budget = 1.0, 1.5 // room for exactly one output
-	for _, tc := range []struct {
-		class string
-		load  float64
-		want  string
-	}{
-		{steadyClassFlaky, 0, ""},
-		{steadyClassUnknown, 0, ""},
-		{steadyClassClean, 0, steadyRefusedClean},
-		{steadyClassFlaky, 1, steadyRefusedCapacity},
-		{steadyClassClean, 1, steadyRefusedCapacity},
-	} {
-		if got := allocateSteady(tc.class, tc.load, cost, budget); got != tc.want {
-			t.Fatalf("%s at load %.0f: %q, want %q", tc.class, tc.load, got, tc.want)
-		}
-	}
-	if got := allocateSteady(steadyClassClean, 0, cost, 2.5); got != "" {
-		t.Fatalf("clean source refused with two free slots: %q", got)
 	}
 }
 

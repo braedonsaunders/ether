@@ -78,8 +78,6 @@ func mediaStartErrorResponse(err error) (status int, message, retry string) {
 		return http.StatusServiceUnavailable, "The paused stream is still releasing its resources. Try again shortly.", "1"
 	case errors.Is(err, ErrEncoderCapacity):
 		return http.StatusServiceUnavailable, "The server is still releasing encoder resources. Try again shortly.", "1"
-	case errors.Is(err, ErrVAAPIToneCapacity):
-		return http.StatusServiceUnavailable, "The server's VAAPI tone-mapping capacity is in use. Try again shortly.", "5"
 	case errors.Is(err, ErrTooManyTranscodes):
 		return http.StatusServiceUnavailable, VideoEncoderCapacityText, "5"
 	case errors.Is(err, errSessionStopped):

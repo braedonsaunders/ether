@@ -11,6 +11,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/partids"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -224,20 +225,7 @@ func vaultPartCatalogueKeys(ctx context.Context, tx *sql.Tx, binding TitleBindin
 	if len(matches) == 0 {
 		return nil, nil
 	}
-	rows, err := tx.QueryContext(ctx, strings.Join(matches, " UNION "), args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var keys []core.RatingKey
-	for rows.Next() {
-		var key core.RatingKey
-		if err := rows.Scan(&key); err != nil {
-			return nil, err
-		}
-		keys = append(keys, key)
-	}
-	return keys, rows.Err()
+	return rowset.Values[core.RatingKey](tx.QueryContext(ctx, strings.Join(matches, " UNION "), args...))
 }
 
 func publishVaultShowParts(ctx context.Context, tx *sql.Tx, show core.RatingKey, release core.Release, episodes []core.EpisodeNumber, catalogue bool) error {

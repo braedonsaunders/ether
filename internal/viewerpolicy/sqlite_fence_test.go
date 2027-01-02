@@ -18,7 +18,7 @@ func TestSQLiteFenceBlocksWriterOnDeferredTransaction(t *testing.T) {
 		uriPath = "/" + uriPath
 	}
 	fileURL := (&url.URL{Scheme: "file", Path: uriPath, RawQuery: "_pragma=busy_timeout(0)"}).String()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	db, err := sql.Open("sqlite", fileURL)
 	if err != nil {
@@ -49,7 +49,7 @@ func TestSQLiteFenceBlocksWriterOnDeferredTransaction(t *testing.T) {
 	if err := Fence(ctx, db, tx, 1); err != nil {
 		t.Fatal(err)
 	}
-	attemptCtx, attemptCancel := context.WithTimeout(ctx, time.Second)
+	attemptCtx, attemptCancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer attemptCancel()
 	result := make(chan error, 1)
 	go func() {

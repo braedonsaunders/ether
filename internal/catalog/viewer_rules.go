@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"sync"
@@ -382,6 +383,49 @@ func (c *Catalog) undecided(ctx context.Context, f *libraryfilter.Filter, t *cor
 	return err != nil || detail == 0
 }
 
+// HidesNothing reports whether no rule hides anything from a viewer who opens a title
+// directly: neither the server's rules nor the viewer's own.
+func (c *Catalog) HidesNothing(u *core.User) bool {
+	var id int64
+	if u != nil {
+		id = u.ID
+	}
+	return c.viewerFilter(id, true).Passive()
+}
+
+// FetchMissingDetails fetches the details of a film or a show that never had any, and
+// reports whether they were missing. Get does not wait for those of a film from a list or of
+// a show with stored episodes, so this waits for the fetch that is under way. All of it ends
+// after the time that a read of a title without details has.
+func (c *Catalog) FetchMissingDetails(ctx context.Context, key core.RatingKey) bool {
+	ctx, cancel := context.WithTimeout(ctx, hydrateWait)
+	defer cancel()
+	return c.fetchMissingDetails(ctx, key)
+}
+
+func (c *Catalog) fetchMissingDetails(ctx context.Context, key core.RatingKey) bool {
+	var detail int
+	err := c.db.QueryRowContext(ctx, `SELECT detail FROM catalog_titles WHERE key=?`, int64(key)).Scan(&detail)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) || detail != 0 {
+		return false
+	}
+	_, _ = c.Get(ctx, key)
+	refresh := movieRefreshKey(key.TMDB())
+	if key.Kind() == core.KindShow {
+		refresh = showRefreshKey(key.TMDB())
+	}
+	c.hydrateMu.Lock()
+	running := c.hydrating[refresh]
+	c.hydrateMu.Unlock()
+	if running != nil {
+		select {
+		case <-running.done:
+		case <-ctx.Done():
+		}
+	}
+	return true
+}
+
 // strictVisible is visibleWith plus the fail-closed rule for strict viewers.
 func (c *Catalog) strictVisible(ctx context.Context, f *libraryfilter.Filter, strict bool, t *core.Title) bool {
 	if strict && c.undecided(ctx, f, t) {
@@ -391,7 +435,7 @@ func (c *Catalog) strictVisible(ctx context.Context, f *libraryfilter.Filter, st
 }
 
 func (c *Catalog) strictOwnedVisible(ctx context.Context, f *libraryfilter.Filter, strict bool, t *core.Title) bool {
-	if t == nil || t.Adult {
+	if c.hiddenTitle(t) {
 		return false
 	}
 	if strict && c.undecided(ctx, f, t) {
@@ -429,6 +473,29 @@ func (c *Catalog) VisibleForViewerContext(ctx context.Context, u *core.User, t *
 		c.arrLibraryDownloadedForViewer(ctx, t.Key, u)
 }
 
+// RulesAllow asks what VisibleForViewerContext does but for the digital release date: the
+// rules of the catalogue, the server's or the viewer's own, for a title that can be
+// opened directly.
+func (c *Catalog) RulesAllow(ctx context.Context, u *core.User, t *core.Title) bool {
+	if c.hiddenTitle(t) {
+		return false
+	}
+	var id int64
+	if u != nil {
+		id = u.ID
+	}
+	if !c.hasCustomViewerRules(id) && c.isTitleOrShowOwnerIncluded(t) {
+		return true
+	}
+	policy := c.viewerFilter(id, true)
+	strict := c.strictViewer(id, userRestricted(u))
+	if c.strictOwnedVisible(ctx, policy, strict, t) {
+		return true
+	}
+	arrPolicy, _ := policy.ForArrLibrary()
+	return arrPolicy != policy && c.strictOwnedVisible(ctx, arrPolicy, strict, t) && c.arrLibraryDownloadedForViewer(ctx, t.Key, u)
+}
+
 func (c *Catalog) VisibleForLibraryContext(ctx context.Context, f core.Filter, u *core.User, t *core.Title) bool {
 	var id int64
 	if u != nil {
@@ -436,7 +503,7 @@ func (c *Catalog) VisibleForLibraryContext(ctx context.Context, f core.Filter, u
 	}
 	if t != nil && !c.hasCustomViewerRules(id) && c.isTitleOrShowOwnerIncluded(t) {
 		if localLibrarySource(f) != "" {
-			return !t.Adult
+			return !c.hiddenTitle(t)
 		}
 		return c.visibleWithContext(ctx, nil, t)
 	}
@@ -447,7 +514,16 @@ func (c *Catalog) VisibleForLibraryContext(ctx context.Context, f core.Filter, u
 	}
 	return c.strictVisible(ctx, p, strict, t)
 }
+
+// viewerPaging makes f the filter of what a page shows this viewer.
 func (c *Catalog) viewerPaging(ctx context.Context, f core.Filter) core.Filter {
+	f = c.viewerScope(ctx, f)
+	f.SearchRestricted = f.SearchRestricted || core.CatalogViewerRestricted(ctx) && c.rulesNeedDetails(ctx, f)
+	return f
+}
+
+// viewerScope names the viewer in f and the revision of their rules.
+func (c *Catalog) viewerScope(ctx context.Context, f core.Filter) core.Filter {
 	f.CatalogCandidates = core.CatalogCandidates(ctx)
 	if id := core.CatalogViewerID(ctx); id != 0 {
 		f.CatalogViewerID = id
@@ -456,6 +532,17 @@ func (c *Catalog) viewerPaging(ctx context.Context, f core.Filter) core.Filter {
 	f.CatalogRuleRevision = c.viewerRules.entries[f.CatalogViewerID].revision
 	c.viewerRules.RUnlock()
 	return f
+}
+
+// rulesNeedDetails reports whether f's rules can meet a stored title that they cannot
+// judge. Only then does a limited viewer have other pages and totals than everybody else
+// under the same rules, and only then may the filter, which names both, say so.
+func (c *Catalog) rulesNeedDetails(ctx context.Context, f core.Filter) bool {
+	if f.CatalogCandidates {
+		return false
+	}
+	policy := c.libraryViewerPolicy(ctx, f, f.CatalogViewerID, f.SearchVisibility)
+	return !policy.Passive() && policy.SQLUndecidable() != "0=1"
 }
 
 func (c *Catalog) ViewerRulesRevision(u *core.User) int64 {
@@ -497,7 +584,7 @@ func (c *Catalog) DiscoveryVisibleForLibraryContext(ctx context.Context, f core.
 	}
 	if t != nil && !c.hasCustomViewerRules(id) && c.isTitleOrShowOwnerIncluded(t) {
 		if localLibrarySource(f) != "" {
-			return !t.Adult
+			return !c.hiddenTitle(t)
 		}
 		return c.visibleWithContext(ctx, nil, t)
 	}

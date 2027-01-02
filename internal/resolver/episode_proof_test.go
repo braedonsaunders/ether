@@ -106,7 +106,7 @@ func TestEveryProofOutweighsTheDate(t *testing.T) {
 			a := identifyAnimeRelease(t.Context(), r, req)
 			entries, r.Info = &a, a.info
 		}
-		check := s.checkReleaseIdentity(false, r, title, req, false, entries)
+		check := s.checkReleaseIdentity(false, false, r, title, req, false, entries)
 		if !releasepolicy.EpisodePostedEarly(r, req.Released, req.Year) {
 			t.Error("it is not too early")
 		}

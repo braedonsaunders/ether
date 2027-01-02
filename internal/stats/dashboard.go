@@ -27,6 +27,7 @@ type Dashboard struct {
 	deviceWrites       [64]sync.Mutex
 	registry           *deviceRegistry
 	nextDev            int64
+	unnumbered         bool // the local numbers are not reserved yet
 	byClient           map[string]*Device
 	byID               map[int64]*Device
 	accounts           map[int64]string
@@ -196,6 +197,36 @@ func (d *Dashboard) ObserveDevice(clientID, name, platform string) {
 
 const maxDevices = 512
 
+// loadDevices reads the known players and, on a standalone server, reserves
+// the numbers for new ones.
+func (d *Dashboard) loadDevices(ctx context.Context) error {
+	devices, err := d.registry.load(ctx)
+	if err != nil {
+		return err
+	}
+	local := d.registry.localWrites != nil
+	var next int64
+	if local {
+		if next, err = d.registry.reserveLocalIDs(ctx); err != nil {
+			return err
+		}
+	}
+	d.devMu.Lock()
+	defer d.devMu.Unlock()
+	for _, device := range devices {
+		if device.CreatedAt == 0 {
+			device.CreatedAt = d.now().Unix()
+			d.registry.update(device)
+		}
+		d.byClient[device.ClientIdentifier] = &device
+		d.byID[device.ID] = &device
+	}
+	if local {
+		d.nextDev, d.unnumbered = next, false
+	}
+	return nil
+}
+
 func (d *Dashboard) seeDevice(ctx context.Context, clientID, name, platform string) (Device, bool) {
 	d.devMu.Lock()
 	if dev, ok := d.byClient[clientID]; ok {
@@ -234,6 +265,9 @@ func (d *Dashboard) seeDevice(ctx context.Context, clientID, name, platform stri
 		return dev, true
 	}
 	defer d.devMu.Unlock()
+	if d.unnumbered {
+		return Device{ClientIdentifier: clientID, Name: name, Platform: platform}, false
+	}
 	dev := &Device{ID: d.nextDev, ClientIdentifier: clientID, Name: name, Platform: platform, CreatedAt: d.now().Unix()}
 	d.nextDev++
 	d.byClient[clientID] = dev

@@ -53,6 +53,10 @@ func (pass *resolvePass) prepareSearch() passAnswer {
 		pass.early.refreshingProfile = playbackSearch(pass.ctx) && core.IsAutoVersionSelector(pass.req.Prefer) && !pass.req.PreferredOnly
 		pass.early.disabled = pass.early.disabled || !pass.early.refreshingProfile
 	}
+	if prepared := pass.prepared; prepared != nil && prepared.PreparedAhead && !pass.profileChanged && playbackSearch(pass.ctx) &&
+		core.IsAutoVersionSelector(pass.req.Prefer) && !pass.req.PreferredOnly {
+		pass.early.ahead = &prepared.Release
+	}
 	pass.early.shareSearch = !pass.profileChanged && !pass.retryLibrary && !pass.forgotten && !pass.hasExclude && !pass.req.PreferredOnly &&
 		playbackSearch(pass.ctx) && core.IsAutoVersionSelector(pass.req.Prefer) && !core.DiscNavigation(pass.ctx) &&
 		!core.PlaybackAudioSearch(pass.ctx).PrefersVerifiedAudio() && !core.PlaybackAudioSearch(pass.ctx).Exhausted()
@@ -71,7 +75,7 @@ func (pass *resolvePass) prepareSearch() passAnswer {
 // tryReadySource answers Auto from a source known to be playable now.
 func (pass *resolvePass) tryReadySource() passAnswer {
 	s := pass.s
-	if !pass.profileChanged && !pass.retryLibrary && !pass.forgotten && (!pass.hasExclude || pass.prepared != nil) && !pass.early.disabled && !pass.waitForLocal &&
+	if !pass.profileChanged && !pass.retryLibrary && !pass.forgotten && (!pass.hasExclude || pass.prepared != nil || core.HasSilentCopy(pass.ctx)) && !pass.early.disabled && !pass.waitForLocal &&
 		autoFastStart(pass.ctx, pass.req, &pass.trace, savedChoices{pin: pass.pin != nil, title: func() bool { return pass.titleChoice != nil }, show: func() bool { return pass.showChoice != nil }}) {
 		if res := s.resolveReadyAuto(pass.ctx, pass.req, pass.search, pass.profile, pass.prepared, pass.library, pass.discovered, &pass.trace); res != nil {
 			if pass.req.Prefer != "" {
@@ -81,6 +85,12 @@ func (pass *resolvePass) tryReadySource() passAnswer {
 				s.startSearchRefill(pass.title, pass.search, core.IndexerPurposePlayback)
 			}
 			return answered(res, nil)
+		}
+		// What is held and may not start yet still plays when no indexer
+		// answers.
+		pass.early.held = slices.Concat(pass.held, pass.library)
+		if pass.prepared != nil {
+			pass.early.held = append(pass.early.held, pass.prepared.Release)
 		}
 	}
 
@@ -101,6 +111,11 @@ func (pass *resolvePass) tryReadySource() passAnswer {
 // tryFeed checks releases the feeds found, before any search.
 func (pass *resolvePass) tryFeed() passAnswer {
 	s := pass.s
+	if core.PreparationDownload(pass.ctx) {
+		// A title is prepared with one download. It goes to the best
+		// of all known releases, not to the first one a feed names.
+		return nextStage
+	}
 	if len(pass.discovered) > 0 && !pass.profileChanged {
 		pass.early.arrived(pass.discovered)
 		pass.early.startFeed()
@@ -346,6 +361,13 @@ func (pass *resolvePass) searchIndexers() passAnswer {
 			"outcome", logredact.ErrorKind(pass.searchErr),
 		)
 	}
+	if (pass.searchErr != nil || len(pass.results) == 0 || pass.early.heldHandover()) && pass.heldCopyMayStart() {
+		// No indexer named a copy: what Ether holds plays.
+		noFiles := func(context.Context) []core.Release { return nil }
+		if res := s.resolveCachedCopyFit(pass.ctx, pass.req, pass.search, pass.profile, noFiles, &pass.trace, nil); res != nil {
+			return pass.answerHeldCopy(res)
+		}
+	}
 	if pass.searchErr != nil {
 		core.NoteSearchIncomplete(pass.ctx) // the search did not finish
 		if pass.prepared == nil && pass.pin == nil && pass.titleChoice == nil && pass.offer.ID == "" && len(pass.discovered) == 0 && len(pass.library) == 0 {
@@ -403,6 +425,27 @@ func (pass *resolvePass) mergeResults() passAnswer {
 		pass.results = withRelease(pass.results, pass.pin.Release)
 	}
 	return nextStage
+}
+
+// tryPreparedAhead starts the source that was prepared for this Play when the
+// indexers had their time and nobody has named one with a larger picture. The
+// search goes on behind it.
+func (pass *resolvePass) tryPreparedAhead() passAnswer {
+	if pass.early.ahead == nil || pass.early.largerNamed() {
+		return nextStage
+	}
+	pass.s.noteNoLarger(pass.search, core.ResolutionTier(0, pass.prepared.Release.Info.Height))
+	if !pass.early.aheadStands {
+		return nextStage // the search has ended, and the whole list decides
+	}
+	res := pass.s.readyAuto(pass.ctx, pass.req, pass.search, pass.profile, pass.prepared, slices.Concat(pass.library, pass.results), pass.discovered, &pass.trace, readyAhead)
+	if res == nil {
+		return nextStage
+	}
+	if pass.req.Prefer != "" {
+		pass.selector, pass.slotRelease = pass.req.Prefer, res.Release.ID
+	}
+	return answered(res, nil)
 }
 
 // rankResults filters and orders the results, refreshing an incomplete

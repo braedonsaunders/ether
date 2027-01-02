@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // What the feeds brought counts as well for a title that is kept by itself: a film,
@@ -21,12 +20,6 @@ import (
 // into the job and has it run now (offerFed). The job tries just that, and asks no
 // indexer. Without a copy or an add from it the job waits on as if nothing had been
 // (Job.WaitOn).
-
-// titleFedStep changes no table. It is the version by which a server says that it
-// knows such an offer: an older one would search when it is meant to try it.
-const titleFedStep = 47
-
-func init() { store.Register("keep", titleFedStep, "") }
 
 const (
 	// sweepFirst is when the titles that wait are looked at in a new term, sweepEvery

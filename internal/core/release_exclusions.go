@@ -1,14 +1,12 @@
 package core
 
-// ReleaseExclusion distinguishes failover from holding a previously slow
-// prepared source in reserve. Both use the same release matcher.
+// ReleaseExclusion identifies a tried release or excluded content.
 type ReleaseExclusion uint8
 
 const (
 	ReleaseNotExcluded ReleaseExclusion = iota
 	ReleaseAlreadyTried
 	ReleaseContentExcluded
-	ReleaseSetAsideSlow
 )
 
 type ReleaseExclusions struct {
@@ -18,11 +16,8 @@ type ReleaseExclusions struct {
 
 func (req ResolveRequest) ReleaseExclusions() ReleaseExclusions {
 	ex := ReleaseExclusions{content: req.ExcludeReleases}
-	if len(req.Exclude)+len(req.SetAsideSlow) > 0 {
-		ex.ids = make(map[string]ReleaseExclusion, len(req.Exclude)+len(req.SetAsideSlow))
-		for _, id := range req.SetAsideSlow {
-			ex.ids[id] = ReleaseSetAsideSlow
-		}
+	if len(req.Exclude) > 0 {
+		ex.ids = make(map[string]ReleaseExclusion, len(req.Exclude))
 		for _, id := range req.Exclude {
 			ex.ids[id] = ReleaseAlreadyTried
 		}
@@ -60,15 +55,3 @@ func (ex ReleaseExclusions) Match(rel Release) ReleaseExclusion {
 func (ex ReleaseExclusions) HasContent() bool { return len(ex.content) > 0 }
 
 func (ex ReleaseExclusions) Empty() bool { return len(ex.ids) == 0 && !ex.HasContent() }
-
-func (ex ReleaseExclusions) IsFailover() bool {
-	if ex.HasContent() {
-		return true
-	}
-	for _, why := range ex.ids {
-		if why == ReleaseAlreadyTried {
-			return true
-		}
-	}
-	return false
-}

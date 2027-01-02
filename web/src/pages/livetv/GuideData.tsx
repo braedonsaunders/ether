@@ -192,17 +192,18 @@ export function guideSourceStatus(
 ): { text: string; warn: boolean } {
   const until = s.guideUntil ? Date.parse(s.guideUntil) : 0;
   if (s.lastError) return { text: t("Last refresh failed"), warn: true };
-  const total = s.guideChannelCount ?? 0;
-  if (s.kind === "plex" && !used)
+  // Left out until the server has counted it, after an update for example.
+  const total = s.guideChannelCount;
+  if (s.kind === "plex" && !used && total != null)
     return {
       text: tn(total, "{count} channel · none in use yet", "{count} channels · none in use yet"),
       warn: false,
     };
   if (until && until <= now) return { text: t("Listings have run out"), warn: true };
-  const parts = [tn(total, "{count} channel", "{count} channels")];
+  const parts = total == null ? [] : [tn(total, "{count} channel", "{count} channels")];
   if (used) parts.push(tn(used, "{count} in use", "{count} in use"));
   if (until) parts.push(t("to {time}", { time: dayClock(new Date(until)) }));
-  return { text: parts.join(" · "), warn: Boolean(until && until - now < STALE_MS) };
+  return { text: parts.join(" · ") || "—", warn: Boolean(until && until - now < STALE_MS) };
 }
 
 /**
@@ -389,7 +390,7 @@ export function GuideWorkbench({
     [scopeKey, scopedChannels],
   );
   const iptv = useMemo(() => scopedChannels.filter((c) => c.kind === "iptv"), [scopedChannels]);
-  const live = useMemo(() => iptv.filter((c) => c.enabled), [iptv]);
+  const live = useMemo(() => iptv.filter((c) => c.enabled && !c.tidy?.event), [iptv]);
   const missing = useMemo(
     () => live.filter((c) => !hasListings(coverage?.get(c.id))),
     [live, coverage],

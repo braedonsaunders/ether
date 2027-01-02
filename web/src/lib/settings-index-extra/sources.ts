@@ -7,6 +7,12 @@ export function rows(): SettingHit[] {
   const health = t("Usenet release health");
   const healthHref = "/sources/usenet?section=release-health";
   return [
+    {
+      key: "mediaDeliveryProviders",
+      title: t("Media delivery"),
+      where: t("Debrid"),
+      href: "/sources/debrid",
+    },
     { key: "usenet-server-load", title: t("Server load"), where: usenet, href: "/sources/usenet" },
     {
       key: "serveArticlePrefix",

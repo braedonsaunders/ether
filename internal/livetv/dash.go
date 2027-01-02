@@ -22,7 +22,7 @@ import (
 var dashURL = regexp.MustCompile(`(initialization|media)="([^"]+)"`)
 
 func (s *Service) ServeDASH(w http.ResponseWriter, r *http.Request, id string, u *core.User) error {
-	ss, done, err := s.beginDelivery(r, id, u)
+	ss, done, err := s.beginDelivery(r, id, u, false)
 	if err != nil {
 		writeStreamError(w, err)
 		return nil
@@ -106,6 +106,16 @@ func (s *Service) serveOwnedDASH(w http.ResponseWriter, r *http.Request, ss *ses
 		windowSec = max(windowSec, int(math.Ceil((last[len(last)-1].start + last[len(last)-1].dur - first.start).Seconds())))
 	}
 	delaySec := max(minBufSec, int(math.Ceil(policy.TargetLatency().Seconds())))
+
+	// A viewer joining just before the next cut needs a full cut plus
+	// one manifest refresh and transfer behind the availability clock.
+	if lease.relay != nil && strings.EqualFold(ss.caps.Product, "Plex Web") && broadcastUsesFMP4(ss.caps) {
+		for _, piece := range periods[len(periods)-1].segs {
+			if !piece.slate && piece.dur >= historyKeyframeGap {
+				delaySec = max(delaySec, int(math.Ceil(handOver(ownedDASHReload, piece.dur).Seconds())))
+			}
+		}
+	}
 
 	videoBW, audioBW := ownedDASHBandwidths(ss)
 	var b strings.Builder
@@ -296,7 +306,7 @@ func (s *Service) ensureDASH(ctx context.Context, ss *session, id string) (core.
 	if err := ss.live(ctx); err != nil {
 		return nil, err
 	}
-	hs, err := runner.StartHLS(s.serviceContext(), core.HLSRequest{SessionID: "livetv-dash-" + id, InputURL: input, LiveInput: true, Info: *info, Decision: dec, Protocol: core.ProtocolDASH, SegmentDuration: s.latencyPolicy().SegmentDuration()})
+	hs, err := runner.StartHLS(s.serviceContext(), core.HLSRequest{SessionID: "livetv-dash-" + id, InputURL: input, LiveInput: true, LiveInputGiven: s.inputGiven(ss), Info: *info, Decision: dec, Protocol: core.ProtocolDASH, SegmentDuration: s.latencyPolicy().SegmentDuration()})
 	if err != nil {
 		return nil, err
 	}
@@ -334,7 +344,7 @@ func (s *Service) ensureDASH(ctx context.Context, ss *session, id string) (core.
 }
 
 func (s *Service) ServeDASHPart(w http.ResponseWriter, r *http.Request, id string, u *core.User, rep, n int, init bool) {
-	ss, done, err := s.beginDelivery(r, id, u)
+	ss, done, err := s.beginDelivery(r, id, u, true)
 	if err != nil {
 		writeStreamError(w, err)
 		return

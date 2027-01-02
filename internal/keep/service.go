@@ -76,21 +76,21 @@ type Service struct {
 	// SavedNZBs says of each release whether its NZB is stored; nil: unknown.
 	SavedNZBs func(context.Context, []core.Release) ([]bool, error)
 	// NZBsKnown reports whether every live server knows kept NZBs as this one does
-	// (NZBCheckStep); nil for yes.
+	// (SchemaStep); nil for yes.
 	NZBsKnown func(context.Context) (bool, error)
-	// UpgradesKnown reports that for upgrades (UpgradeStep); nil for yes. Until then
+	// UpgradesKnown reports that for upgrades (SchemaStep); nil for yes. Until then
 	// none is started.
 	UpgradesKnown func(context.Context) (bool, error)
-	// ImportKnown reports that for imports (ImportStep); nil for yes. Until then none
+	// ImportKnown reports that for imports (SchemaStep); nil for yes. Until then none
 	// begins.
 	ImportKnown func(context.Context) (bool, error)
-	// RequestsKnown reports that for requests (RequestStep); nil for yes. Until then none
+	// RequestsKnown reports that for requests (SchemaStep); nil for yes. Until then none
 	// is answered with yes.
 	RequestsKnown func(context.Context) (bool, error)
 	// MaySee is whether a viewer may see a title, whether it can be played yet or not.
 	// Without it nobody can ask for one.
 	MaySee func(ctx context.Context, viewer int64, key core.RatingKey) (bool, error)
-	// VersionsKnown reports that for further versions (VersionStep); nil for yes. Until
+	// VersionsKnown reports that for further versions (SchemaStep); nil for yes. Until
 	// then no title gets one.
 	VersionsKnown func(context.Context) (bool, error)
 	// Compare has the leader compare the show of a kept title with the
@@ -265,7 +265,7 @@ func (s Service) confirmLoss(ctx context.Context, p Principal, set string, accou
 		} else if err != nil {
 			return err
 		}
-		failures, err := st.applied(ctx, "keep", failedAtStep)
+		failures, err := st.applied(ctx, "keep", SchemaStep)
 		if err != nil {
 			return err
 		}

@@ -3,6 +3,7 @@ package networkindex
 import (
 	"context"
 	"database/sql"
+	"slices"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/store"
@@ -31,6 +32,11 @@ var ruleFacts = []ruleFact{
 	{"country", "catalog_countries", "country", false},
 	{"studio", "catalog_studios", "studio", false},
 }
+
+// keptFacts are the facts that are stored since version 7. A popularity stands in
+// network_index_members already, with an index: stored here too, it was written twice for
+// each network, library and list of a series whenever TMDB changed it.
+var keptFacts = slices.DeleteFunc(slices.Clone(ruleFacts), func(f ruleFact) bool { return f.field == "popularity" })
 
 const ruleFactMembers = "network_index_members m"
 
@@ -165,7 +171,7 @@ func registerRuleFactsRestore() {
 			steps := []string{
 				"DELETE FROM network_index_rule_facts; DELETE FROM network_index_rule_fields;",
 				"INSERT INTO network_index_rule_fields SELECT field FROM network_index_wanted_rule_fields",
-				insertRuleFacts(ruleFacts, ruleFactMembers, "1=1"),
+				insertRuleFacts(keptFacts, ruleFactMembers, "1=1"),
 			}
 			return restoreRuleProjections(ctx, tx, ruleFactTables, steps)
 		}, nil

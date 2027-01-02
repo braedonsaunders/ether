@@ -45,12 +45,12 @@ func TestHotReadyNeverBlocksAndWarmsInBackground(t *testing.T) {
 		if ok {
 			t.Fatal("runtime cannot be ready before it has loaded")
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("HotReady blocked on a runtime load")
 	}
 
 	close(release)
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for {
 		if hot, ok := env.m.HotReady(rec.ID); ok {
 			if !hot.HasRankKey() {

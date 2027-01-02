@@ -66,6 +66,15 @@ func (b *Broker) MessageSessions(ctx context.Context, targets []frontend.Session
 	}
 }
 
+// TellDevice shows text on a player that has no play to hang it on, as after a
+// refused one.
+func (b *Broker) TellDevice(ctx context.Context, a frontend.SessionAccess, text string) {
+	if a.Viewer == nil || a.Device.ID == "" {
+		return
+	}
+	b.MessageSessions(ctx, []frontend.Session{{ViewerID: a.Viewer.ID, Protocol: a.Protocol, Device: a.Device}}, 0, text, false)
+}
+
 func validMessage(text string) bool {
 	return text != "" && len(text) <= MaxSessionMessage
 }

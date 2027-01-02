@@ -222,7 +222,7 @@ func (s Service) SearchCandidates(ctx context.Context, p Principal, key core.Rat
 	var k Keep
 	var revision int64
 	err := s.Store.snapshot(ctx, func(st *Store) error {
-		if ok, err := st.applied(ctx, "keep", 22); err != nil || !ok {
+		if ok, err := st.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 			return cmp.Or(err, ErrPending)
 		}
 		var err error
@@ -554,8 +554,7 @@ func candidateList(found core.KeepReview, held holdings) (candidateRows, []candi
 		if r.IndexerID != "" {
 			choice = &candidateChoice{Token: rand.Text(), Row: len(rows.Eligible), Choice: Choice{Version: 1, Protocol: c.Protocol, Source: r.IndexerID, Release: r.ID, Content: r.InfoHash, Private: r.Private}}
 			if r.Target != nil {
-				b, _ := json.Marshal(r.Target)
-				choice.Choice.Target = string(b)
+				choice.Choice.Target = StoredTarget(r.Target)
 			}
 		}
 		if i >= maxEligible {
@@ -671,7 +670,7 @@ func (s *Store) strictPin(ctx context.Context, key core.RatingKey) (bool, error)
 // candidates reads the stored review of one film or episode with the
 // binding it is judged against.
 func (s *Store) candidates(ctx context.Context, key core.RatingKey) (Candidates, error) {
-	if ok, err := s.applied(ctx, "keep", 22); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return Candidates{}, cmp.Or(err, ErrPending)
 	}
 	k, err := s.Find(ctx, key, ScopeTitle, AutoSlot)
@@ -809,7 +808,7 @@ func candidateState(k Keep, binding int64, c candidateStamp, now time.Time) stri
 // selects was last reviewed, without its list. Before keep/22 none was.
 func (s *Store) reviewedAt(ctx context.Context, where string, args ...any) (map[[2]int64]time.Time, error) {
 	out := map[[2]int64]time.Time{}
-	if ok, err := s.applied(ctx, "keep", 22); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return out, err
 	}
 	err := s.each(ctx, `SELECT b.keep_id,b.title_key,c.checked_at FROM keep_bindings b JOIN keep_candidates c ON c.keep_id=b.keep_id AND c.title_key=b.title_key`+where, func(rows *sql.Rows) error {

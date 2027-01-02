@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -53,6 +54,48 @@ func TestSoftMinimumHardRules(t *testing.T) {
 		if err != nil || len(cands) != 0 || len(trace.Candidates) != 1 || !trace.Candidates[0].Rejected {
 			t.Fatalf("hard veto=%+v trace=%+v err=%v", cands, trace, err)
 		}
+	}
+}
+
+func TestLowBitrateVetoWithOriginalAudioPreference(t *testing.T) {
+	s := New(&fakeIndexer{}, fakeHealth{}, nil, testCfg(), Options{})
+	t.Cleanup(func() { s.Close() })
+	title := signal2026()
+	title.Runtime = 137 * time.Minute
+	req := core.ResolveRequest{Title: title, Client: webCaps()}
+	release := withParsed(rel("low", "The.Signal.2026.1080p.WEB-DL.H.264-GRP", 1034))
+	release.Info.Languages = []string{"english"}
+	const preference = core.RuleFormatPrefix + "original"
+	for _, tc := range []struct {
+		name   string
+		score  int
+		reason string
+	}{
+		{"veto", -10000, "blocked custom format: Low bitrate"},
+		{"penalty", -60, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			profile := s.ProfileFor(req.Client, nil)
+			profile.CustomFormatScores = map[string]int{core.FormatLowBitrate: tc.score, preference: 25000}
+			profile.ReleaseRules = []core.ReleaseRule{{
+				ID: "original", Name: "Original audio", Action: "prefer",
+				Conditions: []core.ReleaseCondition{{Field: "audio_matches_original", Operator: "equals"}},
+			}}
+			var trace Trace
+			cands, _, err := s.rankCandidates(t.Context(), req, searchRequestFor(title), profile, []core.Release{release}, &trace, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := findTraceCandidate(t, trace, release.ID)
+			if c.Rejected != (tc.reason != "") || c.Reason != tc.reason || (len(cands) == 0) != c.Rejected {
+				t.Fatalf("candidate = %+v, want rejection reason %q", c, tc.reason)
+			}
+			for id, score := range profile.CustomFormatScores {
+				if !slices.ContainsFunc(c.CustomFormats, func(f FormatMatch) bool { return f.ID == id && f.Score == score }) {
+					t.Fatalf("format %s at %d missing from %+v", id, score, c.CustomFormats)
+				}
+			}
+		})
 	}
 }
 

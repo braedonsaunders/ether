@@ -19,7 +19,7 @@ func TestAddonBackendMarksEtherPluginStreams(t *testing.T) {
 	}}
 
 	plainRec := plugins.Record{ID: "addon.plain", SourceURL: "https://addon.example/manifest.json"}
-	plainRels, _, _ := b.convert(t.Context(), plainRec, req, look, streams)
+	plainRels, _, _, _ := b.convert(t.Context(), plainRec, req, look, streams)
 	if len(plainRels) != 1 || !plainRels[0].PlainAddonStream || plainRels[0].PluginStream {
 		t.Fatalf("plain addon release = %+v, want PlainAddonStream=true PluginStream=false", plainRels)
 	}
@@ -29,7 +29,7 @@ func TestAddonBackendMarksEtherPluginStreams(t *testing.T) {
 		SourceURL: "https://plugin.example/manifest.json",
 		Manifest:  plugins.Manifest{Ether: &plugins.EtherBlock{}},
 	}
-	pluginRels, _, _ := b.convert(t.Context(), pluginRec, req, look, streams)
+	pluginRels, _, _, _ := b.convert(t.Context(), pluginRec, req, look, streams)
 	if len(pluginRels) != 1 || !pluginRels[0].PluginStream {
 		t.Fatalf("ether plugin release = %+v, want PluginStream=true", pluginRels)
 	}

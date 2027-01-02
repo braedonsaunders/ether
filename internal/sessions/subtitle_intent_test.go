@@ -55,7 +55,7 @@ func TestSubtitleIntentFencesManualOffAndPublication(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(mustCome):
 		t.Fatal("manual writer not released")
 	}
 	after, err := s.Snapshot(ctx, 1, key)

@@ -147,8 +147,11 @@ func consolePages() []consolePage {
 			Keywords: T("disk budget storage retention prefetch warming next episode"),
 			Sections: []extend.PageSection{
 				section("overview", T("Overview"), T("storage readiness policy")),
+				section("libraries", T("Libraries"), T("Space used")),
+				section("releases", T("Releases"), T("saved releases nzb torrent import health")),
 				section("explorer", T("Explorer"), T("retained media releases pins")),
 				section("preloading", T("Preloading"), T("household selection popular movies tv warm arrivals")),
+				section("artwork", T("Artwork"), T("Artwork budget")),
 			},
 		}},
 		{id: "playback", label: T("Playback"), icon: "MonitorPlay", order: 15, meta: extend.PageMeta{

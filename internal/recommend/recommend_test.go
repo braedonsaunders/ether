@@ -216,8 +216,8 @@ func TestRelatedHubs(t *testing.T) {
 		t.Fatalf("recommendation source order: %+v", rel[1].Items)
 	}
 	fr := findHub(rel, "movie.collection")
-	if fr == nil || len(fr.Items) != 2 || fr.Items[0].Key != dune2.Key || fr.Items[1].Key != dune.Key {
-		t.Fatalf("franchise related (newest first, including the opened film): %+v", fr)
+	if fr == nil || len(fr.Items) != 2 || fr.Items[0].Key != dune.Key || fr.Items[1].Key != dune2.Key {
+		t.Fatalf("franchise related (oldest first, including the opened film): %+v", fr)
 	}
 	if findHub(rel, "movie.by.actor.or.director.100") == nil {
 		t.Fatalf("director related missing: %v", hubIDs(rel))

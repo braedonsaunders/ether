@@ -98,14 +98,17 @@ func (c *decodeProbeCache) loadStoredHardwareVerdicts(ctx context.Context, hw co
 			continue
 		}
 		retryAt := time.Unix(unix, 0)
-		if supported == 0 && !c.now().Before(retryAt) {
-			continue
-		}
 		c.mu.Lock()
 		if _, known := c.results[key]; !known && len(c.results) < 128 {
-			c.results[key], c.reasons[key] = supported != 0, "stored: "+reason
-			if supported == 0 {
-				c.retries[key] = capabilityRetry{at: retryAt, attempts: attempts}
+			retry := capabilityRetry{at: retryAt, attempts: attempts}
+			if supported == 0 && !c.now().Before(retryAt) {
+				c.keepExpiredFailure(key, reason, retry)
+			} else {
+				delete(c.expiredFailures, key)
+				c.results[key], c.reasons[key] = supported != 0, "stored: "+reason
+				if supported == 0 {
+					c.retries[key] = retry
+				}
 			}
 		}
 		c.mu.Unlock()

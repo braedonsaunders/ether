@@ -149,11 +149,7 @@ func (p *ViewerPush) Deliver(ctx context.Context, viewerID int64, id string, eve
 			continue
 		}
 
-		if p.Send != nil {
-			_ = p.Send(ctx, subscription, event)
-		} else {
-			_ = p.send(ctx, subscription, event)
-		}
+		_ = p.deliverSubscription(ctx, viewerID, d.hash, d.sealed, subscription, event)
 	}
 
 	cutoff := now.Add(-48 * time.Hour).Unix()

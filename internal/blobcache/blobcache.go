@@ -748,11 +748,14 @@ type blobEntry struct {
 	LastOpen  int64  `json:"lastOpen"`  // UnixNano
 	aliases   map[string]struct{}
 	Retained  bool `json:"retained,omitempty"`
+
+	unlinkFailedAt time.Time // in memory only, cleared on open or publication
 }
 
 // setPublicationLifetime retains the destination's lifetime when reusing an
 // imported digest. New copies use the original source timestamps.
 func (e *blobEntry) setPublicationLifetime(now int64, exists bool, imported *blobEntry) {
+	e.unlinkFailedAt = time.Time{}
 	if imported == nil {
 		e.CreatedAt, e.LastOpen = now, now
 		return
@@ -1610,6 +1613,7 @@ func (n *Namespace) openGuarded(ref Ref, recordAccess bool) (ByteSource, error) 
 	}
 	n.openCounts[hash]++
 	if recordAccess {
+		e.unlinkFailedAt = time.Time{}
 		e.LastOpen = nowNs
 		n.dirty = true
 	}

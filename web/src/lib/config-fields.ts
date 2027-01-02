@@ -98,6 +98,8 @@ export function configFieldMessage(problem: FieldError): string {
 export function translateConfigMessage(message: string): string {
   const unreachable = /^Can't reach the NAS at (.+)\.$/.exec(message);
   if (unreachable) return t("Can't reach the NAS at {host}.", { host: unreachable[1] });
+  const placeholder = /^Ether can't fill in (\{.*)\.$/.exec(message);
+  if (placeholder) return t("Ether can't fill in {placeholder}.", { placeholder: placeholder[1] });
   switch (message) {
     case "list a public server name with a port, or let the owner enter addresses":
       return t("List a public server name with a port, or let the owner enter addresses.");
@@ -120,6 +122,16 @@ export function translateConfigMessage(message: string): string {
 
     case "is required for this service":
       return t("This service requires an address.");
+    case "Enter a web address that starts with http:// or https://.":
+      return t("Enter a web address that starts with http:// or https://.");
+    case "The link needs {imdb_id}, or {tmdb_id} and {type}, so each title gets its own poster.":
+      return t("The link needs {imdb}, or {tmdb} and {type}, so each title gets its own poster.", {
+        imdb: "{imdb_id}",
+        tmdb: "{tmdb_id}",
+        type: "{type}",
+      });
+    case "An API key is required.":
+      return t("An API key is required.");
     case "Ether runs as a Windows service and can't see mapped drives. Use the network path, such as \\\\nas\\share\\folder.":
       return t(
         "Ether runs as a Windows service and can't see mapped drives. Use the network path, such as \\\\nas\\share\\folder.",

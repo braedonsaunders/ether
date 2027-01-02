@@ -44,7 +44,15 @@ func (c *Catalog) promoteTitles(ctx context.Context, keys []core.RatingKey) (int
 	}
 	updated := 0
 	for start := 0; start < len(uniq); start += 500 {
-		chunk := uniq[start:min(start+500, len(uniq))]
+		// Nearly all of them are there already. That is read before the write, which would
+		// hold the writer while the disk is read.
+		chunk, err := c.notBrowsable(ctx, uniq[start:min(start+500, len(uniq))])
+		if err != nil {
+			return updated, err
+		}
+		if len(chunk) == 0 {
+			continue
+		}
 		args := make([]any, 0, len(chunk)+3)
 		args = append(args, now)
 		for _, k := range chunk {
@@ -73,6 +81,27 @@ WHERE key IN (`+placeholders(len(chunk))+`)
 		c.writeGen.Add(1)
 	}
 	return updated, nil
+}
+
+// notBrowsable returns those of keys that are stored outside the library tier.
+func (c *Catalog) notBrowsable(ctx context.Context, keys []core.RatingKey) (out []core.RatingKey, err error) {
+	args := make([]any, len(keys))
+	for i, key := range keys {
+		args[i] = int64(key)
+	}
+	rows, err := store.WorkDB(ctx, c.db).QueryContext(ctx, `SELECT key FROM catalog_titles WHERE key IN (`+placeholders(len(keys))+`) AND browsable=0 ORDER BY key`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key int64
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		out = append(out, core.RatingKey(key))
+	}
+	return out, rows.Err()
 }
 
 // promoteCollectionTouched promotes stored collection-referenced rows that were

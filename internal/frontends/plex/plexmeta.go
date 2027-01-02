@@ -3,8 +3,10 @@ package plex
 import (
 	"context"
 	"net/url"
+	"slices"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
 
@@ -14,6 +16,36 @@ type plexMetaBatch struct {
 	keys  map[frontend.RatingKey]struct{}
 	rows  map[frontend.RatingKey]frontend.CachedMetadataOverlay
 	guids map[frontend.RatingKey]string
+	// guidsUnread and rowsUnread: some could not be read, so what isn't there may still be
+	// known.
+	guidsUnread, rowsUnread bool
+}
+
+func (b plexMetaBatch) incomplete() bool { return b.guidsUnread || b.rowsUnread }
+
+// unread reports whether what Plex says of a title could not be read.
+func (b plexMetaBatch) unread(key frontend.RatingKey) bool {
+	if b.guids[key] == "" {
+		return b.guidsUnread
+	}
+	_, ok := b.rows[key]
+	return !ok && b.rowsUnread
+}
+
+// readManyGUIDs and readManyMetadata are CachedMany with its error, from a source that
+// tells it.
+func readManyGUIDs(ctx context.Context, source frontend.LibraryGUIDs, keys []frontend.RatingKey) (map[frontend.RatingKey]string, error) {
+	if reader, ok := source.(frontend.LibraryGUIDReader); ok {
+		return reader.ReadMany(ctx, keys)
+	}
+	return source.CachedMany(ctx, keys), nil
+}
+
+func readManyMetadata(ctx context.Context, source frontend.LibraryMetadata, keys []frontend.RatingKey) (map[frontend.RatingKey]frontend.CachedMetadataOverlay, error) {
+	if reader, ok := source.(frontend.LibraryMetadataReader); ok {
+		return reader.ReadMany(ctx, keys)
+	}
+	return source.CachedMany(ctx, keys), nil
 }
 
 func plexMetaKeySet(keys []frontend.RatingKey) map[frontend.RatingKey]struct{} {
@@ -41,14 +73,15 @@ func (s *Server) plexMetaOn() bool {
 	return cfg.Plex.Claimed && cfg.Plex.PlexMetadataOn()
 }
 
-// withPlexMeta preloads cached Plex overlays for keys. schedule=false
-// (stored-only list pages) only reads what is cached: a section walk
-// must not mint refresh work — and its writes — for every page it passes.
-func (s *Server) withPlexMeta(ctx context.Context, keys []frontend.RatingKey, guids map[frontend.RatingKey]string, schedule, searchIdentity bool) context.Context {
-	return s.attachPlexMeta(ctx, keys, guids, schedule, s.readPlexMeta(ctx, keys, searchIdentity))
+// provenKeys are the titles whose Plex identity is proven. Nothing is used of the metadata
+// of another one (plexMetaCached), and each costs a slow disk several reads.
+func provenKeys(keys []frontend.RatingKey, guids map[frontend.RatingKey]string) []frontend.RatingKey {
+	return slices.DeleteFunc(slices.Clone(keys), func(key frontend.RatingKey) bool { return guids[key] == "" })
 }
 
-func (s *Server) readPlexMeta(ctx context.Context, keys []frontend.RatingKey, searchIdentity bool) plexMetaBatch {
+// readPlexMeta reads what Plex says of titles. usable are those of keys that it is needed
+// of, or all of them while that isn't known.
+func (s *Server) readPlexMeta(ctx context.Context, keys, usable []frontend.RatingKey, searchIdentity bool) plexMetaBatch {
 	if !s.plexMetaOn() {
 		return plexMetaBatch{}
 	}
@@ -56,9 +89,13 @@ func (s *Server) readPlexMeta(ctx context.Context, keys []frontend.RatingKey, se
 	if !searchIdentity && page.plexMeta.covers(keys) {
 		return page.plexMeta
 	}
-	return plexMetaBatch{keys: plexMetaKeySet(keys), rows: s.libraryMetadata().CachedMany(ctx, keys)}
+	rows, err := readManyMetadata(ctx, s.libraryMetadata(), usable)
+	return plexMetaBatch{keys: plexMetaKeySet(keys), rows: rows, rowsUnread: err != nil}
 }
 
+// attachPlexMeta gives the page what was read of keys. schedule=false (stored-only list
+// pages) only shows what is cached: a section walk must not mint refresh work — and its
+// writes — for every page it passes.
 func (s *Server) attachPlexMeta(ctx context.Context, keys []frontend.RatingKey, guids map[frontend.RatingKey]string, schedule bool, batch plexMetaBatch) context.Context {
 	if batch.keys == nil {
 		return ctx
@@ -94,12 +131,28 @@ func (s *Server) withCachedPlexMeta(ctx context.Context, titles []frontend.Title
 	if !s.plexMetaOn() || len(titles) == 0 {
 		return ctx
 	}
-	keys := renderTitleKeys(titles)
-	var guids map[frontend.RatingKey]string
-	if source := s.libraryGUIDs(); source != nil {
-		guids = source.CachedMany(ctx, keys)
+	return context.WithValue(ctx, plexMetaCtxKey{}, s.readPlexTitles(ctx, renderTitleKeys(titles)))
+}
+
+// readPlexTitles reads what Plex says of titles whose identity is proven. A read that
+// fails is tried once more: a whole page hangs on it.
+func (s *Server) readPlexTitles(ctx context.Context, keys []frontend.RatingKey) plexMetaBatch {
+	batch := s.readPlexTitlesOnce(ctx, keys)
+	if batch.incomplete() && ctx.Err() == nil {
+		batch = s.readPlexTitlesOnce(ctx, keys)
 	}
-	return s.withPlexMeta(ctx, keys, guids, false, false)
+	return batch
+}
+
+func (s *Server) readPlexTitlesOnce(ctx context.Context, keys []frontend.RatingKey) plexMetaBatch {
+	var guids map[frontend.RatingKey]string
+	var err error
+	if source := s.libraryGUIDs(); source != nil {
+		guids, err = readManyGUIDs(ctx, source, keys)
+	}
+	batch := s.readPlexMeta(ctx, keys, provenKeys(keys, guids), false)
+	batch.guids, batch.guidsUnread = guids, err != nil
+	return batch
 }
 
 func (s *Server) plexMetaCached(ctx context.Context, k frontend.RatingKey) (frontend.CachedMetadataOverlay, bool) {
@@ -133,6 +186,25 @@ func (s *Server) plexMetaOverlay(ctx context.Context, k frontend.RatingKey) (fro
 func (s *Server) plexMetaRatingAllowed(ctx context.Context, u *frontend.Viewer, t *frontend.Title) bool {
 	if !s.needPlexRatingFilter(u) || t == nil {
 		return true
+	}
+	batch, has := ctx.Value(plexMetaCtxKey{}).(plexMetaBatch)
+	if !has || !batch.covers([]frontend.RatingKey{t.Key}) {
+		batch = s.readPlexTitles(ctx, []frontend.RatingKey{t.Key})
+		ctx = context.WithValue(ctx, plexMetaCtxKey{}, batch)
+	}
+	if batch.unread(t.Key) {
+		// The page is read again, and so is a row that is cut from it
+		// (shelfSnapshotRevision).
+		if buildingHomeScreen(ctx) {
+			if pr := FromContext(ctx); pr != nil && pr.cardsUnread != nil {
+				pr.cardsUnread.Store(true)
+			}
+			homeRowLeftOut(ctx, 0)
+		} else {
+			responseexpiry.From(ctx).MarkUnread()
+			responseexpiry.Note(ctx, responseexpiry.Never)
+		}
+		return false
 	}
 	row, ok := s.plexMetaCached(ctx, t.Key)
 	return s.plexMetaRatingOK(u, t, row, ok)

@@ -100,6 +100,20 @@ func playMarkFrom(ctx context.Context) *playMark {
 	return m
 }
 
+type viewerWaitingForAdapterMediaKey struct{}
+
+// WithViewerWaitingForAdapterMedia marks a viewer's request for media from a
+// plugin frontend. Only Real-Debrid add pacing uses it.
+func WithViewerWaitingForAdapterMedia(ctx context.Context) context.Context {
+	return context.WithValue(ctx, viewerWaitingForAdapterMediaKey{}, true)
+}
+
+// ViewerWaitingForAdapterMedia reports whether an adapter viewer is waiting for media.
+func ViewerWaitingForAdapterMedia(ctx context.Context) bool {
+	waiting, _ := ctx.Value(viewerWaitingForAdapterMediaKey{}).(bool)
+	return waiting
+}
+
 type suppressPlayCacheHintsKey struct{}
 
 // WithoutPlayCacheHints skips the extra cache-hint lookup for playback

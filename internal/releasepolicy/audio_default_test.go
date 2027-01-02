@@ -41,6 +41,21 @@ func TestAudioStreamForLanguage(t *testing.T) {
 	}
 }
 
+// A track that only has subtitles in a language is not the one to hear in it.
+func TestAudioStreamForLanguageSkipsSubtitlesInTitle(t *testing.T) {
+	info := core.MediaInfo{Streams: []core.StreamInfo{
+		{Index: 0, Type: "video"},
+		{Index: 1, Type: "audio", Language: "und", Title: "Spanish [English subtitles]"},
+		{Index: 2, Type: "audio", Language: "eng", Title: "English"},
+	}}
+	if got := AudioStreamForLanguage(info, "en"); got != 2 {
+		t.Errorf("english stream = %d, want 2", got)
+	}
+	if got := AudioStreamForLanguage(info, "es"); got != 1 {
+		t.Errorf("spanish stream = %d, want 1", got)
+	}
+}
+
 func TestMarkDefaultAudioLanguage(t *testing.T) {
 	info := dualAudioInfo()
 	marked := MarkDefaultAudioLanguage(info, "italian")

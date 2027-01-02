@@ -208,6 +208,12 @@ func (r *Runner) SweepRoutes(ctx context.Context, owner, portal, restricted View
 		if primary[client.Surface] != client.Name {
 			continue
 		}
+		if client.Surface == "console" {
+			for _, step := range r.sweepConsoleReads {
+				key := MatrixRouteKey{client.Surface, http.MethodGet, mount + cmp.Or(step.Name, step.Path)}
+				requests = append(requests, sweepRequest{key: key, client: client, step: step, variant: true})
+			}
+		}
 		explicit := map[MatrixRouteKey]bool{}
 		for _, entry := range inventory[client.Surface] {
 			explicit[MatrixRouteKey{client.Surface, entry.Method, entry.Pattern}] = true

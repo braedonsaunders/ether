@@ -10,6 +10,7 @@ const (
 	PurposeContinue       RowPurpose = "continue"
 	PurposeNextUp         RowPurpose = "nextUp"
 	PurposeLive           RowPurpose = "live"
+	PurposeEvents         RowPurpose = "events"         // upcoming live events, drawn as titles
 	PurposeRecentContexts RowPurpose = "recentContexts" // listen: "Jump back in"
 	PurposeLiked          RowPurpose = "liked"          // listen: Liked Songs
 )
@@ -33,6 +34,9 @@ type RowPresentation struct {
 	// ExplicitLibrary marks a per-library row whose page rule explicitly
 	// named its libraries rather than fanning out across all libraries.
 	ExplicitLibrary bool `json:"-"`
+	// Picked marks a row Ether chose for a "Picked by Ether" page row. RowID
+	// is then that page row, not a row whose source the owner chose.
+	Picked bool `json:"-"`
 	// Experience is the row library's experience (watch, listen, read,
 	// gallery, live); "" is watch.
 	Experience string `json:"experience,omitempty"`
@@ -74,6 +78,9 @@ type PageLibrary struct {
 	// Plugin is the providing plugin's display name ("" for catalogue).
 	Plugin   string `json:"plugin,omitempty"`
 	PluginID string `json:"-"`
+	// Local is set for a local folders library: its titles are the owner's
+	// own files, so its Recently Added is not trimmed to the viewer's taste.
+	Local bool `json:"-"`
 	// Caps are the Cap* values the library has.
 	Caps []string `json:"caps"`
 	// Card is the library's card shape.

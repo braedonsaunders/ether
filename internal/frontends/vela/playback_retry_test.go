@@ -2,11 +2,13 @@ package vela
 
 import (
 	"context"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 )
@@ -140,22 +142,37 @@ func TestVelaPlaybackStartStreamBusyIsNotReplayed(t *testing.T) {
 
 // A terminal playback refusal stays stored.
 func TestVelaPlaybackUnavailableWithoutRetryAfterIsReplayed(t *testing.T) {
-	movieKey := frontend.MovieKey(603)
-	movieGUID := ids.RatingKeyGUID(movieKey)
-	sess := &versionsSessionsFake{}
-	handler := mountVersionsVela(t, movieKey, &versionsEditionsFake{}, &versionsHandlesFake{item: movieKey}, sess)
+	for _, row := range []struct {
+		name    string
+		err     error
+		status  int
+		message string
+	}{
+		{"viewer", &core.ViewerStreamLimitError{Viewer: "Fixture Viewer", Limit: 1, InUse: 1}, http.StatusServiceUnavailable,
+			"Too many streams are playing right now. Stop one to watch this."},
+		{"bare", core.ErrStreamLimit, http.StatusServiceUnavailable, frontend.PlaybackUnavailableMessage("en")},
+		{"server", &core.ServerStreamLimitError{Limit: 1}, http.StatusServiceUnavailable, frontend.PlaybackUnavailableMessage("en")},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			movieKey := frontend.MovieKey(603)
+			movieGUID := ids.RatingKeyGUID(movieKey)
+			sess := &versionsSessionsFake{}
+			handler := mountVersionsVela(t, movieKey, &versionsEditionsFake{}, &versionsHandlesFake{item: movieKey}, sess)
 
-	planCalls := 0
-	sess.planFunc = func(context.Context, frontend.PlanRequest) (frontend.PlayPlan, error) {
-		planCalls++
-		return frontend.PlayPlan{}, frontend.ErrStreamLimit
-	}
-	body := `{"idempotencyKey":"play-limit","titleId":"` + movieGUID + `","client":{"device":{"id":"dev-1"}}}`
-	for attempt := 1; attempt <= 2; attempt++ {
-		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, velaReq("POST", "/vela/v0/playback", body))
-		if w.Code != 503 || w.Header().Get("Retry-After") != "" || planCalls != 1 {
-			t.Fatalf("attempt %d = %d Retry-After=%q planCalls=%d body=%s", attempt, w.Code, w.Header().Get("Retry-After"), planCalls, w.Body.String())
-		}
+			planCalls := 0
+			sess.planFunc = func(context.Context, frontend.PlanRequest) (frontend.PlayPlan, error) {
+				planCalls++
+				return frontend.PlayPlan{}, row.err
+			}
+			body := `{"idempotencyKey":"play-limit","titleId":"` + movieGUID + `","client":{"device":{"id":"dev-1"}}}`
+			for attempt := 1; attempt <= 2; attempt++ {
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, velaReq("POST", "/vela/v0/playback", body))
+				if w.Code != row.status || w.Header().Get("Retry-After") != "" || planCalls != 1 ||
+					!strings.Contains(w.Body.String(), row.message) || !strings.Contains(w.Body.String(), `"code":"playback_capacity"`) {
+					t.Fatalf("attempt %d = %d Retry-After=%q planCalls=%d body=%s", attempt, w.Code, w.Header().Get("Retry-After"), planCalls, w.Body.String())
+				}
+			}
+		})
 	}
 }

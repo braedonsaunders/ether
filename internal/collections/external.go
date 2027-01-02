@@ -769,7 +769,7 @@ func parseRateLimitReset(raw string, now time.Time, maxDelay time.Duration) (tim
 	if err != nil || unixSec <= 0 {
 		return 0, false
 	}
-	d := time.Unix(unixSec, 0).Sub(now)
+	d := retryafter.Epoch(unixSec).Sub(now)
 	if d <= 0 {
 		return 0, false
 	}

@@ -279,9 +279,9 @@ func TestLatestAddedHonorsEveryLibrarySource(t *testing.T) {
 		PageExclusions: func(context.Context, *core.User, core.MediaType) LibraryPageExclusions {
 			return LibraryPageExclusions{AvailabilityInSQL: true}
 		},
-		RecentAir: func(context.Context, core.MediaType, int, int) ([]core.Title, bool, error) {
-			t.Fatal("RecentAir must not serve scoped or disallowed libraries")
-			return nil, true, nil
+		LatestGroupedBrowse: func(context.Context, core.Filter, int) ([]core.Title, error) {
+			t.Fatal("grouped Latest must not serve scoped or disallowed libraries")
+			return nil, nil
 		},
 		AiredEpisodes: func(context.Context, core.RatingKey, int, int) (core.Page, error) {
 			t.Fatal("unscoped AiredEpisodes must not serve collection show libraries")

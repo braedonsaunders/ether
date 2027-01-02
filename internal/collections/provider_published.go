@@ -32,7 +32,7 @@ type providerOutput struct {
 	Keys        map[core.RatingKey]bool
 }
 
-func (s *Service) publishedProviderSet(ctx context.Context, sp core.CollectionSpec, index int, r *rule, include bool, rules []*rule) (map[core.RatingKey]bool, bool) {
+func (s *Service) publishedProviderSet(ctx context.Context, sp core.CollectionSpec, index int, r *rule, include bool, rules []*rule) (map[core.RatingKey]bool, error) {
 	scope := fmt.Sprintf("%s:%d", sp.ID, index)
 	concrete := *r
 	concrete.region = s.region(r.region)
@@ -48,13 +48,16 @@ func (s *Service) publishedProviderSet(ctx context.Context, sp core.CollectionSp
 		return saved, err
 	})
 	if err != nil {
-		return nil, false
+		return nil, err
 	}
 	have := saved.stamp.Revision != 0 && saved.output.Fingerprint == fingerprint
 	if s.api.configured() && (!have || s.now().Sub(saved.stamp.At) >= providerRefreshTTL) {
 		s.queueProviderRefresh(scope, fingerprint, sp, &concrete, include, rules)
 	}
-	return saved.output.Keys, have
+	if !have {
+		return nil, errIncompleteBuild
+	}
+	return saved.output.Keys, nil
 }
 
 func (s *Service) queueProviderRefresh(scope string, fingerprint [32]byte, sp core.CollectionSpec, r *rule, include bool, rules []*rule) {

@@ -424,13 +424,6 @@ export function hasOverride(page: RowPage, viewer: number | null, rowId: string)
 
 // ---------------------------------------------------------------- draft helpers
 
-/** Stable JSON for comparing a draft with the saved page. */
-export function pageFingerprint(page: RowPage): string {
-  return JSON.stringify(page, (_k, v: unknown) =>
-    v === null || v === undefined || (Array.isArray(v) && v.length === 0) ? undefined : v,
-  );
-}
-
 const DRAFT_PREFIX = "ether.recommendations.draft.v2:";
 
 function draftKey(key: PageKey, revision: number): string {

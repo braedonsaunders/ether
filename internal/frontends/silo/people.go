@@ -13,6 +13,16 @@ import (
 func peopleProblem(w http.ResponseWriter, status int) {
 	problemReply(w, status, map[string]any{"type": "urn:ether:problem:people-unavailable", "title": http.StatusText(status), "status": status, "detail": "The requested people operation is unavailable.", "instance": "/api/v2/catalog/people"})
 }
+
+// refusedPeople is refused in the problem form of the people routes.
+func refusedPeople(w http.ResponseWriter, err error) {
+	if errors.Is(err, frontend.ErrIdentityUnavailable) {
+		w.Header().Set("Retry-After", "2")
+		peopleProblem(w, http.StatusServiceUnavailable)
+		return
+	}
+	peopleProblem(w, http.StatusUnauthorized)
+}
 func (i *instance) personDTO(r *http.Request, credential string, person frontend.PersonDetail) map[string]any {
 	return i.personDTOGrant(r, credential, person, nil)
 }
@@ -62,7 +72,7 @@ func peopleError(w http.ResponseWriter, err error) {
 func (i *instance) people(w http.ResponseWriter, r *http.Request) {
 	viewer, credential, err := i.viewer(r)
 	if err != nil || viewer == nil {
-		peopleProblem(w, 401)
+		refusedPeople(w, err)
 		return
 	}
 	if r.Header.Get("X-Profile-Id") == "" {
@@ -142,7 +152,7 @@ func (i *instance) people(w http.ResponseWriter, r *http.Request) {
 func (i *instance) person(w http.ResponseWriter, r *http.Request) {
 	viewer, credential, err := i.viewer(r)
 	if err != nil || viewer == nil {
-		peopleProblem(w, 401)
+		refusedPeople(w, err)
 		return
 	}
 	if r.Header.Get("X-Profile-Id") == "" {
@@ -179,7 +189,7 @@ func (i *instance) person(w http.ResponseWriter, r *http.Request) {
 func (i *instance) searchCapabilities(w http.ResponseWriter, r *http.Request) {
 	viewer, _, err := i.viewer(r)
 	if err != nil || viewer == nil {
-		peopleProblem(w, 401)
+		refusedPeople(w, err)
 		return
 	}
 	if r.Header.Get("X-Profile-Id") == "" {

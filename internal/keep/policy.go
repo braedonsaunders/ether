@@ -99,3 +99,12 @@ func (p Policy) narrows(q Policy) bool {
 	return p.All && !q.All || slices.ContainsFunc(p.Seasons, func(n int) bool { return !q.chooses(n) }) ||
 		p.Specials && !q.Specials || p.Future && !q.All && (!q.Future || q.Since.After(p.Since))
 }
+
+// Episodes have air dates, so moving the cutoff within a UTC day changes nothing.
+func (p Policy) sinceDay() time.Time { return p.Since.UTC().Truncate(24 * time.Hour) }
+
+// adds reports whether p keeps something of a season that q did not: the whole of it,
+// or more of what is new. A season that q kept as a whole gets nothing by p.
+func (p Policy) adds(q Policy, season int) bool {
+	return !q.chooses(season) && (p.chooses(season) || season > 0 && p.Future && (!q.Future || p.sinceDay().Before(q.sinceDay())))
+}

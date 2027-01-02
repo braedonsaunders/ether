@@ -28,7 +28,7 @@ var nzbResults = []string{NZBRefused, NZBIncomplete, NZBWrongFile, NZBNotMedia, 
 // WrongFile of a torrent too, whose attempt has its content; that of an NZB
 // has none.
 func (a Attempt) nzb() bool {
-	return slices.Contains(nzbResults, a.Outcome) && (a.Outcome != WrongFile || a.Content == "")
+	return slices.Contains(nzbResults, a.Outcome) && (a.Outcome != WrongFile || a.Content == "") && (a.Outcome != NZBRefused || a.Final)
 }
 
 // NZBsTried counts the NZBs a job has tried in vain.

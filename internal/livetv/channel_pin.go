@@ -60,6 +60,9 @@ func (s *Service) AllowedSessionChannelCached(ctx context.Context, u *core.User,
 	s.mu.Unlock()
 	if session != nil && u != nil && session.info.UserID == u.ID {
 		ctx = context.WithValue(ctx, channelPINKey{}, session.channelPIN)
+		if session.info.Channel.ID == id && session.ctx != nil && !session.isClosed() {
+			ctx = context.WithValue(ctx, playingChannelKey{}, id)
+		}
 	}
 	return s.AllowedChannelCached(ctx, u, id, cached)
 }

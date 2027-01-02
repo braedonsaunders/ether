@@ -2,6 +2,8 @@ package mediabrowser
 
 import (
 	"net/http"
+	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
@@ -71,7 +73,17 @@ func (i *instance) applyOpenedDetail(r *http.Request, viewer *frontend.Viewer, i
 	if !ok || r == nil || viewer == nil {
 		return
 	}
-	facts := source.DetailFacts(r.Context(), viewer, title)
+	dev := device(r)
+	ctx := frontend.WithReaderLanguage(r.Context(), dev.Language)
+	if showsJellyfinWebPages(dev.Client) || strings.EqualFold(dev.Client, "Jellyfin for Android") ||
+		strings.EqualFold(dev.Client, "Jellyfin-Web") || strings.EqualFold(dev.Client, "Emby Web") ||
+		isJellyfinRoku(dev) || frontend.JellyfinAndroidTVClient(dev.Client) {
+		ctx = frontend.WithClientFinishTime(ctx)
+	}
+	if ticks, _ := item["RunTimeTicks"].(int64); ticks > 0 {
+		title.Runtime = time.Duration(ticks) * 100 * time.Nanosecond
+	}
+	facts := source.DetailFacts(ctx, viewer, title)
 	applyDetailHeader(item, facts.Header)
 	applyRatingFacts(item, facts)
 }

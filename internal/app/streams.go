@@ -326,8 +326,26 @@ func (a *App) onPlaybackMarkerEvent(ev playback.Event) {
 	if ev.Session.Info.Estimated || ev.Session.Info.Duration <= 0 {
 		return
 	}
-	a.markers.Warm(ev.Session.Key, ev.Session.Info)
+	done := a.markers.Warm(ev.Session.Key, ev.Session.Info)
 	a.recordPlaybackCredits(ev.Session)
+	sessionID, userID, item := ev.Session.ID, ev.Session.UserID, ev.Session.Key
+	if done == nil || sessionID == "" || userID == 0 {
+		return
+	}
+	a.background.Start(func(ctx context.Context) {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return
+		}
+		if a.sessionEvents == nil {
+			return
+		}
+		event := frontend.Event{Type: "SessionMarkersWarmed", ViewerID: userID, Item: item, SessionID: sessionID}
+		if err := a.sessionEvents.Publish(ctx, event); err != nil && a.log != nil {
+			a.log.DebugContext(ctx, "marker warm notification failed", "err", err)
+		}
+	})
 }
 
 func (a *App) onPlaybackSubtitleEvent(ev playback.Event) {
@@ -368,19 +386,24 @@ func (a *App) onPlaybackSubtitleEvent(ev playback.Event) {
 	if len(pending) == 0 {
 		return
 	}
-	var title *core.Title
-	if a.catalog != nil && live.Key != 0 {
-		title, _ = a.catalog.CachedTitle(context.Background(), live.Key)
-	}
-	if title == nil && live.Key != 0 {
-		title = &core.Title{Key: live.Key}
-	}
 	sctx := a.playback.SessionContext(live.ID)
 	if sctx == nil {
 		sctx = context.Background()
 	}
+	// Whoever starts the film doesn't wait until its title has been read.
+	title := func(ctx context.Context) *core.Title {
+		if live.Key == 0 {
+			return nil
+		}
+		if a.catalog != nil {
+			if t, _ := a.catalog.CachedTitle(ctx, live.Key); t != nil {
+				return t
+			}
+		}
+		return &core.Title{Key: live.Key}
+	}
 	for _, extURL := range pending {
-		a.subtitles.StartCorrection(sctx, title, extURL, a.liveReleaseAccess(live))
+		a.subtitles.StartCorrectionOf(sctx, title, extURL, a.liveReleaseAccess(live))
 	}
 }
 

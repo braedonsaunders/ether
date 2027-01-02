@@ -244,7 +244,7 @@ func (v appFlowViewers) ApplyViewerPolicy(ctx context.Context, viewerID string, 
 		}
 		updated := *u
 		updated.StreamLimit = *patch.StreamLimit
-		if err := v.app.users.UpdateUser(ctx, updated); err != nil {
+		if err := v.app.users.UpdateUserLimits(ctx, updated); err != nil {
 			return err
 		}
 	}

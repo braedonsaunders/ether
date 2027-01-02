@@ -13,9 +13,13 @@ The chart uses external PostgreSQL, one StatefulSet for each enabled role pool,
 and a separate persistent config volume for each pod ordinal. The default pool
 is one full node. For availability, use at least two public full/server nodes,
 replicated PostgreSQL managed independently, and enough source/transcode/delivery
-capacity for the intended failure. Kubernetes and a singleton PostgreSQL pod do
+capacity for the intended failure. With two or more of them, also
+[keep each viewer on one pod](#keep-each-viewer-on-one-pod). Kubernetes and a singleton PostgreSQL pod do
 not make the database highly available. Redis and a shared media filesystem are
 not required. Media bytes never pass through PostgreSQL.
+
+For a server already running on SQLite, [move it into the chart](#move-an-existing-server-into-the-chart)
+before creating the cluster key.
 
 ## Prepare the namespace and trusted inputs
 
@@ -59,6 +63,31 @@ Secret values must never appear in Helm values, ConfigMaps, shell arguments,
 CI artifacts, application logs or screenshots. `kubectl create secret` above
 reads files; its normal output contains the resource name only. Do not add
 `-o yaml` or shell tracing to credential setup commands.
+
+## Move an existing server into the chart
+
+1. Make a backup. The console's **Create cluster** makes a portable backup
+   automatically. The command below doesn't. Stop and disable the old server
+   so it can't restart with the same Plex identity.
+2. Copy the entire data folder to a new private directory, including
+   `config.json`, `.credentials-key`, `ether.db` and any SQLite side files.
+   Include `certs/plexdirect.crt`, `certs/plexdirect.key` and `certs/cert-state.json`
+   so Ether can share the managed certificate and renewal state.
+3. Point the URL file above at an empty PostgreSQL database. Create the
+   namespace and the database and authority Secrets as above. Run init on
+   the copy with Ether stopped. Use the copied key's **32 raw bytes** in
+   place of a new `ether-cluster` Secret key.
+
+   ```sh
+   ETHER_DATABASE_URL="$(cat /secure/database-url)" ether cluster init --data-dir /secure/ether-copy
+   kubectl -n ether create secret generic ether-cluster --from-file=cluster-key=/secure/ether-copy/.credentials-key
+   ```
+
+4. Set `bootstrap: false` for every pool, including `pools.full`. Install
+   with fresh per-pod volumes. Leave the old server stopped. Kept artwork
+   and stored release files stay in the old data folder.
+5. Check the public port, frontend ports and local cache size on each
+   server. Match the exposed ports to the listeners before sending traffic.
 
 ## Install and scale
 
@@ -455,6 +484,50 @@ WebSockets, long streams, auth/policy and proxy buffering against that controlle
 Console routing remains separate from this public Plex listener; this chart does
 not publish a console service.
 
+### Keep each viewer on one pod
+
+With two or more full or server pods, let requests from one viewer keep reaching
+the same pod where you can. A playback runs on the pod that opened it. Another pod
+that is asked for it passes the request on over the private connection between the
+pods, which the chart always sets up. That costs an extra step for every request,
+and disc menus, trailers and previews are not passed on: they need the pod that
+opened them.
+
+Full nodes set up without the chart and without `ETHER_DEPLOYMENT_FILE` have that
+connection only while one of them has a working graphics card, a node with a single
+role is running, or Live TV is set to one node. Set `ETHER_PRIVATE_PORT` to a fixed
+port on every node, so that the pods can reach each other there. Without the connection, a request that reaches another node fails, and Vela says **Playback couldn't be
+started**.
+
+With Traefik, set a sticky cookie on the API Service that the Ingress points to,
+not on the Ingress. The chart passes the annotations through:
+
+```yaml
+service:
+  annotations:
+    traefik.ingress.kubernetes.io/service.sticky.cookie: "true"
+    traefik.ingress.kubernetes.io/service.sticky.cookie.name: ether-node
+```
+
+With another controller, use its own cookie affinity for the same backend.
+
+- `sessionAffinity: ClientIP` on the Service alone doesn't help behind Traefik,
+  because Traefik sends requests to the pods directly. Adding
+  `traefik.ingress.kubernetes.io/service.nativelb: "true"` makes it work, but the
+  Service then sees only Traefik's address, so one pod can end up with every viewer.
+- A client that doesn't keep cookies still changes pods. Vela in a browser keeps
+  them. The native Vela, Plex, Jellyfin and Emby apps have not been tested with two
+  full pods behind Traefik.
+- When the pod of a running play goes away, Vela in a browser stopped and went on
+  by itself on another pod after about 15 seconds. A play through the Jellyfin API
+  ended with errors after about 30 seconds and had to be started again.
+
+This was tested on k3s v1.37.4 with Traefik v3.8.2, two full pods and one
+transcode pod.
+
+Vela plays that Ether converts in several qualities at once stay on the full pod;
+transcode pods don't take them over. Size the full pods for that.
+
 Kubernetes bridge networking does not supply LAN GDM UDP discovery or UPnP router
 mapping. Configure reachable advertised connections and explicit router/firewall
 mapping for remote clients, and verify from a real external network. A hostname
@@ -840,8 +913,10 @@ delivery and controller loss by force-delete and pause at startup and steady
 state; Jellyfin transcode and controller loss; an Emby baseline) and the five
 mode gates (copied-AAC ramp loss at segments 1, 2 and 3, AC3-to-AAC steady
 recovery, bounded-copy steady recovery), each with zero client stalls, all eight
-media checks, successful controls and cleanup inside 15 s. The table, runtimes
-and fixture limits are in
+media checks, successful controls and cleanup inside 15 s. This was measured with
+separate role pods and two transcode nodes, by killing and pausing pods. With full
+pods, losing the pod that plays ends the stream. The table, runtimes and fixture
+limits are in
 [the acceptance guide](kubernetes-acceptance.md#v035-matrix-2026-11-07).
 Native GPU encoder loss with CPU recovery and physical host power loss are not
 measured. Local NVENC restart-clock and software splice proofs remain scoped to

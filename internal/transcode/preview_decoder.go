@@ -14,6 +14,12 @@ type previewDecoder struct {
 	input    []string
 	download string
 	scale    string // VAAPI scaler for an indexed UHD Main 10 frame
+	strict   bool   // a damaged picture fails instead of being patched up
+}
+
+// software is the same decode without the device.
+func (d previewDecoder) software() previewDecoder {
+	return previewDecoder{strict: d.strict}
 }
 
 func (d previewDecoder) filter(picture string) string {

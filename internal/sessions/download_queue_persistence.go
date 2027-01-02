@@ -82,9 +82,6 @@ func (p DownloadQueuePersistence) snapshot() ([]byte, error) {
 	st.Mu.Lock()
 	snap := savedDownloads{NextQueue: st.NextQueue, NextItem: st.NextItem, NextRun: st.NextRun}
 	for _, q := range st.Queues {
-		if len(q.Items) == 0 {
-			continue
-		}
 		sq := savedDownloadQueue{ID: q.ID, UserID: q.UserID, ClientID: q.ClientID}
 		for _, it := range q.Items {
 			sq.Items = append(sq.Items, savedDownload{ID: it.ID, Key: it.Key, Title: it.Title, Caps: it.Caps, Status: it.Status, Error: it.Error, Path: it.Path, Video: it.VideoCodec, Audio: it.AudioCodec, Size: it.Size, Ready: it.ReadyAt, Duration: it.Duration, Bandwidth: it.Bandwidth, Burn: it.Burn, Booking: it.Booking})
@@ -158,11 +155,10 @@ func (p DownloadQueuePersistence) Load(ctx context.Context) {
 	for i := range users {
 		byID[users[i].ID] = &users[i]
 	}
-	st := p.Queue
-	st.NextQueue, st.NextItem, st.NextRun = snap.NextQueue, snap.NextItem, snap.NextRun
+	var restored []*DownloadQueue
 	for _, sq := range snap.Queues {
 		u := byID[sq.UserID]
-		if u == nil || len(sq.Items) == 0 {
+		if u == nil {
 			continue
 		}
 		q := &DownloadQueue{ID: sq.ID, UserID: sq.UserID, ClientID: sq.ClientID}
@@ -188,9 +184,19 @@ func (p DownloadQueuePersistence) Load(ctx context.Context) {
 			}
 			q.Items = append(q.Items, it)
 		}
+		restored = append(restored, q)
+	}
+	st := p.Queue
+	st.Mu.Lock()
+	st.NextQueue, st.NextItem, st.NextRun = snap.NextQueue, snap.NextItem, snap.NextRun
+	for _, q := range restored {
 		st.Queues[q.ID] = q
 		st.ByClient[downloadClientKey(q.UserID, q.ClientID)] = q.ID
+		if len(q.Items) == 0 {
+			st.empty.Add(q.ID, q)
+		}
 	}
+	st.Mu.Unlock()
 }
 func (p DownloadQueuePersistence) rememberStored(data []byte) {
 	p.Queue.storeMu.Lock()

@@ -332,7 +332,7 @@ func (s *Service) ExportCSV(ctx context.Context, viewer int64, format, kind stri
 	entries := []entry{}
 	var e error
 	if kind == "watchlist" {
-		keys, err := watchlist.ExportKeys(ctx, s.db, viewer)
+		keys, err := watchlist.ExportKeys(ctx, s.db, s.state, viewer)
 		if err != nil {
 			return err
 		}

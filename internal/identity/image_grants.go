@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/authhdr"
 	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/rankedstyle"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -536,7 +538,7 @@ func artworkRowsRequest(r *http.Request, img frontend.Image) *http.Request {
 	return r.WithContext(frontend.WithArtworkRows(r.Context()))
 }
 
-func imageETag(img frontend.Image, width, height int, format string, blur bool) string {
+func imageETag(img frontend.Image, transform frontend.ArtworkTransform) string {
 	identity := img.Tag
 	if identity == "" {
 		identity = img.Path
@@ -545,10 +547,14 @@ func imageETag(img frontend.Image, width, height int, format string, blur bool) 
 		return ""
 	}
 	blurText := "0"
-	if blur {
+	if transform.Blur {
 		blurText = "1"
 	}
-	sum := sha256.Sum256([]byte(identity + "\x00" + strconv.Itoa(width) + "\x00" + strconv.Itoa(height) + "\x00" + format + "\x00" + blurText))
+	// A validator from the previous, rounded-up fit must not return a 304.
+	if transform.Fit && (transform.Width > 0 || transform.Height > 0) {
+		identity = "fit-v2\x00" + identity
+	}
+	sum := sha256.Sum256([]byte(identity + "\x00" + strconv.Itoa(transform.Width) + "\x00" + strconv.Itoa(transform.Height) + "\x00" + transform.Format + strconv.Itoa(transform.Quality) + "\x00" + blurText))
 	return `"` + hex.EncodeToString(sum[:16]) + `"`
 }
 
@@ -557,64 +563,34 @@ func (s *ImageGrantService) writeGrantedImage(w http.ResponseWriter, r *http.Req
 }
 
 func (s *ImageGrantService) writeAuthorizedImage(w http.ResponseWriter, r *http.Request, viewer *core.Viewer, device core.Device, item core.RatingKey, channel string, img frontend.Image, recheck func() bool) {
-	width := grantedImageWidth(r, s.surface)
 	mediaBrowser := s.surface == "jellyfin" || s.surface == "emby"
-	quality := 0
-	if mediaBrowser {
-		quality, _ = strconv.Atoi(r.URL.Query().Get("quality"))
-		if quality < 0 || quality > 100 {
-			quality = 0
-		}
+	transform, ok := grantedImageTransform(r.URL.Query(), s.surface)
+	if !ok {
+		http.Error(w, "invalid image options", http.StatusBadRequest)
+		return
 	}
-	height, _ := strconv.Atoi(r.URL.Query().Get("h"))
-	if mediaBrowser && height == 0 {
-		for _, name := range []string{"fillHeight", "maxHeight"} {
-			if n, _ := strconv.Atoi(r.URL.Query().Get(name)); n > 0 {
-				height = min(n, 4000)
-				break
-			}
-		}
-	}
-	if mediaBrowser && width == 0 && height == 0 {
+	if mediaBrowser && transform.Width == 0 && transform.Height == 0 {
 		switch img.Kind {
 		case frontend.ImageBackdrop:
-			width = 1920
+			transform.Width = 1920
 		case frontend.ImageThumb, frontend.ImageLogo:
 			// Preserve the source for logos and secondary thumbnails.
 		default:
-			width = 500
+			transform.Width = 500
 		}
 	}
-	format := r.URL.Query().Get("format")
-	if mediaBrowser {
-		// The shared renderer encodes JPEG and PNG. Other Jellyfin formats
-		// (Webp, Gif, Bmp, Svg), and unknown values, use the source format.
-		switch strings.ToLower(format) {
-		case "jpg", "jpeg":
-			format = "jpeg"
-		case "png":
-			format = "png"
-		default:
-			format = ""
-		}
-	}
-	if s.surface == "silo" && channel != "" && format == "" {
+	if s.surface == "silo" && channel != "" && transform.Format == "" {
 		// Channel artwork is often a generated SVG tile, which the Silo apps
 		// cannot draw: every live card was blank. Rasterize it for Silo.
-		format = "png"
+		transform.Format = "png"
 	}
-	blur := r.URL.Query().Get("blur") == "1"
 	if s.artwork != nil {
-		if height < 0 || height > 4000 {
+		if transform.Height < 0 || transform.Height > 4000 {
 			http.Error(w, "invalid image height", http.StatusBadRequest)
 			return
 		}
-		if format != "" && format != "jpeg" && format != "png" {
+		if transform.Format != "" && transform.Format != "jpeg" && transform.Format != "png" {
 			http.Error(w, "invalid image format", http.StatusBadRequest)
-			return
-		}
-		if blurQuery := r.URL.Query().Get("blur"); blurQuery != "" && blurQuery != "0" && blurQuery != "1" {
-			http.Error(w, "invalid image blur", http.StatusBadRequest)
 			return
 		}
 	}
@@ -623,12 +599,12 @@ func (s *ImageGrantService) writeAuthorizedImage(w http.ResponseWriter, r *http.
 	// after a provider refresh. Collage grants must revalidate because their
 	// selection can become unauthorized when the viewer's policy changes.
 	ranked := frontend.IsRankedArtworkPath(img.Path)
-	immutable := !ranked && recheck == nil && !kitimages.NoStore(r.Context()) && ((s.artwork == nil && !strings.HasPrefix(img.Path, frontend.LibraryLiveThumbPrefix) &&
+	immutable := !ranked && recheck == nil && !kitimages.NoStoreByReference(r.Context()) && ((s.artwork == nil && !strings.HasPrefix(img.Path, frontend.LibraryLiveThumbPrefix) &&
 		!strings.HasPrefix(img.Path, frontend.PluginImagePrefix) && !strings.HasPrefix(img.Path, frontend.PersonalPosterPrefix) && !strings.HasPrefix(img.Path, frontend.LibraryCollagePrefix)) ||
 		strings.HasPrefix(img.Path, frontend.ImmutableArtworkPrefix))
 	var etag string
 	if immutable {
-		etag = imageETag(img, width, height, format+strconv.Itoa(quality), blur)
+		etag = imageETag(img, transform)
 		if etag != "" {
 			w.Header().Set("Cache-Control", kitimages.Immutable)
 			if kitimages.NotModified(w, r, etag) {
@@ -642,13 +618,6 @@ func (s *ImageGrantService) writeAuthorizedImage(w http.ResponseWriter, r *http.
 	var data []byte
 	var contentType string
 	var err error
-	q := r.URL.Query()
-	explicitSize := q.Get("w") != "" || q.Get("h") != "" ||
-		(s.surface == "silo" && (q.Get("maxWidth") != "" || q.Get("fillWidth") != ""))
-	transform := frontend.ArtworkTransform{
-		Width: width, Height: height, Format: format, Blur: blur, Quality: quality,
-		Fit: mediaBrowser || s.surface == "vela" || explicitSize,
-	}
 	if img.Kind == frontend.ImageResume && s.requestOptions.ClientResume != nil {
 		data, err = s.requestOptions.ClientResume.ReadResumeArtwork(ctx, viewer, item, img)
 		contentType = "image/jpeg"
@@ -659,9 +628,9 @@ func (s *ImageGrantService) writeAuthorizedImage(w http.ResponseWriter, r *http.
 			served.ObserveArtwork(ctx, req, img)
 		}
 	} else {
-		data, contentType, err = s.images.Get(ctx, img.Path, width)
+		data, contentType, err = s.images.Get(ctx, img.Path, transform.Width)
 		cache, _ := s.images.(kitimages.VariantCache)
-		if err == nil && transform.Fit && (cache != nil || s.surface == "vela") && !strings.HasPrefix(contentType, "image/svg") {
+		if err == nil && transform.Fit && (cache != nil || mediaBrowser || s.surface == "vela") && !strings.HasPrefix(contentType, "image/svg") {
 			data, contentType, err = kitimages.RasterVariant(ctx, cache, data, contentType, transform)
 		}
 	}
@@ -723,7 +692,7 @@ func (s *ImageGrantService) writeAuthorizedImage(w http.ResponseWriter, r *http.
 	h := w.Header()
 	h.Set("Content-Type", contentType)
 	kitimages.SetSandboxHeaders(h)
-	if kitimages.NoStore(ctx) {
+	if kitimages.NoStoreByReference(ctx) {
 		h.Set("Cache-Control", "private, no-store")
 	} else {
 		cacheControl := kitimages.Revalidate
@@ -754,27 +723,69 @@ var _ frontend.ImageGrants = (*ImageGrantService)(nil)
 var _ frontend.PublicImageServer = (*ImageGrantService)(nil)
 var _ frontend.ChannelLogoIssuer = (*ImageGrantService)(nil)
 
-func grantedImageWidth(r *http.Request, surface frontend.Protocol) int {
-	width, _ := strconv.Atoi(r.URL.Query().Get("w"))
-	// MediaBrowser and Silo name their width constraints maxWidth/fillWidth.
-	if (surface == "silo" || surface == "jellyfin" || surface == "emby") && width == 0 {
-		for _, name := range []string{"maxWidth", "fillWidth"} {
-			if n, err := strconv.Atoi(r.URL.Query().Get(name)); err == nil && n > 0 {
-				width = min(n, 4000)
-				if surface == "silo" {
-					width = min(width, 3840)
+func grantedImageTransform(q url.Values, surface frontend.Protocol) (frontend.ArtworkTransform, bool) {
+	valid := true
+	get := q.Get
+	mediaBrowser := surface == "jellyfin" || surface == "emby"
+	if mediaBrowser {
+		// Use the same lookup as the router, without rewriting the grant URL.
+		get = func(name string) string {
+			value, _, ok := route.SingleQuery(q, name)
+			valid = valid && ok
+			return value
+		}
+	}
+	rawWidth, rawHeight := get("w"), get("h")
+	width, _ := strconv.Atoi(rawWidth)
+	height, _ := strconv.Atoi(rawHeight)
+	if width < 0 || width > 4000 {
+		width = 500
+	}
+	blur := get("blur")
+	tr := frontend.ArtworkTransform{
+		Width: width, Height: height, Format: get("format"), Blur: blur == "1",
+		Fit: mediaBrowser || surface == "vela" || rawWidth != "" || rawHeight != "",
+	}
+	if mediaBrowser {
+		// Every supplied dimension constrains the output, including w and h.
+		limit := func(size int, names ...string) int {
+			for _, name := range names {
+				if n, err := strconv.Atoi(get(name)); err == nil && n > 0 && (size == 0 || n < size) {
+					size = min(n, 4000)
 				}
+			}
+			return size
+		}
+		tr.Width = limit(width, "width", "maxWidth", "fillWidth")
+		tr.Height = limit(height, "height", "maxHeight", "fillHeight")
+		tr.Quality, _ = strconv.Atoi(get("quality"))
+		if tr.Quality < 0 || tr.Quality > 100 {
+			tr.Quality = 0
+		}
+		// Unsupported Jellyfin formats use the source format.
+		switch strings.ToLower(tr.Format) {
+		case "jpg", "jpeg":
+			tr.Format = "jpeg"
+		case "png":
+			tr.Format = "png"
+		default:
+			tr.Format = ""
+		}
+	} else if surface == "silo" && width == 0 {
+		for _, name := range []string{"maxWidth", "fillWidth"} {
+			if q.Get(name) != "" {
+				tr.Fit = true
+			}
+			if n, err := strconv.Atoi(q.Get(name)); err == nil && n > 0 {
+				tr.Width = min(n, 3840)
 				break
 			}
 		}
 	}
-	if width < 0 || width > 4000 {
-		width = 500
+	if tr.Width == 0 && rawHeight == "" && !mediaBrowser && surface != "vela" {
+		tr.Width = 500
 	}
-	if width == 0 && r.URL.Query().Get("h") == "" && surface != "jellyfin" && surface != "emby" && surface != "vela" {
-		width = 500
-	}
-	return width
+	return tr, valid && (blur == "" || blur == "0" || blur == "1")
 }
 
 // Programme descriptors seal the channel and the exact airing identity in

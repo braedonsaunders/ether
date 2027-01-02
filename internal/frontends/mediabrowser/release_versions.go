@@ -47,7 +47,7 @@ const (
 // The resolver returns nil (nothing to wait for) when results are cached,
 // a search is cooling off, or both refill slots are busy. The caller can
 // reread the menu from cache if no wait was needed or the refill finished.
-func (i *instance) refillDetailSearch(r *http.Request, viewer *frontend.Viewer, clientID string, title frontend.Title) bool {
+func (i *instance) refillDetailSearch(r *http.Request, viewer *frontend.Viewer, clientID string, title frontend.Title, versions []frontend.Version) bool {
 	if i.host.Editions == nil || r == nil || title.Key.IsPluginKey() || title.Key.IsLocalPersonalKey() || (title.Type != "movie" && title.Type != "episode") {
 		return false
 	}
@@ -62,6 +62,13 @@ func (i *instance) refillDetailSearch(r *http.Request, viewer *frontend.Viewer, 
 	}
 	t := title
 	done := i.host.Editions.RefillSearchCache(&t)
+	// The stored set can fill the entire menu before the search cache is
+	// warm. Let the refill continue behind a page that needs no new slots.
+	if len(versions) > 0 && !slices.ContainsFunc(versions, func(version frontend.Version) bool {
+		return version.ReleaseID == "" || strings.HasPrefix(version.ReleaseID, frontend.VersionSelectorPrefix)
+	}) {
+		return false
+	}
 	if done == nil {
 		return true
 	}
@@ -177,6 +184,28 @@ func versionPickerCodec(v frontend.ReleaseVariant, label string) string {
 	return label
 }
 
+// Both GETs describe the same catalogue menu. Rank it once per response
+// under the broker's limits and issue handles for precisely those rows.
+// Plugin and personal items have their own source authorization.
+func (i *instance) menuPreview(r *http.Request, key frontend.RatingKey) frontend.VersionMenuPreview {
+	if !frontend.QuietIdentity(r.Context()) || (key.Kind() != frontend.KindMovie && key.Kind() != frontend.KindEpisode) {
+		return nil
+	}
+	preview, _ := i.host.VersionHandles.(frontend.VersionMenuPreview)
+	return preview
+}
+
+func (i *instance) detailItemRequest(r *http.Request, v *frontend.Viewer, key frontend.RatingKey) frontend.ItemRequest {
+	req := frontend.ItemRequest{Viewer: v, Device: device(r), Key: key}
+	if preview := i.menuPreview(r, key); preview != nil {
+		if scope, ok := i.listScope(r, v); ok {
+			caps := preview.VersionMenuCaps(scope)
+			req.VersionCaps = &caps
+		}
+	}
+	return req
+}
+
 // releaseVariants reads the ranked releases for one title, including a
 // standalone Auto whose probe facts can still describe the default source.
 func (i *instance) releaseVariants(r *http.Request, scope frontend.VersionScope, title frontend.Title) []frontend.ReleaseVariant {
@@ -185,7 +214,10 @@ func (i *instance) releaseVariants(r *http.Request, scope frontend.VersionScope,
 	}
 	t := title
 	ctx := i.identityContext(r)
-	if t.Key.IsPluginKey() || t.Key.IsLocalPersonalKey() {
+	if preview := i.menuPreview(r, t.Key); preview != nil && !scope.Playback {
+		scope.Caps = preview.VersionMenuCaps(scope)
+		ctx = frontend.WithColdDetail(frontend.WithLocalResponse(ctx), t.Key)
+	} else if t.Key.IsPluginKey() || t.Key.IsLocalPersonalKey() {
 		ctx = frontend.WithLocalResponse(ctx)
 	}
 	variants, err := i.host.Editions.Variants(ctx, frontend.ResolveRequest{Title: &t, Client: scope.Caps, User: scope.Viewer}, frontend.MaxVariants)
@@ -445,9 +477,19 @@ func compactMediaBrowserVersion(v frontend.ReleaseVariant) bool {
 }
 
 func compactMediaBrowserName(v frontend.ReleaseVariant, language string, used map[string]bool) string {
+	if v.Label != "" && unfoundVersion(v) {
+		return quality.VariantLabel(v)
+	}
 	edition := v.MenuEdition
 	v.MenuEdition = ""
 	return editionSourceName(quality.CompactVersionMenuLabel(v, language, "", false, used), edition)
+}
+
+// unfoundVersion reports a row without a copy that doesn't stand for a resolution. What
+// it knows is only the most the profile allows, and the short name would promise that.
+func unfoundVersion(v frontend.ReleaseVariant) bool {
+	return (v.Release.ID == "" || strings.HasPrefix(v.Release.ID, frontend.VersionSelectorPrefix)) &&
+		strings.HasPrefix(v.ID, frontend.VersionSelectorPrefix) && !frontend.NamesResolutionRow(v.ID)
 }
 
 // menuReleases lists the distinct non-Auto releases a version list issues
@@ -470,6 +512,13 @@ func menuReleases(variants []frontend.ReleaseVariant) []string {
 func (i *instance) issueMenuHandles(r *http.Request, scope frontend.VersionScope, key frontend.RatingKey, batch frontend.VersionHandleBatch, releases []string) (map[string]string, error) {
 	ctx := i.identityContext(r)
 	if frontend.QuietIdentity(ctx) {
+		if preview := i.menuPreview(r, key); preview != nil && !scope.Playback {
+			handles, err := preview.IssueProjectedVersions(ctx, scope, key, releases)
+			if err != nil {
+				return map[string]string{}, nil
+			}
+			return handles, nil
+		}
 		// The published menu can lose a selector during a refresh. Keep
 		// eligible siblings from the same policy check instead of falling
 		// back to a new playback preview for each selector.
@@ -745,7 +794,7 @@ func (i *instance) detailSources(r *http.Request, v *frontend.Viewer, token stri
 			}
 			return versionFirstSources(selected, i.unselectedVersionSources(r, scope, key, d.Title, variants, releaseID))
 		}
-		i.refillDetailSearch(r, v, scope.Device.ID, d.Title)
+		i.refillDetailSearch(r, v, scope.Device.ID, d.Title, nil)
 		defaultSource = i.defaultMediaSource(r, v, token, key)
 		variants := i.releaseVariants(r, scope, d.Title)
 		i.warmRankedSourceTracks(r, scope, d, variants, "")
@@ -755,14 +804,13 @@ func (i *instance) detailSources(r *http.Request, v *frontend.Viewer, token stri
 	}
 	if releaseID == "" && scopeOK && v != nil && scope.Device.ID != "" &&
 		len(d.Versions) > 0 && strings.HasPrefix(d.Versions[0].ID, frontend.VersionSelectorPrefix) &&
-		i.refillDetailSearch(r, v, scope.Device.ID, d.Title) &&
-		slices.ContainsFunc(d.Versions, func(version frontend.Version) bool {
-			return version.ReleaseID == "" || strings.HasPrefix(version.ReleaseID, frontend.VersionSelectorPrefix)
-		}) {
+		i.refillDetailSearch(r, v, scope.Device.ID, d.Title, d.Versions) {
 		// Read the same cache-only detail projection again so release facts
 		// can fill the slots while unfilled slots keep their selectors.
 		ctx := frontend.WithColdDetail(i.identityContext(r), key)
-		refreshed, err := i.host.Experience.Item(ctx, frontend.ItemRequest{Viewer: v, Device: scope.Device, Key: key, VersionsOnly: true})
+		req := i.detailItemRequest(r, v, key)
+		req.VersionsOnly = true
+		refreshed, err := i.host.Experience.Item(ctx, req)
 		if err == nil {
 			if len(refreshed.Versions) >= len(d.Versions) {
 				d.Versions = refreshed.Versions
@@ -790,13 +838,19 @@ func (i *instance) detailSources(r *http.Request, v *frontend.Viewer, token stri
 	var projectedHandles map[string]string
 	if projected, ok := i.host.VersionHandles.(frontend.ProjectedVersionHandles); ok &&
 		fullMenu && scopeOK && len(d.Versions) > 0 &&
-		strings.HasPrefix(d.Versions[0].ID, frontend.VersionSelectorPrefix) && !frontend.QuietIdentity(i.identityContext(r)) {
+		strings.HasPrefix(d.Versions[0].ID, frontend.VersionSelectorPrefix) &&
+		(!frontend.QuietIdentity(r.Context()) || i.menuPreview(r, key) != nil) {
 		selectors := make([]string, 0, len(d.Versions)-1)
 		for _, version := range d.Versions[1:] {
 			selectors = append(selectors, detailVersionSelector(version))
 		}
 		if len(selectors) > 0 {
-			projectedHandles, _ = projected.IssueProjectedVersions(i.identityContext(r), scope, key, selectors)
+			var err error
+			projectedHandles, err = projected.IssueProjectedVersions(i.identityContext(r), scope, key, selectors)
+			if err != nil && frontend.QuietIdentity(r.Context()) {
+				// The broker denied this preview. Never retry it as another menu.
+				return []any{i.defaultMediaSource(r, v, token, key)}
+			}
 		}
 	}
 	var admittedHandles map[string]string
@@ -913,7 +967,7 @@ func (i *instance) detailSources(r *http.Request, v *frontend.Viewer, token stri
 		}
 		source["Name"] = quality.DistinctVersionLabel(name, usedLabels)
 		i.versionSourceFacts(source, version)
-		plan := frontend.PlanRequest{Viewer: v, Device: scope.Device, Protocol: i.protocol, Item: key, Version: handle, Caps: scope.Caps, Intent: frontend.PlayIntent{Estimate: true, ExactVersion: true, AllowVersionFallback: true, KeepVersion: true, Options: frontend.DecideOptions{DirectPlay: true}}}
+		plan := frontend.PlanRequest{Viewer: v, Device: scope.Device, Protocol: i.protocol, Item: key, Version: handle, Caps: scope.Caps, Intent: frontend.PlayIntent{Estimate: true, ExactVersion: true, AllowVersionFallback: true, KeepVersion: key.IsPluginKey() || key.IsLocalPersonalKey(), Options: frontend.DecideOptions{DirectPlay: true}}}
 		if path := i.lazySourceURL(r, token, plan); path != "" {
 			source["Path"] = path
 		}

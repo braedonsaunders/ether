@@ -140,20 +140,18 @@ func (i *instance) openCollectionLayout(w http.ResponseWriter, r *http.Request) 
 			continue
 		}
 		var wideArt map[frontend.RatingKey][]object
-		if row.Present.Layout == frontend.RowStyleWide && !row.Present.CleanBackdrop && !row.Present.Numbered && i.host.ImageGrants != nil {
+		if row.Present.Layout == frontend.RowStyleWide && !row.Present.CleanBackdrop && i.host.ImageGrants != nil {
 			if art, err := i.titleArtworkBatch(withWideCardArtwork(r, true), viewer, token, row.Items); err == nil {
 				wideArt = art
 			}
 		}
 		items := make([]object, 0, len(row.Items))
 		for _, t := range row.Items {
-			title := wire[index[t.Key]]
+			title := maps.Clone(wire[index[t.Key]])
 			if art := wideArt[t.Key]; len(art) > 0 {
-				cloned := maps.Clone(title)
-				cloned["artwork"] = art
-				title = cloned
-			} else if row.Present.Numbered {
-				title = maps.Clone(title)
+				title["artwork"] = art
+			}
+			if row.Present.Numbered {
 				versionRankedCardArtwork(title)
 			}
 			items = append(items, object{"id": title["id"], "kind": "title", "title": title, "receiptToken": ""})

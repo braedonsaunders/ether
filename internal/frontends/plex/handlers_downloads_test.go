@@ -611,6 +611,13 @@ func TestDownloadRestartGetsOwnPlaybackSession(t *testing.T) {
 // re-remuxing, match the /decision container/size, and rotate ETag on restart.
 func TestDownloadMediaResumeValidatorsAndDecisionConsistency(t *testing.T) {
 	f := newDownloadFixture(t, true)
+	optimized := true
+	info := sampleInfo
+	info.Container = "mp4"
+	info.OptimizedForStreaming = &optimized
+	f.playback.mu.Lock()
+	f.playback.info = info
+	f.playback.mu.Unlock()
 	qid := f.queue(t)
 	key := "/library/metadata/" + fightClub.Key.String()
 	rec := f.do(t, http.MethodPost, "/downloadQueue/"+itoa(qid)+"/add?keys="+key, ownerToken, nil)
@@ -648,6 +655,12 @@ func TestDownloadMediaResumeValidatorsAndDecisionConsistency(t *testing.T) {
 	}
 	if _, hasKey := dp["key"]; hasKey {
 		t.Fatalf("converted decision Part must omit direct Part.key: %v", dp["key"])
+	}
+	if _, hasOpt := dm["optimizedForStreaming"]; hasOpt {
+		t.Fatalf("converted decision Media must omit optimizedForStreaming: %v", dm["optimizedForStreaming"])
+	}
+	if _, hasOpt := dp["optimizedForStreaming"]; hasOpt {
+		t.Fatalf("converted decision Part must omit optimizedForStreaming: %v", dp["optimizedForStreaming"])
 	}
 
 	// HEAD and GET /media advertise identical strong ETag, Last-Modified, Accept-Ranges, Content-Length.

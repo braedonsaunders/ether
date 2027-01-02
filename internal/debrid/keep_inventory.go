@@ -160,8 +160,9 @@ type KeepPhase uint8
 
 const (
 	KeepPhaseUnknown  KeepPhase = iota
-	KeepPhaseWaits              // for its turn, its metadata or its owner
+	KeepPhaseWaits              // for its metadata, or the account does not say for what
 	KeepPhaseTransfer           // it has its turn, with or without peers
+	KeepPhaseQueued             // for its turn, or its owner paused it: nothing is wrong with it
 )
 
 // keepPhase is the phase of a row that classifyKeepRow calls in transfer.
@@ -175,13 +176,13 @@ func keepPhase(row any) KeepPhase {
 			return KeepPhaseUnknown
 		}
 		if *r.StatusCode == 0 {
-			return KeepPhaseWaits
+			return KeepPhaseQueued
 		}
 		return KeepPhaseTransfer
 	case keepTBTorrent:
 		word = r.DownloadState
 	case tbQueued:
-		return KeepPhaseWaits
+		return KeepPhaseQueued
 	case keepCloudRow:
 		word = r.Status
 	case keepTorrinRow:
@@ -192,7 +193,12 @@ func keepPhase(row any) KeepPhase {
 		return KeepPhaseUnknown
 	}
 	word = strings.ToLower(strings.TrimSpace(word))
-	for _, p := range []string{"queued", "checking", "paused", "magnet_conversion", "metadl", "created", "pending"} {
+	for _, p := range []string{"queued", "paused"} {
+		if strings.HasPrefix(word, p) {
+			return KeepPhaseQueued
+		}
+	}
+	for _, p := range []string{"checking", "magnet_conversion", "metadl", "created", "pending"} {
 		if strings.HasPrefix(word, p) {
 			return KeepPhaseWaits
 		}

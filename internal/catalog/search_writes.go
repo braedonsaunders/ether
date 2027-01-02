@@ -81,12 +81,14 @@ func (c *Catalog) readSearchRecords(ctx context.Context, where string, args ...a
 }
 
 func buildTitleIndex(records []*searchRecord) *titleIndex {
-	return buildTitleSnapshot(records, false)
+	ix, _ := buildTitleSnapshot(context.Background(), records, false)
+	return ix
 }
 
 // Full builds can release input names as they go. Write segments still
-// need their sorted records for compaction.
-func buildTitleSnapshot(records []*searchRecord, consume bool) *titleIndex {
+// need their sorted records for compaction. A large catalogue takes many seconds
+// without a word to the database, so ctx is asked in between: the server may be stopping.
+func buildTitleSnapshot(ctx context.Context, records []*searchRecord, consume bool) (*titleIndex, error) {
 	slices.SortFunc(records, func(a, b *searchRecord) int {
 		if a.pop > b.pop || (a.pop == b.pop && a.key < b.key) {
 			return -1
@@ -99,6 +101,9 @@ func buildTitleSnapshot(records []*searchRecord, consume bool) *titleIndex {
 	ix := &titleIndex{}
 	b := newTitleIndexBuilder()
 	for i, r := range records {
+		if i%256 == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if consume {
 			records[i] = nil
 		}
@@ -110,8 +115,10 @@ func buildTitleSnapshot(records []*searchRecord, consume bool) *titleIndex {
 		b.add(r.names)
 		b.addFranchise(r.franchise)
 	}
-	b.finish(ix)
-	return ix
+	if err := b.finish(ctx, ix); err != nil {
+		return nil, err
+	}
+	return ix, nil
 }
 
 type searchSegment struct {

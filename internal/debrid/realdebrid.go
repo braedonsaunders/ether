@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -171,14 +172,18 @@ func (p *realDebrid) classify(status int, e rdError) error {
 	}
 	switch e.ErrorCode {
 	// Codes from the Real-Debrid API documentation.
-	case 8, 9, 10, 11, 12, 13, 14, 15, 20, 22, 23, 36:
-		// Bad token, permission denied, two-factor, invalid login, account
-		// locked or not activated, premium only, IP not allowed, traffic
-		// exhausted, fair-usage limit: the account, not the release.
+	case 20: // premium account only
+		return fmt.Errorf("real-debrid: %s: %w", msg, errPlan)
+	case 8, 9, 10, 11, 12, 13, 14, 15:
+		// Bad token, permission denied, two-factor, invalid login or
+		// password, account locked, not activated or banned.
 		return fmt.Errorf("real-debrid: %s: %w", msg, ErrAuth)
 	case 21: // too many active downloads: no new torrent until one finishes
 		return fmt.Errorf("real-debrid: %s: %w", msg, ErrDownloadLimit)
-	case 5, 18, 34: // slow down, hoster limit, too many requests
+	case 5, 18, 22, 23, 34, 36:
+		// Slow down, hoster limit, IP address not allowed, traffic
+		// exhausted, too many requests, fair-usage limit: never the
+		// key, in any language. They rest like other rate limits.
 		return fmt.Errorf("real-debrid: %s: %w", msg, ErrRateLimited)
 	case 7, 24: // resource not found, file unavailable
 		return fmt.Errorf("real-debrid: %s: %w", msg, ErrGone)
@@ -774,8 +779,14 @@ func rdMediaClass(p string) string {
 	}
 }
 
-// rdSelection lists the files to select: the chosen one and every other
-// sibling file of the same media class in the torrent. Real-Debrid serves a
+// Real-Debrid can pack a selection containing an .mpeg into one RAR.
+// Keep the wanted file, but never pair an .mpeg with another file.
+func rdTogether(chosen, sibling File) bool {
+	return !strings.EqualFold(path.Ext(chosen.Path), ".mpeg") && !strings.EqualFold(path.Ext(sibling.Path), ".mpeg")
+}
+
+// rdSelection lists the files to select: the chosen one and its
+// compatible siblings of the same media class. Real-Debrid serves a
 // torrent instantly only for a file set it already holds, and Torrentio, DMM
 // and other debrid apps select every file of a pack, so a cached season pack
 // (#262), album, ebook pack, or comic pack is held as the whole pack and
@@ -787,7 +798,7 @@ func rdSelection(files []File, chosen File) string {
 		return chosen.ID
 	}
 	for _, f := range files {
-		if f.ID == chosen.ID || f.Size <= 0 {
+		if f.ID == chosen.ID || f.Size <= 0 || !rdTogether(chosen, f) {
 			continue
 		}
 		if class == "video" {
@@ -799,6 +810,17 @@ func rdSelection(files []File, chosen File) string {
 		}
 	}
 	return strings.Join(ids, ",")
+}
+
+// rdLinkStatus counts a downloaded item's selected files. A single link
+// for several files serves an archive, whatever their extensions.
+func rdLinkStatus(rows []rdFile, links []string) (selected int, archive bool) {
+	for _, f := range rows {
+		if f.Selected == 1 {
+			selected++
+		}
+	}
+	return selected, selected > 1 && len(links) == 1 && strings.TrimSpace(links[0]) != ""
 }
 
 // linkFor maps a selected file to its hoster link: links[] holds one entry
@@ -896,6 +918,7 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 				p.pace.writeAnswer(ctx, key, learnedAnswer{verdict: answerReconcile}, at)
 				return nil, errProviderCredentialEcho
 			case err == nil && out.ID != "":
+				p.pace.notePlanAccess()
 				id, added = out.ID, true
 				// A Real-Debrid add answered 201 made a new item: the id is
 				// this add's own. Another success status proves nothing.
@@ -943,8 +966,10 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 	if providerCredentialEcho(p.key, id) {
 		return nil, errProviderCredentialEcho
 	}
+	ready, archive := false, false
 	defer func() {
-		if err == nil {
+		// Even an archive we just added makes a cached list miss stale.
+		if err == nil || added && archive {
 			p.list.remember(req.InfoHash, id)
 		}
 	}()
@@ -953,8 +978,10 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 		removed = req.cleanupAdded(ctx, reason, added, id, p.Remove)
 		return removed
 	}
-	ready := false
 	defer func() {
+		if archive {
+			return // a finished item, with no answer to store
+		}
 		if added && !ready && acquireCancelled(ctx, err) {
 			err = req.finishCancelledTrial(ctx, err, id, true, cleanup)
 			return
@@ -1071,19 +1098,17 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 		// The item is wanted, not a file of it: its links do not matter.
 		return &Acquired{TorrentID: id, File: chosen, Added: added}, nil
 	}
-	files := rdFiles(info)
-	selectedCount := 0
-	for _, f := range files {
-		if f.selected {
-			selectedCount++
-		}
+	selected, archive := rdLinkStatus(info.Files, info.Links)
+	if archive {
+		return nil, errProviderZipped
 	}
-	if selectedCount == 0 || selectedCount != len(info.Links) {
+	if selected == 0 || selected != len(info.Links) {
 		if !added {
 			p.pace.writeAnswer(ctx, key, learnedAnswer{verdict: answerPending, torrentID: id}, p.opts.Now())
 		}
 		return nil, fmt.Errorf("real-debrid: invalid selected-file links: %w", ErrTransport)
 	}
+	files := rdFiles(info)
 	current := answerFiles(files)
 	if len(req.rememberedFiles) != 0 && !slices.Equal(req.rememberedFiles, current) {
 		p.pace.writeAnswer(ctx, key, learnedAnswer{verdict: answerCached, torrentID: id, files: current}, p.opts.Now())
@@ -1129,6 +1154,9 @@ func (p *realDebrid) link(ctx context.Context, h Handle) (DirectLink, error) {
 		if info.Status != "downloaded" {
 			return DirectLink{}, fmt.Errorf("real-debrid: torrent is %s: %w", info.Status, ErrGone)
 		}
+		if _, archive := rdLinkStatus(info.Files, info.Links); archive {
+			return DirectLink{}, errProviderZipped
+		}
 		if link = rdLinkFor(info, h.FileID); link == "" {
 			return DirectLink{}, ErrGone
 		}
@@ -1143,6 +1171,7 @@ func (p *realDebrid) link(ctx context.Context, h Handle) (DirectLink, error) {
 	if out.Download == "" {
 		return DirectLink{}, errRDNoLink
 	}
+	p.pace.notePlanLink(p.key, out.Download)
 	return DirectLink{URL: out.Download, Size: out.Filesize, Expires: p.opts.Now().Add(realDebridLinkTTL)}, nil
 }
 

@@ -4,8 +4,9 @@
 //   - Next episode: when a timeline update shows an episode past
 //     config.Cache.NextEpisodeAt, the next episode is resolved for the same
 //     client and its opening PrefetchBytes are pulled.
-//   - Keep warm: periodically, a window around each in-progress title's
-//     resume point is pulled from the release that last served it.
+//   - Keep warm: only when the owner starts it, a window around each
+//     in-progress title's resume point is pulled from the release that last
+//     served it. Nothing starts it on a timer.
 //
 // All work runs on a bounded pool at core.PriorityPrefetch through
 // Engine.Prefetch, is deduplicated, and never blocks the caller: OnTimeline
@@ -82,7 +83,8 @@ type Options struct {
 	Concurrency int
 	// QueueSize bounds queued jobs; more are dropped (default 128).
 	QueueSize int
-	// WarmInterval is how often in-progress resume points are warmed (default 15m).
+	// WarmInterval is how often finished jobs are forgotten (default 15m). A
+	// resume point isn't warmed again within half of it. It starts no reads.
 	WarmInterval time.Duration
 	// Without a keyframe index, WarmBehind is pulled before the estimated
 	// resume point for rewind-on-resume (default and maximum 4 MiB). Indexed
@@ -238,17 +240,15 @@ type Prefetcher struct {
 	cfgMu sync.RWMutex
 	cfg   config.Cache
 
-	mu     sync.Mutex
-	closed bool
-	seen   map[string]*entry
-	// allowances holds each next episode's indexer allowance.
-	allowances map[core.RatingKey]nextAllowance
-	running    int
-	warming    int
-	pending    int // queued + running
-	stats      Stats
-	active     map[*jobOutcome]*WarmCurrent
-	idle       *sync.Cond
+	mu      sync.Mutex
+	closed  bool
+	seen    map[string]*entry
+	running int
+	warming int
+	pending int // queued + running
+	stats   Stats
+	active  map[*jobOutcome]*WarmCurrent
+	idle    *sync.Cond
 
 	// Post-play sessions (postplay.go), keyed by user and title.
 	ppMu         sync.Mutex
@@ -284,7 +284,6 @@ func New(deps Deps, cfg config.Cache, opts Options) (*Prefetcher, error) {
 		now:        opts.Now,
 		cfg:        cfg,
 		seen:       map[string]*entry{},
-		allowances: map[core.RatingKey]nextAllowance{},
 		ppSessions: map[string]*ppSession{},
 		jobs:       make(chan job, opts.QueueSize),
 		warmC:      make(chan struct{}, 1),
@@ -691,8 +690,7 @@ func (p *Prefetcher) nextEpisode(ctx context.Context, user *core.User, key core.
 	// warming. Merely remembering an NZB still leaves container probing on
 	// the critical path when the player advances to this episode.
 	if p.deps.Prewarmer != nil {
-		ctx = core.WithNextEpisodeAllowance(core.WithNextEpisodePreparation(ctx, key, nil), p.allowance(next.Key))
-		p.scheduleWarm(ctx, user, next.Key, caps, core.PrewarmOptions{
+		p.scheduleWarm(core.WithNextEpisodePreparation(ctx, key, nil), user, next.Key, caps, core.PrewarmOptions{
 			Reason: core.PrewarmNextEpisode, PrefetchBytes: length, DuringPlayback: true,
 		})
 		return nil
@@ -744,25 +742,6 @@ func (p *Prefetcher) nextEpisode(ctx context.Context, user *core.User, key core.
 		}
 		return nil
 	})
-}
-
-type nextAllowance struct {
-	*core.NextEpisodeAllowance
-	at time.Time
-}
-
-// allowance is what preparing episode next may cost at the indexers. It is
-// kept for DoneTTL, however often the episode is attempted and from whichever
-// device.
-func (p *Prefetcher) allowance(next core.RatingKey) *core.NextEpisodeAllowance {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	a, ok := p.allowances[next]
-	if !ok || p.now().Sub(a.at) >= p.opts.DoneTTL {
-		a = nextAllowance{&core.NextEpisodeAllowance{}, p.now()}
-		p.allowances[next] = a
-	}
-	return a.NextEpisodeAllowance
 }
 
 // clampLen keeps [off, off+length) inside a file of size bytes (when known).
@@ -956,11 +935,6 @@ func (p *Prefetcher) prune() {
 	for id, e := range p.seen {
 		if (e.state == stateDone || e.state == stateFailed) && now.Sub(e.at) > max(keep, e.ttl) {
 			delete(p.seen, id)
-		}
-	}
-	for key, a := range p.allowances {
-		if now.Sub(a.at) >= p.opts.DoneTTL {
-			delete(p.allowances, key)
 		}
 	}
 }

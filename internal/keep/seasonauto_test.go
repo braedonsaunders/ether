@@ -786,9 +786,7 @@ func TestSeasonAutoDuringPress(t *testing.T) {
 	}
 }
 
-// A server that does not lead any more starts none and leaves no trace. Before
-// the step there are none, and a press works; its list is a person's after it,
-// also when a later search failed.
+// A server that does not lead any more starts none and leaves no trace.
 func TestSeasonAutoRefused(t *testing.T) {
 	f := newAutoFixture(t)
 	led := f.svc
@@ -798,36 +796,6 @@ func TestSeasonAutoRefused(t *testing.T) {
 	check(t, f.db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM keep_season_searches`).Scan(&rows))
 	if !errors.Is(err, ErrNotLeader) || f.searched.Load() != 0 || rows != 0 {
 		t.Errorf("%v, %d searches, %d rows", err, f.searched.Load(), rows)
-	}
-
-	ctx := t.Context()
-	db := must(openOlder(ctx, seasonAutoStep-1))
-	defer db.Close()
-	must(db.ExecContext(ctx, pinsTable))
-	old := &seasonFixture{T: t, db: db, clock: &testClock{t: testEpoch, db: testEpoch}, manager: f.manager, kept: map[int]Keep{}, titles: f.titles}
-	old.s = old.clock.store(db)
-	old.service(old.s)
-	old.review = old.packAndSingles
-	old.keep(1)
-	if _, err := old.svc.SearchSeasonAuto(ctx, core.ShowKey(5), 1, 0, missingEps(1)); !errors.Is(err, ErrPending) {
-		t.Errorf("before the step: %v", err)
-	}
-	if l := old.press(1); l.State != CandidatesReady || l.NextSearchAt.IsZero() {
-		t.Errorf("a press before the step: %+v", l)
-	}
-	old.clock.db = testEpoch.Add(seasonRest)
-	old.review = silent
-	_, _ = old.svc.SearchSeason(ctx, old.manager, seasonEp(1))
-	if store.DialectOf(db) == store.Postgres {
-		db.SetMaxIdleConns(0)
-		db.SetMaxIdleConns(2)
-	}
-	check(t, store.Migrate(ctx, db))
-	old.s = old.clock.store(db)
-	old.service(old.s)
-	old.clock.db = testEpoch.Add(2 * seasonRest)
-	if got := must(searchAuto(ctx, old.svc, 1, missingEps(1))); got.Started || !got.NotBefore.Equal(testEpoch.Add(candidateWindow)) {
-		t.Errorf("after the step: %+v", got)
 	}
 }
 
@@ -960,19 +928,5 @@ func TestSeasonSpent(t *testing.T) {
 				t.Errorf("%d searches, %d tries: spent %t, another one %t", searches, tries, w.spent(), more)
 			}
 		}
-	}
-}
-
-// A search ends also what an older server noted of the season: it would go by that again if it
-// led next.
-func TestSearchEndsAnOlderNote(t *testing.T) {
-	w := newTurnWorld(t, 2)
-	w.search(1)
-	w.exec(`UPDATE keep_season_searches SET unasked_until=-1`)
-	w.clock.db = w.clock.db.Add(seasonPace)
-	must(w.svc.SearchSeason(t.Context(), actor(2, "sources.manage"), sxe(1, 1)))
-	var left int64
-	if check(t, w.db.QueryRowContext(t.Context(), `SELECT MIN(unasked_until) FROM keep_season_searches`).Scan(&left)); left != 0 {
-		t.Errorf("%d is left", left)
 	}
 }

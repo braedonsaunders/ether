@@ -3,6 +3,7 @@ package resolver
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -86,6 +87,7 @@ func TestSeriesYearDisambiguatesInsteadOfFiltering(t *testing.T) {
 	// "Series year differs" is a TV-only format: only a Shows profile
 	// scores it, as Resolve picks for an episode.
 	profile := SelectProfileForMedia(cfg.Quality, webCaps(), nil, titleMedia(title))
+	profile.CustomFormatScores[core.FormatSeriesYearDiffers] = -10000
 	sreq := searchRequestFor(title)
 	mk := func(id, name string) core.Release {
 		r := rel(id, name, 1500)
@@ -106,9 +108,15 @@ func TestSeriesYearDisambiguatesInsteadOfFiltering(t *testing.T) {
 			t.Fatalf("%s: rejection = %q, want %q", r.Name, got, want)
 		}
 	}
-	cands, _, err := svc.rankCandidates(context.Background(), core.ResolveRequest{Title: title, Client: webCaps()}, sreq, profile, []core.Release{wrong, right}, nil, "")
+	var trace Trace
+	cands, _, err := svc.rankCandidates(context.Background(), core.ResolveRequest{Title: title, Client: webCaps()}, sreq, profile, []core.Release{wrong, right}, &trace, "")
 	if err != nil || len(cands) != 2 || cands[0].rel.ID != "ok" {
 		t.Fatalf("correct year must rank first: %v %+v", err, cands)
+	}
+	if c := findTraceCandidate(t, trace, wrong.ID); !slices.ContainsFunc(c.CustomFormats, func(f FormatMatch) bool {
+		return f.ID == core.FormatSeriesYearDiffers && f.Score == -10000
+	}) {
+		t.Fatalf("differing year did not score: %+v", c)
 	}
 	if lookups != 3 {
 		t.Fatalf("cached verdicts were looked up again: %d", lookups)

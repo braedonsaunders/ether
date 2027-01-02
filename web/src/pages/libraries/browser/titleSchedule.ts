@@ -13,6 +13,8 @@ export interface ScheduleEpisode {
   still?: string;
   rating?: number;
   aired: boolean;
+  /** One of your own files plays it, though it hasn't aired by TMDB's date. */
+  ownFile?: boolean;
   premiere?: boolean;
   finale?: boolean;
 }
