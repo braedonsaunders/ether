@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strings"
@@ -185,5 +186,50 @@ func TestPreparedSubtitleUniversalHeadDoesNotFetch(t *testing.T) {
 				t.Fatalf("GET status=%d body=%q reads=%d", get.Code, get.Body.String(), reader.reads)
 			}
 		})
+	}
+}
+
+// Plex for Apple TV loads an external subtitle by its stream key, like the
+// other native players. A match found before the first play has to be listed
+// selected in the queue already: the app does not read its tracks again once
+// the video runs.
+func TestAppleTVFirstPlaySelectsProviderSubtitle(t *testing.T) {
+	info := core.MediaInfo{Container: "mkv", Duration: 60 * time.Minute, BitrateKbps: 18000, Streams: []core.StreamInfo{
+		{Index: 0, Type: "video", Codec: "hevc", Width: 3840, Height: 2160, BitDepth: 10, Default: true},
+		{Index: 1, Type: "audio", Codec: "eac3", Channels: 6, Language: "en", Default: true},
+		{Index: 2, Type: "subtitle", Codec: "subrip", Language: "en", Default: true},
+	}}
+	f, _, _ := newIssue459Fixture(t, info, "nl")
+	f.srv.setSubtitles(preparedPlexSubtitles{testSubtitleCatalog: testSubtitleCatalog{src: newFakeSubtitles()}, selectByDefault: true})
+	f.srv.setVariants(&listSlotVariants{byKey: map[core.RatingKey][]core.ReleaseVariant{
+		fightClub.Key: {{ID: core.KindAutoVersionID, Auto: true, Release: f.playback.resolution.Release, Info: info}},
+	}})
+	headers := append([]string{"X-Plex-Version", "2026.20.0", "X-Plex-Client-Identifier", "atv-first", "X-Plex-Session-Identifier", "play-atv-first",
+		"X-Plex-Client-Profile-Extra", "add-transcode-target(type=videoProfile&context=all&protocol=hls&container=mkv&videoCodec=h264,hevc&audioCodec=aac,eac3)"}, appleTV...)
+	path := "/library/metadata/" + fightClub.Key.String()
+	uri := url.QueryEscape("server://" + f.srv.identity().MachineIdentifier + "/com.plexapp.plugins.library" + path)
+	query := "?path=" + path + "&protocol=hls&directPlay=0&directStream=1&hasMDE=1&subtitles=none&session=atv-first"
+	for _, response := range []struct {
+		name string
+		rec  *httptest.ResponseRecorder
+	}{
+		{"queue", f.request(t, http.MethodPost, "/playQueues?type=video&uri="+uri, headerMap(headers...))},
+		{"decision", f.get(t, "/video/:/transcode/universal/decision"+query, headers...)},
+		{"start", f.get(t, "/video/:/transcode/universal/start.m3u8"+query+"&subtitleStreamID=-1", headers...)},
+		{"detail after the start", f.get(t, path, headers...)},
+	} {
+		if response.rec.Code != http.StatusOK {
+			t.Fatalf("%s status=%d: %s", response.name, response.rec.Code, response.rec.Body.String())
+		}
+		if response.name == "start" {
+			continue // a playlist lists no tracks
+		}
+		got := selectedTag(subtitleTags(response.rec.Body.String()))
+		if lang := streamAttr(got, "languageCode"); lang != "nld" && lang != "dut" {
+			t.Fatalf("%s selected %q; tracks: %q", response.name, got, subtitleTags(response.rec.Body.String()))
+		}
+		if !strings.HasPrefix(streamAttr(got, "key"), "/library/streams/") {
+			t.Fatalf("%s gives the player no file to load: %q", response.name, got)
+		}
 	}
 }
