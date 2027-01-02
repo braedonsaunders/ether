@@ -63,6 +63,11 @@ type Policy struct {
 	// DownloadMaxHeight caps this viewer's download resolution below the
 	// server's cap. 0 follows the server.
 	DownloadMaxHeight int `json:"downloadMaxHeight,omitempty"`
+	// Devices4K are the viewer's own Android phones they allowed to play 4K,
+	// by playback device ID. Devices4KOff is the owner's: it ignores the list
+	// and stops the viewer adding to it.
+	Devices4K    []string `json:"devices4k,omitempty"`
+	Devices4KOff bool     `json:"devices4kOff,omitempty"`
 	// AllowedHours is empty for any time, otherwise hours 0..23 in Timezone.
 	AllowedHours []int  `json:"allowedHours"`
 	Timezone     string `json:"timezone"`
@@ -284,6 +289,7 @@ func (s *Service) Get(id int64) Policy {
 	p.BlockedKeywords = append([]string(nil), p.BlockedKeywords...)
 	p.AllowedTags = append([]string(nil), p.AllowedTags...)
 	p.ExcludedTags = append([]string(nil), p.ExcludedTags...)
+	p.Devices4K = append([]string(nil), p.Devices4K...)
 	p.LimitWarnings = append([]LimitWarning(nil), p.LimitWarnings...)
 	p.ContentGuideMax = cloneGuideLimits(p.ContentGuideMax)
 	return p
@@ -303,6 +309,7 @@ func (s *Service) All() map[int64]Policy {
 		p.BlockedKeywords = append([]string(nil), p.BlockedKeywords...)
 		p.AllowedTags = append([]string(nil), p.AllowedTags...)
 		p.ExcludedTags = append([]string(nil), p.ExcludedTags...)
+		p.Devices4K = append([]string(nil), p.Devices4K...)
 		p.LimitWarnings = append([]LimitWarning(nil), p.LimitWarnings...)
 		p.ContentGuideMax = cloneGuideLimits(p.ContentGuideMax)
 		out[id] = p
@@ -317,6 +324,9 @@ func (p Policy) Validate() error {
 	}
 	if p.MaxBitrateKbps < 0 {
 		return fmt.Errorf("invalid viewer or bitrate")
+	}
+	if err := validateDevices4K(p.Devices4K); err != nil {
+		return err
 	}
 	switch p.DownloadLimitUnit {
 	case "", "none", "titles", "gb":
@@ -452,6 +462,7 @@ func (s *Service) writePolicy(ctx context.Context, id int64, p Policy, edit func
 	p.BlockedKeywords = append([]string(nil), p.BlockedKeywords...)
 	p.AllowedTags = normalizePolicyTags(p.AllowedTags)
 	p.ExcludedTags = normalizePolicyTags(p.ExcludedTags)
+	p.Devices4K = append([]string(nil), p.Devices4K...)
 	p.LimitWarnings = normalizeLimitWarnings(p.LimitWarnings)
 	p.ContentGuideMax = cloneGuideLimits(p.ContentGuideMax)
 	p.LimitStopMessage = strings.TrimSpace(p.LimitStopMessage)
@@ -836,7 +847,13 @@ func (s *Service) Handler() http.Handler {
 			http.Error(w, "invalid policy", 400)
 			return
 		}
-		if err := s.Put(r.Context(), id, p); err != nil {
+		// The 4K phones are the viewer's own choice: a save from the console,
+		// or settings copied from another viewer, never replaces them.
+		if err := s.Patch(r.Context(), id, func(current *Policy) error {
+			p.Devices4K = current.Devices4K
+			*current = p
+			return nil
+		}); err != nil {
 			http.Error(w, err.Error(), 400)
 			return
 		}

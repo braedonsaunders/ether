@@ -21,6 +21,7 @@ import { ProfileEditor } from "../viewers/ProfileEditor";
 import { PortalHeartWatchlist } from "./HeartWatchlist";
 import { MyKids, ParentsGuideLimits, useMyKids, useParentsGuide } from "./MyKids";
 import { MyRequests, useMyRequests } from "./MyRequests";
+import { PhonesIn4K } from "./PhonesIn4K";
 import { PortalTrakt } from "./PortalTrakt";
 import { SeasonalThemes, useSeasonalThemes } from "./SeasonalThemes";
 import { PortalSections, type PortalSection } from "./Sections";
@@ -86,7 +87,12 @@ export function Account({
       value: signIn.devices.length
         ? t("{count} signed in", { count: signIn.devices.length })
         : undefined,
-      content: <SignedInDevices signIn={signIn} />,
+      content: (
+        <>
+          <SignedInDevices signIn={signIn} />
+          <PhonesIn4K token={token} />
+        </>
+      ),
     },
     {
       key: "connected",

@@ -284,6 +284,7 @@ func (a *App) addSummaryDeviceCaps(ctx context.Context, cfg config.Config, sum *
 		if err != nil {
 			return
 		}
+		declared = a.viewerDeviceCaps(u, declared)
 		where[i] = declared
 	}
 	for ri := range sum.Rows {
@@ -426,6 +427,7 @@ func (a *App) handleQualityExplain(w http.ResponseWriter, r *http.Request) {
 		writeQualityError(w, http.StatusBadRequest, "bad_client", "cannot evaluate app")
 		return
 	}
+	declared = a.viewerDeviceCaps(u, declared)
 
 	q := resolver.QualityQuestion{
 		Quality:        cfg.Quality,

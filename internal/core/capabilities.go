@@ -106,6 +106,11 @@ type DownloadLimitDecision struct {
 	ResetAt  time.Time
 }
 
+// ViewerDevicePolicy applies what a viewer chose for one of their own devices.
+type ViewerDevicePolicy interface {
+	ViewerDeviceCaps(*User, ClientCaps) ClientCaps
+}
+
 // DownloadLimitPolicy tracks attempts separately from completed usage. Every
 // admitted booking must be completed or released, including repeat downloads.
 type DownloadLimitPolicy interface {

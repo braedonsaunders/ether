@@ -591,6 +591,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 		if !policy.NativePlaybackCapabilities {
 			caps = playbackFloor(caps, overrides)
 		}
+		caps = a.viewerDeviceCaps(u, caps)
 		if a.cfg != nil {
 			caps = resolver.ApplyClientRulesForTitle(a.cfg.Read().Quality, caps, u, title, a.membershipFor(ctx, title))
 		}

@@ -71,6 +71,7 @@ type DownloadAllowance = core.DownloadAllowance
 type DownloadLimitDecision = core.DownloadLimitDecision
 type DownloadLimitPolicy = core.DownloadLimitPolicy
 type DownloadAccessPolicy = core.DownloadAccessPolicy
+type ViewerDevicePolicy = core.ViewerDevicePolicy
 
 // Playback, session and request values.
 type AudioLimit = core.AudioLimit

@@ -72,6 +72,7 @@ func (s surfaceCapabilities) Build(ctx context.Context, req frontend.CapabilityR
 		declared.AlwaysEncodeVideo = true
 	}
 	declared = transcode.ApplyForcedOverrides(declared, "", overrides)
+	declared = s.app.viewerDeviceCaps(req.Viewer, declared)
 	declared.PreserveEmptyVideoCodecs = s.policy.NativePlaybackCapabilities
 	qualityCaps := declared
 	declared = resolver.ApplyClientRules(cfg.Quality, declared, req.Viewer)

@@ -264,6 +264,8 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
       const next = normalizePolicy(preset);
       if (current?.allowReleaseChoice !== undefined)
         next.allowReleaseChoice = current.allowReleaseChoice;
+      next.devices4k = current?.devices4k;
+      next.devices4kOff = current?.devices4kOff;
       // Presets set ratings and times; the owner's tag lists stay as they are.
       next.allowedTags = current?.allowedTags ?? [];
       next.excludedTags = current?.excludedTags ?? [];
@@ -564,6 +566,20 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
                       allowReleaseChoice: mode === "default" ? undefined : mode === "allow",
                     })
                   }
+                />
+              }
+            />
+            <SettingsRow
+              setting="viewer-phones-4k"
+              title={t("Can prefer 4K on their phones and tablets")}
+              description={t(
+                "On their own page, for their own Android phones and tablets. Your quality limits still apply.",
+              )}
+              control={
+                <Switch
+                  aria-label={t("Can prefer 4K on their phones and tablets")}
+                  checked={!p.devices4kOff}
+                  onChange={(e) => patchPolicy({ devices4kOff: !e.target.checked })}
                 />
               }
             />

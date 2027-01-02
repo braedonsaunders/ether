@@ -197,7 +197,11 @@ func (s *Server) declaredCaps(pr *Request) frontend.ClientCaps {
 	if pr == nil {
 		return frontend.ClientCaps{}
 	}
-	return pr.ClientCapsWith(0, s.cfg().Clients.Overrides)
+	caps := pr.ClientCapsWith(0, s.cfg().Clients.Overrides)
+	if policy, ok := s.policy().(frontend.ViewerDevicePolicy); ok && pr.User != nil {
+		caps = policy.ViewerDeviceCaps(pr.User, caps)
+	}
+	return caps
 }
 
 // profileExtraEvidence records affirmative codec/HDR claims and HDR denials

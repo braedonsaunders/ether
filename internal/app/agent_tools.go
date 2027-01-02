@@ -1269,6 +1269,7 @@ func (qs *appQualityRulesService) ExplainQuality(ctx context.Context, req builti
 		declared = core.ClientCaps{ClientID: exactClientID, Remote: req.Remote, HDR10: true, DolbyVision: true}
 		builtinCaps = declared
 	}
+	declared = qs.a.viewerDeviceCaps(u, declared)
 
 	q := resolver.QualityQuestion{
 		Quality:        cfg.Quality,

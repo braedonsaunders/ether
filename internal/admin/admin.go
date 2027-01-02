@@ -225,6 +225,10 @@ type Deps struct {
 	// Season returns the seasonal occasion a surface shows for a viewer
 	// (plugins.ActiveSeason), or nil. Optional.
 	Season func(ctx context.Context, viewerID int64, surface string) any
+	// Devices4K lists the viewer's phones held at 1080p; SetDevice4K saves
+	// whether one of them may play 4K. Optional.
+	Devices4K   func(ctx context.Context, viewerID int64) (Devices4K, error)
+	SetDevice4K func(ctx context.Context, viewerID int64, deviceID string, allow bool) error
 	// SeasonPrefs reads what a viewer switched off for themselves and the
 	// occasions they may choose from; SaveSeasonPrefs stores it. Optional.
 	SeasonPrefs     func(ctx context.Context, viewerID int64) (SeasonPrefs, any, error)
@@ -772,6 +776,8 @@ func (h *Handler) routes() *route.Mux {
 	mux.HandleFunc("POST /api/me/password", h.handleMePassword)
 	mux.HandleFunc("GET /api/me/devices", h.handleMeDevices)
 	mux.HandleFunc("POST /api/me/devices/revoke", h.handleMeRevoke)
+	mux.HandleFunc("GET /api/me/devices/4k", h.handleMeDevices4K)
+	mux.HandleFunc("PUT /api/me/devices/4k", h.handleMeDevices4K)
 	mux.HandleFunc("POST /api/me/pin", h.limitIdentityAuth(h.handlePortalPIN))
 	mux.HandleFunc("POST /api/me/pin/{handle}", requireCSRF(h.limitIdentityPoll(h.handlePortalPINPoll)))
 	mux.HandleFunc("POST /api/me/quickconnect", h.handleApproveQuickConnect)

@@ -84,6 +84,8 @@ func (a *App) buildAdmin() http.Handler {
 		OwnRequests:      a.ownRequests,
 		HasSeasons:       a.hasSeasons,
 		Season:           a.seasonFor,
+		Devices4K:        a.viewerDevices4K,
+		SetDevice4K:      a.setViewerDevice4K,
 		SeasonPrefs:      a.seasonPrefs,
 		SaveSeasonPrefs:  a.saveSeasonPrefs,
 		Flows:            a.flowsAdminDeps(),

@@ -698,6 +698,10 @@ export type SafetyPolicy = {
   downloadLimitPeriod?: "" | "day" | "month";
   /** Highest download resolution for this viewer; 0 follows the server. */
   downloadMaxHeight?: number;
+  /** The phones this viewer allowed 4K on; only they can change the list. */
+  devices4k?: string[];
+  /** Stops this viewer allowing 4K on their phones. */
+  devices4kOff?: boolean;
   allowedHours: number[];
   timezone: string;
   /** Daily watch time in minutes on school days; 0 or absent is no limit. */

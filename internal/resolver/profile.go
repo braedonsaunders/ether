@@ -45,6 +45,25 @@ func defaultCappedAndroidClient(caps core.ClientCaps) bool {
 	return clientreg.HasQuirk(clientIdentity(caps), "android-mobile-ceiling")
 }
 
+// PhoneHeldAt1080 reports an Android phone or tablet that gets the built-in
+// 1080p ceiling unless its app proves a 4K decoder.
+func PhoneHeldAt1080(caps core.ClientCaps) bool { return defaultCappedAndroidClient(caps) }
+
+// AllowPhone4K lifts that built-in ceiling for a phone its viewer says plays
+// 4K, as a device rule does. A limit the app or the owner set stays.
+func AllowPhone4K(caps core.ClientCaps) core.ClientCaps {
+	if caps.ExplicitMaxHeight || caps.MaxHeight <= 0 || caps.MaxHeight >= 2160 || !defaultCappedAndroidClient(caps) {
+		return caps
+	}
+	caps.MaxHeight = 2160
+	caps.MaxHeightSource = ""
+	caps.DeviceMaxHeight = 2160
+	if !caps.ExplicitNoHDR && caps.Protocol != "vela" {
+		caps.HDR10 = true
+	}
+	return caps
+}
+
 // ProfileSource names what picked a play's quality profile.
 type ProfileSource string
 
