@@ -425,7 +425,7 @@ func (s *Store) chooseEpisode(ctx context.Context, p Principal, show, episode co
 		if err != nil {
 			return err
 		}
-		r, keeps, err := st.episode(ctx, sh, list, episode, about)
+		r, now, keeps, err := st.episode(ctx, sh, list, episode, about)
 		if err != nil {
 			return err
 		}
@@ -451,7 +451,13 @@ func (s *Store) chooseEpisode(ctx context.Context, p Principal, show, episode co
 		if err != nil {
 			return err
 		}
-		var spoken, ends bool
+		var again int64 // said by its other id before: the last word is the only one
+		if now != r.id {
+			if again, err = changedRows(tx.ExecContext(ctx, `DELETE FROM keep_show_choices WHERE show_id=? AND episode=?`, sh.id, now)); err != nil {
+				return err
+			}
+		}
+		var said, spoken, ends bool // spoken: it is another word than before
 		if on && !ofPeople {
 			var did bool
 			if did, spoken, err = st.ownWish(ctx, tx, sh, r, keeps, p.reason()); err == nil && did && !spoken {
@@ -459,7 +465,12 @@ func (s *Store) chooseEpisode(ctx context.Context, p Principal, show, episode co
 				return s.notify(ctx, tx)
 			}
 		} else {
-			spoken, err = st.say(ctx, sh.id, r.who(), choice)
+			before := map[string]saying{}
+			if err := st.readChoices(ctx, before, sh.id, ` AND episode=?`, r.who()); err != nil {
+				return err
+			}
+			said, spoken = true, again > 0 || before[r.who()].choice != choice
+			err = st.say(ctx, sh.id, r.who(), choice)
 		}
 		if err != nil {
 			return err
@@ -482,7 +493,7 @@ func (s *Store) chooseEpisode(ctx context.Context, p Principal, show, episode co
 				return err
 			}
 		}
-		if !spoken && !ends {
+		if !said && !spoken && !ends {
 			return nil
 		}
 		if spoken {
@@ -497,7 +508,7 @@ func (s *Store) chooseEpisode(ctx context.Context, p Principal, show, episode co
 			}
 		}
 		woken = true
-		if on {
+		if on && spoken {
 			now, err := st.DatabaseTime(ctx)
 			if err != nil {
 				return err

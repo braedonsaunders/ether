@@ -283,6 +283,18 @@ func pickSummary(j *Job, revision int64) *PickSummary {
 	return out
 }
 
+// endedPick is the release that a person picked for a title, if the latest job of the title,
+// j, is that pick and ended because the title was marked (settleWork).
+func endedPick(j *Job) *PickSummary {
+	if j == nil || j.Reason != ReasonPicked || j.Status != JobCancelled || j.Outcome != needRenumbered {
+		return nil
+	}
+	p, _ := ParsePick(j.ResumeRelease)
+	out := &PickSummary{Protocol: p.Protocol, Size: p.Size}
+	out.Name, out.NameHidden = ShownName(cmp.Or(p.Name, HiddenName))
+	return out
+}
+
 // pickFailures maps the attempt note that ended a pick to the summary's
 // outcome (pickFailure). A job that failed with any other note ran out of
 // sends (its adds, the send cap or the spent-send rule).
@@ -558,13 +570,14 @@ func (s *Store) choiceFor(ctx context.Context, k Keep, key core.RatingKey, token
 // revokeChoices revokes every token of the title, in its own list and in its
 // season's; the rows stay.
 func (s *Store) revokeChoices(ctx context.Context, keepID int64, key core.RatingKey) error {
-	if _, err := s.db.ExecContext(ctx, `UPDATE keep_candidates SET choices='[]' WHERE keep_id=? AND title_key=? AND choices<>'[]'`, keepID, key); err != nil {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil {
 		return err
+	} else if ok { // before the title's own list (locks.go)
+		if _, err := s.db.ExecContext(ctx, `UPDATE keep_season_candidates SET choices='[]' WHERE keep_id=? AND title_key=? AND choices<>'[]'`, keepID, key); err != nil {
+			return err
+		}
 	}
-	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
-		return err
-	}
-	_, err := s.db.ExecContext(ctx, `UPDATE keep_season_candidates SET choices='[]' WHERE keep_id=? AND title_key=? AND choices<>'[]'`, keepID, key)
+	_, err := s.db.ExecContext(ctx, `UPDATE keep_candidates SET choices='[]' WHERE keep_id=? AND title_key=? AND choices<>'[]'`, keepID, key)
 	return err
 }
 

@@ -255,22 +255,22 @@ func (s *Store) moveProfile(ctx context.Context, m ProfileMove) error {
 			if ok, err := st.applied(ctx, "keep", SchemaStep); err != nil {
 				return err
 			} else if ok {
-				if err := st.lockRows(ctx, `keep_candidates`, `keep_id,title_key`, `profile=?`, m.From); err != nil {
-					return err
-				}
-				if _, err := tx.ExecContext(ctx, `UPDATE keep_candidates SET profile=? WHERE profile=?`, m.To, m.From); err != nil {
-					return err
-				}
-			}
-			if ok, err := st.applied(ctx, "keep", SchemaStep); err != nil {
-				return err
-			} else if ok {
 				if err := st.lockSeasonEpisodes(ctx, `profile=?`, m.From); err != nil {
 					return err
 				}
 				// ranked says it once more, as JSON: within a text its quotes are escaped.
 				if _, err := tx.ExecContext(ctx, `UPDATE keep_season_candidates SET profile=?,ranked=REPLACE(ranked,?,?) WHERE profile=?`,
 					m.To, jsonProfile(m.From), jsonProfile(m.To), m.From); err != nil {
+					return err
+				}
+			}
+			if ok, err := st.applied(ctx, "keep", SchemaStep); err != nil {
+				return err
+			} else if ok {
+				if err := st.lockRows(ctx, `keep_candidates`, `keep_id,title_key`, `profile=?`, m.From); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `UPDATE keep_candidates SET profile=? WHERE profile=?`, m.To, m.From); err != nil {
 					return err
 				}
 			}
