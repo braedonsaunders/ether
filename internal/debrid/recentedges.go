@@ -475,6 +475,9 @@ func (f *remoteFile) rerouteWave(ctx context.Context, failed string, usable func
 			verdict := f.e.probeLink(pctx, u, wireOff, wireSize)
 			timedOut := pctx.Err() != nil && ctx.Err() == nil
 			cancel()
+			if wanted, _ := ctx.Value(edgeWantedKey{}).(func() bool); wanted != nil && verdict == probeApproved && !wanted() {
+				return false, false // the title's own server had a connection first
+			}
 			f.mu.Lock()
 			if ctx.Err() != nil {
 				f.mu.Unlock()

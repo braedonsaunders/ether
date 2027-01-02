@@ -281,13 +281,23 @@ func NewEngine(svc *Service, opts EngineOptions) *Engine {
 	e.backgroundRange = make(chan struct{}, 1)
 	limit := newConnCap(defaultHostConnections)
 	limit.dialGap = 250 * time.Millisecond
+	if svc != nil {
+		limit.raised = e.moreConnectionsTo
+	}
 	var owned []*http.Client
-	client := func() *http.Client {
+	pool := func(conns int) *http.Client {
 		base := newDebridClient(0)
 		t := base.Transport.(*http.Transport)
 		configureStreamingTransport(t, limit, e.wrapProviderDial)
+		t.MaxConnsPerHost = conns
 		guard := &safefetch.Guard{Dial: t.DialContext, RequireProxyDNSOrigin: true}
-		guarded := guard.Client(base)
+		return guard.Client(base)
+	}
+	client := func() *http.Client {
+		guarded := pool(limit.limit)
+		if limit.raised != nil {
+			guarded.Transport = hostPools{guarded.Transport, pool(mostHostConnections).Transport, limit.raised}
+		}
 		guarded.Transport = capTransport{guarded.Transport, limit}
 		owned = append(owned, guarded)
 		if opts.WrapMediaTransport != nil {
@@ -324,7 +334,10 @@ func NewEngine(svc *Service, opts EngineOptions) *Engine {
 	e.gate.log = e.log
 	if svc != nil {
 		e.mediaGate = newHostGate(limit)
-		e.mediaGate.limit = func(string) (int, time.Time) {
+		e.mediaGate.limit = func(budget string) (int, time.Time) {
+			if budget == spreadTotal {
+				return spreadTotalConnections, time.Time{}
+			}
 			_, configured, _ := e.tuning()
 			return configured, time.Time{}
 		}
@@ -489,6 +502,7 @@ func (e *Engine) Open(ctx context.Context, releaseID string, payload []byte) (co
 			e.releaseFile(f)
 			return nil, err
 		}
+		f.newPlay()
 	}
 	if !p.IsDirect() && !p.IsPluginProvider() {
 		s.speedAccount = e.svc.entryByID(p.Provider)
@@ -1200,11 +1214,15 @@ type remoteFile struct {
 	edgeCursorKey   string             // provider whose candidates were last probed for this file
 	edgeCursorHost  string             // last actual probe; next wave starts after this host
 	rerouteAt       time.Time          // next link-regeneration wave allowed after a host failure
+	maySpread       bool               // a new play that no server has served yet may move off a full one
+	spread          *spreadSearch      // the search for a quieter server while this title's reads queue
 	rerouteSem      chan struct{}      // one reroute wave at a time; waiters reuse its result
 	discardWhenIdle bool
 	mediaHealthyKey string // a shared cooldown must not interrupt another healthy file
 	mediaPauseKey   string
 	mediaPause      mediaPause
+
+	reserved atomic.Pointer[reservedConn] // taken on the server the play moved to
 
 	delivered      *lru.Cache[int64, struct{}] // guarded by Engine.historyMu
 	bmu            sync.Mutex
@@ -3684,8 +3702,8 @@ func (f *remoteFile) rangeGet(ctx context.Context, start, end int64, urgent bool
 		if relinkFailed || errors.Is(err, errLinkMoved) || errors.Is(err, ErrProviderMediaRefused) {
 			return nil, tm, servedBy{}, err // as a failed link above
 		}
-		if errors.Is(err, errLinkExpired) {
-			lastErr, rerouted = err, true // next attempt relinks at once
+		if errors.Is(err, errLinkExpired) || errors.Is(err, errPlaySpread) {
+			lastErr, rerouted = err, true // next attempt relinks at once, or reads from the new server
 			continue
 		}
 		if err != nil && isAnalysisRead(ctx) && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
@@ -4105,7 +4123,8 @@ type admittedRequest struct {
 	start, end, size int64
 }
 
-// All media requests share the configured budget. The separate host gate
+// All media requests share the configured budget, apart from those of an
+// account that spreads its plays (budget). The separate host gate
 // still enforces the CDN's socket limit and its temporary cooldowns.
 const mediaBudget = "debrid media"
 
@@ -4209,7 +4228,17 @@ fileAdmission:
 		}
 	}
 	preempt, _ := ctx.Value(fetchPreemptKey{}).(context.CancelFunc)
-	host, err := e.gate.acquire(gated(ctx), addr, priorityFor(ctx), preempt)
+	// A new play whose server is full looks for a quieter one while it queues.
+	// Once it has moved, its connection there is kept for it.
+	host, reserved := e.takeReserved(ctx, addr)
+	var err error
+	if !reserved {
+		queued, leave := e.spreadWhileQueued(ctx, addr)
+		host, err = e.gate.acquire(gated(queued), addr, priorityFor(ctx), preempt)
+		if leave(err == nil) {
+			err = errPlaySpread
+		}
+	}
 	if err != nil {
 		<-slots
 		return nil, timing{}, err
@@ -4238,6 +4267,7 @@ fileAdmission:
 		// The new link stands on another host: admit it there and check it
 		// once more. A second move fails this request.
 		host()
+		reserved = false
 		if moved {
 			<-slots
 			return nil, timing{}, errLinkMoved
@@ -4257,14 +4287,17 @@ fileAdmission:
 		<-slots
 		return nil, timing{}, err
 	}
-	shared, err := e.mediaGate.acquire(gated(ctx), mediaBudget, priorityFor(ctx), preempt)
-	if err != nil {
-		host()
-		<-slots
-		return nil, timing{}, err
+	budget := e.budgetOf(ctx, addr)
+	if !reserved {
+		shared, err := e.mediaSlot(gated(ctx), budget, priorityFor(ctx), preempt)
+		if err != nil {
+			host()
+			<-slots
+			return nil, timing{}, err
+		}
+		releaseHost := host
+		host = func() { releaseHost(); shared() }
 	}
-	releaseHost := host
-	host = func() { releaseHost(); shared() }
 	// Bind the first-byte policy after admission, which may replace the link.
 	p, _ := ctx.Value(directKey{}).(Payload)
 	caller, _ := ctx.Value(pluginReadCallerKey{}).(context.Context)
@@ -4386,7 +4419,7 @@ fileAdmission:
 			<-slots
 			return
 		}
-		hedgeShared, ok := e.mediaGate.tryAcquire(mediaBudget)
+		hedgeShared, ok := e.tryMediaSlot(budget)
 		if !ok {
 			hedgeHost()
 			<-slots
@@ -5571,7 +5604,7 @@ func (s *httpSource) noteSlowFilm() {
 	}
 	p, _ := s.f.payload()
 	s.f.e.gate.watchesSlowFilm(dialAddr(p.URL))
-	s.f.e.mediaGate.watchesSlowFilm(mediaBudget)
+	s.f.e.mediaGate.watchesSlowFilm(s.f.e.budget(p, dialAddr(p.URL)))
 }
 
 type refillBatchKey struct{}

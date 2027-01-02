@@ -189,7 +189,7 @@ func (a *App) speedRevision(settings providerSpeedSettings) string {
 	// Labels and source order do not change a provider's connection.
 	settings.usenet.Name, settings.usenet.Priority = "", 0
 	settings.debrid.Name, settings.debrid.Priority = "", 0
-	settings.debrid.ThroughputMbps = 0
+	settings.debrid.ThroughputMbps, settings.debrid.SpreadPlays, settings.debrid.MoreConnections = 0, false, false
 	mac := hmac.New(sha256.New, a.cfg.DerivedKey("provider-speed-revision/v1"))
 	// These provider structs contain scalar settings only.
 	_ = json.NewEncoder(mac).Encode(struct {

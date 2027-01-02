@@ -163,6 +163,13 @@ type DebridProvider struct {
 	Enabled  bool   `json:"enabled"`
 	// ThroughputMbps overrides estimated account capacity (0 measures it).
 	ThroughputMbps uint `json:"throughputMbps,omitempty"`
+	// SpreadPlays lets a new play move to a less busy download server instead
+	// of waiting for a connection to its own. Only TorBox links stand
+	// on several servers; other kinds ignore it.
+	SpreadPlays bool `json:"spreadPlays,omitempty"`
+	// MoreConnections raises the connection limit of each download server of
+	// TorBox, Real-Debrid or AllDebrid. Other kinds ignore it.
+	MoreConnections bool `json:"moreConnections,omitempty"`
 }
 
 // DebridProviderProblem describes an invalid persisted account.

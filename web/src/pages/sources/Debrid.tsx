@@ -64,6 +64,7 @@ import {
 } from "./delivery-choice";
 import { debridMark } from "./marks";
 import {
+  BoolRow,
   OrderButtons,
   RecordDrawer,
   NumRow,
@@ -805,6 +806,28 @@ export function DebridSources({
               onChange={(throughputMbps) => set({ throughputMbps })}
               help={t("0 measures account capacity automatically.")}
             />
+            {draft.kind === "torbox" ? (
+              <BoolRow
+                setting="debrid-spread-plays"
+                label={t("Use a quieter server when one is busy")}
+                value={draft.spreadPlays ?? false}
+                onChange={(spreadPlays) => set({ spreadPlays })}
+                help={t(
+                  "A new play that would wait for a free connection to its TorBox server moves to a less busy one instead. Ether tests that server first. If a connection frees up sooner, the title stays where it is.",
+                )}
+              />
+            ) : null}
+            {["torbox", "realdebrid", "alldebrid"].includes(draft.kind) ? (
+              <BoolRow
+                setting="debrid-more-connections"
+                label={t("Allow more connections per server")}
+                value={draft.moreConnections ?? false}
+                onChange={(moreConnections) => set({ moreConnections })}
+                help={t(
+                  "Raises the limit for each download server from 4 connections to 16 with TorBox, or 32 with Real-Debrid and AllDebrid. The zurg project measured the limit of 32. TorBox recommends 4 or fewer.",
+                )}
+              />
+            ) : null}
             <TextRow
               setting="debrid-name"
               label={t("Name")}

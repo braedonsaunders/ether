@@ -460,7 +460,7 @@ func settingsPolicy(c config.Config) string {
 		for _, p := range d.Providers {
 			if p.Enabled && p.APIKey != "" {
 				p.Name, p.APIKey = "", ""
-				p.ThroughputMbps, p.Priority = 0, 0
+				p.ThroughputMbps, p.Priority, p.SpreadPlays, p.MoreConnections = 0, 0, false, false
 				debrid = append(debrid, p)
 			}
 		}

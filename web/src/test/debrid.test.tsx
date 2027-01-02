@@ -164,6 +164,48 @@ describe("Sources › Debrid", () => {
     expect(await screen.findByRole("button", { name: "Edit AD" }, WAIT)).toBeInTheDocument();
   });
 
+  it("lets only a TorBox account use a quieter server", async () => {
+    const { fake } = renderApp("/sources/debrid");
+    fireEvent.click(await screen.findByRole("button", { name: "Edit TorBox backup" }, WAIT));
+    const name = "Use a quieter server when one is busy";
+    const option = await screen.findByRole("switch", { name });
+    expect(option).not.toBeChecked();
+    fireEvent.click(option);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(calls(fake, "PUT", "/config/debrid")).toHaveLength(1));
+    const body = calls(fake, "PUT", "/config/debrid")[0]!.body as DebridConfig;
+    expect(body.providers![1]).toMatchObject({ id: "tb-1", spreadPlays: true });
+    expect(body.providers![0]).not.toHaveProperty("spreadPlays");
+
+    fireEvent.click(await screen.findByRole("button", { name: "Edit Real-Debrid" }, WAIT));
+    await screen.findByRole("dialog", { name: "Real-Debrid" });
+    expect(screen.queryByRole("switch", { name })).toBeNull();
+  });
+
+  it("saves both TorBox connection options together", async () => {
+    const { fake } = renderApp("/sources/debrid");
+    fireEvent.click(await screen.findByRole("button", { name: "Edit TorBox backup" }, WAIT));
+    const more = await screen.findByRole("switch", { name: "Allow more connections per server" });
+    expect(more).not.toBeChecked();
+    fireEvent.click(more);
+    fireEvent.click(screen.getByRole("switch", { name: "Use a quieter server when one is busy" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(calls(fake, "PUT", "/config/debrid")).toHaveLength(1));
+    const body = calls(fake, "PUT", "/config/debrid")[0]!.body as DebridConfig;
+    expect(body.providers![1]).toMatchObject({ spreadPlays: true, moreConnections: true });
+  });
+
+  it("offers Real-Debrid more connections but no quieter server", async () => {
+    renderApp("/sources/debrid");
+    fireEvent.click(await screen.findByRole("button", { name: "Edit Real-Debrid" }, WAIT));
+    expect(
+      await screen.findByRole("switch", { name: "Allow more connections per server" }),
+    ).not.toBeChecked();
+    expect(
+      screen.queryByRole("switch", { name: "Use a quieter server when one is busy" }),
+    ).not.toBeInTheDocument();
+  });
+
   it("offers Debridge from the server kind list and asks for its service address", async () => {
     const { fake } = renderApp("/sources/debrid");
     fireEvent.click(await screen.findByRole("button", { name: "Add a debrid service" }, WAIT));

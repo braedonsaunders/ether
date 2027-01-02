@@ -430,6 +430,25 @@ export const entries: Record<string, Explain> = {
     suggestion: msg("Leave at 0 to measure automatically unless you know the exact speed."),
     default: msg("0 (measure)."),
   },
+  "debrid-spread-plays": {
+    label: msg("Use a quieter server when one is busy"),
+    summary: msg("Lets a new play move off a TorBox server that other viewers keep busy."),
+    what: msg(
+      "A new play that would wait for a free connection to its TorBox server moves to a less busy one instead. Ether tests that server first. If a connection frees up sooner, the title stays where it is.",
+    ),
+    impact: msg(
+      "Ether then counts its connection limit for each TorBox server separately, so it can open more connections to TorBox in total.",
+    ),
+    default: msg("Off."),
+  },
+  "debrid-more-connections": {
+    label: msg("Allow more connections per server"),
+    summary: msg("Lets more viewers watch from the same download server at once."),
+    what: msg(
+      "Raises the limit for each download server from 4 connections to 16 with TorBox, or 32 with Real-Debrid and AllDebrid. The zurg project measured the limit of 32. TorBox recommends 4 or fewer.",
+    ),
+    default: msg("Off."),
+  },
   "debrid-name": {
     label: msg("Name"),
     summary: msg("The name shown for this debrid account."),
