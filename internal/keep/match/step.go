@@ -1414,7 +1414,11 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 				}
 				r = named
 			}
-			choice := choose(t, r, files, other)
+			folders := other
+			if p.importSizeIdentifiesFile(files) {
+				folders = nil
+			}
+			choice := choose(t, r, files, folders)
 			why, err := p.unfit(t, r, files, choice)
 			if err != nil {
 				return decision{}, "missing", err // nothing else is taken in its place

@@ -1410,3 +1410,35 @@ func TestImportLeavesNothingOnWithoutItsCopy(t *testing.T) {
 		}
 	}
 }
+
+// The server identifies episode two's file by size, even though the
+// catalogue also knows another show by its folder's name.
+func TestImportInAnotherShowsFolder(t *testing.T) {
+	lookup := folderCatalogue(t)
+	hash := hashOf("a")
+	for _, tc := range []struct {
+		name          string
+		first, second int64
+		want          string
+	}{
+		{"exact size", 11, 12, hash},
+		{"changed size", 11, 42, ""},
+		{"ambiguous size", 12, 12, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newArrWorld(t)
+			w.OtherShow = lookup
+			w.term()
+			w.signal(1)
+			w.has(hash, "Signal.S01-GRP", sized("Signal/S01E01.mkv", tc.first), sized("Harbour Lights/S01E02.mkv", tc.second))
+			// Read reports a file of size 12. History supplies its torrent.
+			w.shows[4] = []keep.ImportEpisode{arrEpisode(1, 2, true, 12)}
+			w.came[12] = keep.ImportCopy{Hash: hash}
+			w.begin("sonarr", signalItem(true, keep.Policy{All: true, Future: true}))
+			w.confirm("sonarr", keep.ImportConfirm{})
+			if got := w.of(core.EpisodeKey(5, 1, 2)); got != tc.want || w.left("sonarr") != 0 {
+				t.Fatalf("bound %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

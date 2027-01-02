@@ -225,6 +225,17 @@ func (f *Finder) named(name string) (out []string) {
 	return out
 }
 
+// A size from an import identifies a file only if it is unique.
+// another still checks that the choice took that very file.
+func (p *pass) importSizeIdentifiesFile(files []debrid.KeepFile) bool {
+	if !p.imports || p.size <= 0 {
+		return false
+	}
+	same := func(f debrid.KeepFile) bool { return f.Size == p.size }
+	first := slices.IndexFunc(files, same)
+	return first >= 0 && !slices.ContainsFunc(files[first+1:], same)
+}
+
 // fits looks whether the torrent hash has t's file on an account, by the proof a season's
 // torrent is bound by.
 func (f *Finder) fits(ctx context.Context, out *foundCopies, t *core.Title, hash, name string, now time.Time) (decision, bool, error) {
