@@ -112,6 +112,8 @@ type deliveryTracker struct {
 	count        int
 	lastBytes    int64
 	lastProgress time.Time
+	previewRates [2]float64
+	previewBytes int64
 }
 
 func (d *deliveryTracker) reset() { *d = deliveryTracker{} }
@@ -162,6 +164,12 @@ func (d *deliveryTracker) rates(cur core.SourceDelivery, now time.Time, minSpan 
 		}
 	} else if cur.InFlight > 0 {
 		burst = wall
+	}
+	// Parallel requests can finish together. After a slow reading,
+	// require two good measurements with distinct delivery progress.
+	if burst > 0 && cur.Bytes != d.previewBytes {
+		d.previewRates = [2]float64{burst, d.previewRates[0]}
+		d.previewBytes = cur.Bytes
 	}
 	return
 }
@@ -306,11 +314,15 @@ func remoteSourceBitrate(ps *core.PlaySession) float64 {
 	if protocol != core.ProtocolUsenet && protocol != core.ProtocolTorrent && protocol != core.ProtocolHTTP {
 		return 0
 	}
-	need := mediaBps(ps.Info, ps.Info.Size)
+	return fileBps(ps.Info, ps.Info.Size)
+}
+
+func fileBps(info core.MediaInfo, size int64) float64 {
+	need := mediaBps(info, size)
 	// Container metadata can report a stream bitrate instead of the
 	// file's rate. A copy still needs to read the entire file.
-	if ps.Info.Duration > 0 {
-		need = max(need, float64(ps.Info.Size)/ps.Info.Duration.Seconds())
+	if info.Duration > 0 {
+		need = max(need, float64(size)/info.Duration.Seconds())
 	}
 	return need
 }

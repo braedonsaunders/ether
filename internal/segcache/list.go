@@ -8,12 +8,20 @@ type entry struct {
 	relPrev, relNext *entry
 	rel              *release
 	seg              int
-	size             int64 // payload bytes (file size minus header)
-	lastUsed         int64 // unix nanos; drives LRU order
-	touched          int64 // unix nanos of the last mtime update on disk
-	unverified       bool  // startup accounting has only checked the file size
-	preview          bool  // unused by playback
-	parked           bool  // true while in Cache.parked instead of Cache.lru
+	size             int64   // payload bytes (file size minus header)
+	lastUsed         int64   // unix nanos; drives LRU order
+	touched          int64   // unix nanos of the last mtime update on disk
+	tag              [8]byte // file prefix from a write or verified read
+	tagged           bool
+	unverified       bool // startup accounting has only checked the file size
+	preview          bool // unused by playback
+	parked           bool // true while in Cache.parked instead of Cache.lru
+}
+
+func (e *entry) tagFromHead(head []byte) {
+	if len(head) == len(e.tag) {
+		e.tag, e.tagged = [8]byte(head), true
+	}
 }
 
 // lruList is a nil-terminated intrusive doubly linked list. head is the most

@@ -251,6 +251,16 @@ func (e *Engine) wrapProviderDial(next dialFunc) dialFunc {
 	}
 }
 
+// leavesRoom is connCap.leavesRoom and hostGate.leavesRoom for the service, which
+// also has refused no connection lately. The first try after that belongs to a play.
+func (b *providerMediaBudget) leavesRoom(route mediaRoute) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	s := b.states[route.key]
+	return s == nil || s.retryAt.IsZero() && !s.probing && !time.Now().Before(s.paceUntil) &&
+		s.open+1 < providerConnections && s.requests+1 <= providerConnections-previewRoom
+}
+
 func (e *Engine) finishProviderDial(ctx context.Context, s *providerDialState, route mediaRoute, edge string, recovery, proxied bool, err error) {
 	b := e.providerMedia
 	b.mu.Lock()
@@ -355,6 +365,7 @@ func (e *Engine) knownProviderEdges(ctx context.Context, route mediaRoute, diale
 }
 
 func (e *Engine) admitProviderRequest(ctx context.Context) (func(), error) {
+	e.previewGivesWay()
 	route, _ := ctx.Value(providerMediaKey{}).(mediaRoute)
 	if route.key == "" {
 		return func() {}, nil

@@ -20,7 +20,6 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/retryafter"
 )
 
 const (
@@ -59,6 +58,7 @@ func (e *torBoxHostThrottle) Unwrap() []error {
 }
 
 type torBoxMediaBudget struct {
+	previews  *previewPace
 	mu        sync.Mutex
 	hosts     map[string]*torBoxMediaHost
 	nextSweep time.Time
@@ -389,6 +389,12 @@ func (t torBoxMediaTransport) RoundTrip(req *http.Request) (*http.Response, erro
 		}
 	}}
 	resp, err := t.next.RoundTrip(req.WithContext(httptrace.WithClientTrace(ctx, trace)))
+	var now, until time.Time
+	var named bool
+	if mediaRefused(resp) {
+		now = t.now()
+		until, named = b.previews.refused(config.DebridTorBox, resp, now)
+	}
 	if cause := context.Cause(ctx); cause != nil {
 		if resp != nil {
 			resp.Body.Close()
@@ -408,12 +414,6 @@ func (t torBoxMediaTransport) RoundTrip(req *http.Request) (*http.Response, erro
 		return resp, nil
 	}
 
-	now := t.now()
-	delay, named := retryafter.Parse(resp.Header.Get("Retry-After"), now, 0)
-	if !named {
-		delay = torBoxHostCooldown
-	}
-	until := now.Add(delay)
 	b.mu.Lock()
 	// Sweep can retire a host while a very long request is in flight.
 	// Apply its response to whichever state currently owns the hostname.
@@ -570,16 +570,19 @@ func (e *Engine) doMediaRequest(hc *http.Client, req *http.Request) (*http.Respo
 		return nil, err
 	}
 	client := *hc
-	if route.key == config.DebridTorBox {
+	mode, _ := req.Context().Value(fetchModeKey{}).(fetchMode)
+	if route.key == config.DebridTorBox && mode != fetchPreview { // a preview does not queue with the plays
 		atConnection := e.ownedPrimary && (hc == e.hc || hc == e.hcReplay || req.Context().Value(speedDialKey{}) != nil) ||
 			e.ownedHedge && (hc == e.hedge || hc == e.hedgeReplay)
 		client = *e.torBoxMedia.client(hc, e.now, atConnection, e.noteMediaRequest)
 	} else {
-		next := hc.Transport
-		if next == nil {
-			next = defaultMediaTransport
+		if mode != fetchPreview { // previewTransport counts only sends
+			next := hc.Transport
+			if next == nil {
+				next = defaultMediaTransport
+			}
+			client.Transport = mediaRequestLogger{next, e}
 		}
-		client.Transport = mediaRequestLogger{next, e}
 		if route.key == config.DebridDebrider {
 			authenticated, err := debriderMediaClient(&client, req, key)
 			if err != nil {

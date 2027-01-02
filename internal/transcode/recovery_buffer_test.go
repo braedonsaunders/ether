@@ -221,3 +221,25 @@ func TestBufferedReplacementStartsWhileOldMediaRemainsPlayable(t *testing.T) {
 		t.Fatal("preparation advanced viewer")
 	}
 }
+
+func TestPreviewBufferAtViewer(t *testing.T) {
+	s := &Session{segDur: 2 * time.Second, total: 20, lastReq: 6, proto: core.ProtocolDASH}
+	s.dash = &dashState{reps: []dashRep{{Kind: "video"}, {Kind: "audio"}}}
+	s.done = []map[int]bool{{4: true, 5: true, 6: true}, {3: true, 4: true, 5: true, 6: true}}
+	s.completedDeliveries = map[int]map[int]bool{0: {2: true, 3: true}, 1: {2: true}}
+	check := func(end time.Duration) {
+		t.Helper()
+		b := s.PreviewBuffer(5 * time.Second)
+		if b.Position != 4*time.Second || b.ReadyUntil != end {
+			t.Fatal(b)
+		}
+	}
+	check(14 * time.Second)
+	delete(s.done[1], 4)
+	check(8 * time.Second)
+	delete(s.completedDeliveries[0], 3)
+	check(6 * time.Second)
+	if b := s.RecoveryBuffer(); b.Position != 12*time.Second || b.ReadyUntil != 14*time.Second {
+		t.Fatalf("changed recovery: %+v", b)
+	}
+}

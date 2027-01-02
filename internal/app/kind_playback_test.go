@@ -636,3 +636,52 @@ func TestStopEndsWrappedDebridFetchingWhileCacheReadIsStalled(t *testing.T) {
 		t.Errorf("%d requests reached the CDN after the viewer stopped", got)
 	}
 }
+
+type fillingKindSource struct {
+	*fakeDebridKindSource
+	delivered *[2]int64
+}
+
+func (s fillingKindSource) FillPreview(_ context.Context, off, length int64) (core.PreviewCost, error) {
+	return core.PreviewCost{Requests: 1, Asked: length, Received: off}, core.ErrPreviewBusy
+}
+func (s fillingKindSource) DeliveredToPlay(off, length int64) { *s.delivered = [2]int64{off, length} }
+
+// A wrapped play still returns delivered pieces to the ordinary cache.
+func TestKindSourceKeepsPreviewDelivery(t *testing.T) {
+	inner := &fakeDebridKindSource{data: []byte("0123456789"), releaseID: "r"}
+	var delivered [2]int64
+	media := &frontend.KindMedia{ReaderAt: inner, MediaSource: fillingKindSource{inner, &delivered}, Size: 10}
+	wrapped := wrapKindMediaSource(media, "other")
+	wrapped.(core.PreviewDelivery).DeliveredToPlay(5, 6)
+	if delivered != [2]int64{5, 6} {
+		t.Fatal(delivered)
+	}
+	if _, ok := wrapped.(core.PreviewFiller); ok {
+		t.Fatal("wrapper can fetch")
+	}
+}
+
+func TestKindSourceKeepsPreviewGate(t *testing.T) {
+	svc := debrid.NewService(config.Debrid{Providers: []config.DebridProvider{{ID: "account", Kind: config.DebridRealDebrid, Enabled: true, APIKey: "fixture"}}}, debrid.Options{})
+	eng := debrid.NewEngine(svc, debrid.EngineOptions{})
+	defer eng.Close()
+	payload := debrid.Payload{Provider: "account", Kind: config.DebridRealDebrid, InfoHash: "0123456789012345678901234567890123456789", Path: "film.mkv", Size: 100, URL: "https://media.example/film", Expires: time.Now().Add(time.Hour)}
+	src, err := eng.Open(t.Context(), "film", payload.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	media := &frontend.KindMedia{ReaderAt: src, MediaSource: src, Size: src.Size()}
+	wrapped := wrapKindMediaSource(media, "other")
+	gate, ok := wrapped.(core.PreviewServiceReporter)
+	if !ok || gate.PreviewService() != config.DebridRealDebrid {
+		t.Fatalf("lost preview capability on %T", wrapped)
+	}
+	if _, ok := wrapped.(core.PreviewSource); ok {
+		t.Fatal("plugin can fetch")
+	}
+	if _, ok := wrapped.(core.SourceDeliveryReporter); ok {
+		t.Fatal("changed ordinary playback speed tracking")
+	}
+}

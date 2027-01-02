@@ -23,7 +23,12 @@ type mediaRequestLogger struct {
 
 func (t mediaRequestLogger) RoundTrip(req *http.Request) (*http.Response, error) {
 	t.e.noteMediaRequest(req)
-	return t.next.RoundTrip(req)
+	resp, err := t.next.RoundTrip(req)
+	if mediaRefused(resp) {
+		route, _ := req.Context().Value(providerMediaKey{}).(mediaRoute)
+		t.e.previewPace.refused(route.key, resp, t.e.now())
+	}
+	return resp, err
 }
 
 func (e *Engine) noteMediaRequest(req *http.Request) {

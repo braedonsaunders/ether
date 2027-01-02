@@ -56,7 +56,8 @@ func (a *App) waitForPreviewCapacity(ctx context.Context, pointed bool) (context
 }
 
 // previewsAhead has the worker for previews nobody has asked for make them from
-// what playback has brought here, while nothing else needs the processor.
+// what playback has brought here. Fetch stays unset until fetching missing
+// pieces has been measured on a small server.
 func (a *App) previewsAhead(c config.Config) transcode.PreviewAhead {
 	return transcode.PreviewAhead{
 		Spacing: a.previewSpacing(c),
@@ -67,6 +68,7 @@ func (a *App) previewsAhead(c config.Config) transcode.PreviewAhead {
 		WatchPlayback: a.playback.WatchPreviewAhead,
 		HeldParts:     func(input string) int { return a.playback.HeldParts(input) },
 		Held:          func(input string) (func(time.Duration) bool, bool) { return a.playback.HeldPreviews(input) },
+		Playing:       a.playback.PreviewPlaying,
 		HeldInput: func(ctx context.Context, input string, at time.Duration) (string, func(), error) {
 			return a.playback.HeldPreviewInput(ctx, input, at)
 		},
