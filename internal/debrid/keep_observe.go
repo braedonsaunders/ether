@@ -714,7 +714,10 @@ func (s *Service) LastKeepReading(providerID, add string) (o Observation, ok boo
 // ObserveKeepAccount reads just the scheduled listing, under the same
 // policy and background limits as the full account walk.
 func (s *Service) ObserveKeepAccount(ctx context.Context, providerID string, clock func(context.Context) (time.Time, error)) Observation {
-	e := s.entryByID(providerID)
+	return s.observeOneAccount(ctx, s.entryByID(providerID), providerID, clock)
+}
+
+func (s *Service) observeOneAccount(ctx context.Context, e *entry, providerID string, clock func(context.Context) (time.Time, error)) Observation {
 	if e == nil || !keepPolicies[e.config().Kind].lists {
 		return Observation{ProviderID: providerID, Err: ErrUnsupported}
 	}

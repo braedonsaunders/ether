@@ -1506,6 +1506,142 @@ whether it is out and can be played, `kept` how Keep stands with it:
   makes room for what somebody follows.
 - The entries can be two minutes old. `kept` is read for each answer.
 
+## Debrid account backups
+
+Back up the list of torrents a debrid account holds, and put back what is
+missing. Nothing here removes anything from an account.
+
+Only the signed-in owner can use these routes. Administrators and owner API
+tokens get HTTP 403, since a backup is an export of the account. Send the write
+headers described above and JSON bodies.
+
+| Request | Body | Result |
+| --- | --- | --- |
+| `GET /ether/api/debrid/accounts` | | `accounts` in use, each with `id`, `name` and `service`. `noBackup` and `noRestore` are there when one is not possible, with a `code` and a `message` to show |
+| `POST /ether/api/debrid/backups` | `account` | HTTP 201 with the new backup |
+| `GET /ether/api/debrid/backups` | | `backups`, newest first |
+| `GET /ether/api/debrid/backups/{id}` | | The backup file |
+| `POST /ether/api/debrid/backups/import` | The file | HTTP 201 with the stored backup |
+| `POST /ether/api/debrid/backups/{id}/plan` | `account` | What putting it back would do |
+| `POST /ether/api/debrid/restore` | `token`, `rows`, `allowDownloads` | HTTP 202 with the state of the restore |
+| `GET /ether/api/debrid/restore` | | The state of the restore |
+| `GET /ether/api/debrid/restore/rows` | | `rows` with what became of each chosen row. Takes `after` and `limit` (up to 2,000), and returns `next` when more follow |
+| `POST /ether/api/debrid/restore/stop` | | Ends the restore |
+
+### Back up
+
+```sh
+curl --fail-with-body -H 'X-Ether-Request: 1' -H 'Content-Type: application/json' \
+  -d '{"username":"...","password":"..."}' "$ETHER_URL/ether/api/auth/local"      # {"token":"..."}
+
+curl --fail-with-body -H "Authorization: Bearer $TOKEN" -H 'X-Ether-Request: 1' \
+  -H 'Content-Type: application/json' -d '{"account":"torbox-1"}' "$ETHER_URL/ether/api/debrid/backups"
+
+curl --fail-with-body -H "Authorization: Bearer $TOKEN" \
+  -o backup.json "$ETHER_URL/ether/api/debrid/backups/$BACKUP_ID"
+```
+
+The account is read once, for at most 20 seconds, and the request waits for it.
+A backup holds at most 16,000 torrents and stays on the server that took it, for 7
+days. One that is taken before a removal (`pre-delete`) stays for 90.
+It has `id`, `reason` (`manual`, or `import` for an uploaded file),
+`complete`, `createdAt` and `expiresAt`. The answer to a new one also has
+`items`. `complete` is false when the list came in part or a row could not be
+read, and always for an uploaded file. The file is a JSON list whose rows start
+with `filename` and `hash`.
+
+### Put back
+
+A page makes these calls in this order:
+
+1. `GET accounts`, and `GET restore` in case one is running. When an account has
+   `noRestore`, show its message.
+2. `POST backups/{id}/plan`. It reads the account and sends nothing to it. Each
+   of the `rows` has an `index`, a `name`, a `hash`, an `action`, `canChoose` and
+   sometimes a `reason`. `actions` counts them. The `token` is good until
+   `expiresAt`, five minutes later. While Ether may not add to the account there
+   is a `noRestore` in its place.
+3. Let the owner choose rows with `canChoose`. When `needsAgreement` is true,
+   ask whether this restore may start downloads: the service downloads what it
+   no longer has in its cache, and downloads are off on this server.
+4. `POST restore` with the `token`, the indexes in `rows`, and `allowDownloads`
+   if the owner agreed. It answers at once.
+5. `GET restore` every few seconds until `state` is no longer `running`,
+   `waiting` or `stopping`. `outcomes` counts the chosen rows, `sent` the adds
+   that left, `remaining` the rows that are not decided. Services allow few adds
+   in a short time, so a long restore waits in between and goes on by itself at
+   `goesOnAt`. Without a known count, as in `none` and `interrupted`, `sent`,
+   `remaining` and `outcomes` are left out.
+
+| State | Meaning |
+| --- | --- |
+| `none` | No restore is running, and none has run since the server started |
+| `running`, `waiting`, `stopping` | One is under way |
+| `finished` | Every chosen row has its outcome |
+| `stopped` | The owner ended it with rows left |
+| `failed` | `error` says why it ended with rows left |
+| `interrupted` | The server ended while it ran. It does not go on by itself |
+
+A `stopped` or `failed` restore usually has a `token` until `expiresAt`. Send it
+to `POST restore` without `rows` to go on with the rows that are left. A newer
+plan of the same backup ends it, also one that has no `token`. The agreement to downloads stays. Every
+start uses its token up, and a restore that is stopped gives a new one. A restore
+also ends with `nothing_changes` when the rows that are left have not changed
+for about four hours.
+
+An outcome is `pending`, `added`, `present`, `unfinished`, `unavailable`,
+`partial`, `refused`, `private`, `failed`, `unclear`, `waiting for its files`,
+`files still to be chosen`, `added, not read yet`, `asked, not clear yet` or
+`not there any more`. Show one you do not know as it is. A row that a restore added is
+not added again: when the item it was to go on with was taken away meanwhile, the row
+ends with `not there any more`. An answer about the account (a limit, a login, no room)
+decides no row. `asked, not clear yet` is such a row whose add was sent: the restore
+looks for it in a list that it reads a few minutes later, and sends it again only when
+it is not there. `unclear` means that an add was sent and its answer never came. It is sent
+again only once a later list of the account shows the torrent missing. `partial`, also
+as an `action`, means that the account holds the torrent finished, but with only part of
+its files. Nothing is sent for it, since Real-Debrid takes no second choice of files: remove
+the item there, then restore it.
+
+**After a restart** the plan and the restore are gone and the backups are still
+there. `GET restore` says `interrupted` when a restore was under way, until the
+next restore ends or `POST restore/stop`. Make a new plan: what is back shows as
+`present`. An add whose answer never came is sent again only once a later list of
+the account shows the torrent missing. A service whose list is late can get
+the same torrent twice.
+
+The audit log then lists what was recorded. The entry of the last request before
+the server ended may be missing.
+
+The audit log has an entry, under `provider`, for each torrent that was sent, had
+its files chosen or is back, with its name, hash, account and outcome. It is
+written before the next request. When that fails the restore ends with
+`not_recorded`, and `notRecorded` in its state is the row. Only the signed-in
+owner sees the name and the hash. Other readers of the log see the account, the
+time and the outcome, and cannot find an entry by its name or hash.
+
+| Status | Code | When |
+| --- | --- | --- |
+| 400 | `invalid_request`, `invalid_choice`, `invalid_backup` | A body, a choice of rows or a file that cannot be used |
+| 403 | `owner_required` | Not the signed-in owner |
+| 404 | `not_found`, `account_not_found` | The backup or the account is not there |
+| 409 | `adds_off` | Ether may not add torrents to the account yet. The token stays good |
+| 409 | `downloads_need_agreement` | Send `allowDownloads`. The token stays good |
+| 409 | `restore_running` | One restore runs at a time on a server |
+| 409 | `not_supported`, `cluster`, `backups_full`, `too_many_items`, `too_many_plans`, `same_id` | The message says what is not possible |
+| 410 | `plan_expired` | The token was used, replaced or is too old, or a restore ran or a newer plan was made while the plan was read |
+| 413 | `backup_size` | The file has more than 32 MB |
+| 502 | `sign_in`, `account_unreadable` | The service refused the key, or its list could not be read |
+| 503 | `account_busy` | The account is in use or paused, or the service did not answer in time. Try again after `Retry-After` |
+| 503 | `unavailable`, `stopping` | The server cannot do it now |
+| 500 | `not_noted` | The restore could not be noted in the data directory. The token stays good |
+| 500 | `backups_unreadable` | The folder of the backups cannot be read |
+| 500 | `account_failed` | Any other failure |
+
+A `failed` restore carries the same codes, `account_changed` when the key opens
+another account than the plan's, `not_recorded`, or `restore_crashed`. After
+`account_changed` and `restore_crashed` there is no token: make a new plan.
+
 ## Manage viewers
 
 These writes use a full owner API token. Paired MCP clients with full access

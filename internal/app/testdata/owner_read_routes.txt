@@ -6,6 +6,11 @@
 # mount: delegates to the extension or an explicit method dispatcher.
 # protocol: a separately authenticated machine-client protocol or diagnostic listener.
 # shell: console SPA, canonical path or fallback response.
+admin/account_api.go debridAccountRoutes GET /api/debrid/accounts | read
+admin/account_api.go debridAccountRoutes GET /api/debrid/backups | read
+admin/account_api.go debridAccountRoutes GET /api/debrid/backups/{id} | read
+admin/account_api.go debridAccountRoutes GET /api/debrid/restore | read
+admin/account_api.go debridAccountRoutes GET /api/debrid/restore/rows | read
 admin/admin.go routes * / | shell
 admin/admin.go routes * /api/ | shell
 admin/admin.go routes GET /api/admins | read

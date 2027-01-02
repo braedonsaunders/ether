@@ -221,6 +221,8 @@ func openAPIOperation(rt route.Route, path, scope string) map[string]any {
 		operation["summary"] = "Resume viewer access"
 	case ownerAPISpecPath:
 		operation["summary"] = "Download the OpenAPI document"
+	default:
+		describeAccountOperation(rt.Method, rt.Pattern, operation)
 	}
 	if len(parameters) > 0 {
 		operation["parameters"] = parameters
