@@ -1179,16 +1179,20 @@ func pluginSourceCandidate(c core.SourceCandidate) core.SourceCandidate {
 func pluginSourceError(err error) error {
 	var invalid *ValidationError
 	var limit *RateLimitError
+	var busy *core.JobsBusyError
 	if errors.As(err, &invalid) {
 		return invalid
 	}
 	if errors.As(err, &limit) {
 		return limit
 	}
+	if errors.As(err, &busy) {
+		return busy
+	}
 	for _, public := range []error{
 		context.DeadlineExceeded, context.Canceled, ErrNotFound, ErrPermissionDenied,
 		core.ErrBudgetExhausted, core.ErrIndexerHostBusy, core.ErrReleaseRejected, core.ErrSourceUnavailable,
-		core.ErrNotCached, core.ErrNotAvailable,
+		core.ErrNotCached, core.ErrNotAvailable, core.ErrJobsBusy,
 	} {
 		if errors.Is(err, public) {
 			return public

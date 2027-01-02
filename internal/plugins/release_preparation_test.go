@@ -124,6 +124,33 @@ func TestReleasePreparationTellsBusyFromStarted(t *testing.T) {
 	}
 }
 
+// The calling plugin reads jobs_busy from sources.resolve, which hides every
+// backend error it does not know.
+func TestReleaseFilesTellTheCallerJobsAreBusy(t *testing.T) {
+	env, id, started, _ := preparationEnv(t)
+	caller := installContent(t, env)
+	env.m.SetKindBackends(KindBackends{
+		ResolveSourcesResult: func(_ context.Context, _ string, q core.SourceQuery) (core.SourceResolveResult, error) {
+			err := env.m.StartReleasePreparation(id, q.Candidate.PluginRelease.ID, json.RawMessage(releasePending))
+			return core.SourceResolveResult{Started: errors.Is(err, core.ErrPreparing)}, err
+		},
+	})
+	for i := range ResolverJobConcurrency {
+		if err := env.m.StartReleasePreparation(id, fmt.Sprint("r", i), json.RawMessage(releasePending)); !errors.Is(err, core.ErrPreparing) {
+			t.Fatalf("release %d: %v", i, err)
+		}
+		receive(t, started, "a job to start")
+	}
+
+	bridge := hostBridge{h: env.m.HostFor(caller.ID)}
+	query := fmt.Sprintf(`[{"kind":"release_files","candidate":{"title":"Late","pluginRelease":{"plugin":%q,"id":"late"}}}]`, id)
+	_, err := bridge.CallHost(t.Context(), "sources.resolve", json.RawMessage(query))
+	var fault *wasm.Fault
+	if !errors.As(err, &fault) || fault.Code != "jobs_busy" || fault.RetryAfterSec != 3 || fault.Message == "" {
+		t.Fatalf("release_files with every job running = %+v (%v), want jobs_busy after 3 s", fault, err)
+	}
+}
+
 func TestReleasePreparationManyAsksRunOneJob(t *testing.T) {
 	env, id, started, _ := preparationEnv(t)
 	const asks = 200
