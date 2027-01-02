@@ -185,10 +185,18 @@ func removal(r *http.Request) bool {
 // permission the account lacks and an empty list prove nothing about the
 // content: the add stays open and the job waits with its reason.
 func TestUnusableOnResume(t *testing.T) {
+	lookup := folderCatalogue(t)
+	const both = "Signal S01 + Harbour Lights S01/"
+	pack := func(folder string) string {
+		return fmt.Sprintf(`{"id":"77","hash":"%s","status":"waiting_files_selection","files":[{"id":1,"path":"/%sSignal/S01E01.mkv","bytes":1000000000},{"id":2,"path":"/%s%s/S01E02.mkv","bytes":1000000000}],"links":[]}`, rankedHash(0), both, both, folder)
+	}
+	other := pack("Harbour Lights")
 	for _, tc := range []struct {
 		name, info, state, stop string
 		ended                   bool // a pick then says stop, any other job nothing
 	}{
+		{"other show", other, "permission", "", true},
+		{"language folder", pack("English"), "permission", "permission denied", false},
 		{"files are not the title", waitingItem("Signal.S01E05.mkv"), "permission", "", true},
 		{"the provider blocks the file", waitingItem("Signal.S01E02.mkv"), "selection-denied", keep.StopBlocked, true},
 		{"the provider denies permission", waitingItem("Signal.S01E02.mkv"), "permission", "permission denied", false},
@@ -198,6 +206,8 @@ func TestUnusableOnResume(t *testing.T) {
 			t.Run(fmt.Sprint(tc.name, " picked ", picked), func(t *testing.T) {
 				ctx := t.Context()
 				s, j := execution(t)
+				s.OtherShow = lookup
+				s.Title = signalTitle
 				if picked {
 					j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(rankedRows(1)[0]).encode()
 					j = must(s.Store.UpdateJob(ctx, j))
@@ -209,8 +219,13 @@ func TestUnusableOnResume(t *testing.T) {
 					if removal(r) {
 						deletes++
 					}
-					if !resumed && r.URL.Path == "/torrents/selectFiles/77" {
-						return nil, errors.New("connection lost")
+					if r.URL.Path == "/torrents/selectFiles/77" {
+						if !resumed {
+							return nil, errors.New("connection lost")
+						}
+						if !picked && tc.info == other {
+							t.Error("selected the other show's file")
+						}
 					}
 					if resumed && r.URL.Path == "/torrents/info/77" {
 						return &http.Response{Request: r, StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(tc.info))}, nil
@@ -233,6 +248,9 @@ func TestUnusableOnResume(t *testing.T) {
 				j = finish(t, s, j, s.NewPass().Run(ctx, j))
 				open := must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))
 				ended, stop := tc.ended, tc.stop
+				if picked && tc.info == other {
+					ended, stop = false, "permission denied"
+				}
 				if ended && !picked {
 					stop = ""
 				}

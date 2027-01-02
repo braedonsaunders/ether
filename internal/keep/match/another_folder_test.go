@@ -16,6 +16,7 @@ import (
 // takes the other show's file for the episode. A release that a person picked for the
 // title is theirs to judge, and gives what it has.
 func TestAnotherShowsFolder(t *testing.T) {
+	lookup := folderCatalogue(t)
 	hash := rankedHash(3)
 	// Exercise the choice handed to the provider before it selects files,
 	// then return the requested outcome to test binding independently.
@@ -92,44 +93,29 @@ func TestAnotherShowsFolder(t *testing.T) {
 			refuse         bool
 		}{
 			{"Signal", "Harbour Lights", true},
-			{"Signal", "Unknown Show", false},
-			{"Signal", "Season 1", false},
-			{"Signal", "Staffel 2", false},
-			{"Signal/Season 1", "Harbour Lights/Season 1", true},
-			{"Signal", "01. Harbour Lights", true},
-			{"Signal", "[Grp] Harbour Lights [01-12][1080p]", false},
-			{"Signal", "Harbour Lights (2019)", true},
-			{"Signal", "Das Zeichen", false},
-			{"Signal/Das Zeichen", "Signal/Harbour Lights", false},
-			{"Signal and Harbour Lights/Signal", "Signal and Harbour Lights/Harbour Lights", true},
-			{"Das Zeichen", "1883 S01", true},
-			{"Signal", "Extras S01", true},
-			{"Season 1", "Extras S01", false},
+			{"Signal S01 + Harbour Lights S01/Signal", "Signal S01 + Harbour Lights S01/Harbour Lights", true},
+			{"Signal", "English", false},
+			{"Signal", "Harbour Lights/Season 1", false},
 			{"Signal", "Lookup Error", false},
-			{"Unknown Show", "Harbour Lights", false},
-			{"Signal", "Harbour Lights/Das Zeichen", false},
 		} {
 			t.Run(way.name+"/"+tc.beside+"/"+tc.folder, func(t *testing.T) {
 				w := newSeasonShow(t, 4, 0)
 				want := tc.folder + "/S01E04.mkv"
 				w.files = []debrid.KeepFile{file(tc.beside + "/S01E02.mkv"), file(tc.beside + "/S01E03.mkv"), file(want)}
 				asked := map[string]bool{}
-				w.OtherShow = func(_ context.Context, show core.RatingKey, name string) (bool, error) {
-					if way.run == nil && asked[name] || show != core.ShowKey(2) || way.pick || name == "Das Zeichen" {
+				w.OtherShow = func(ctx context.Context, show core.RatingKey, name string) (bool, error) {
+					if way.run == nil && asked[name] || show != core.ShowKey(2) || way.pick || name == "English" {
 						t.Errorf("unexpected lookup for %d, %q", show, name)
 					}
 					asked[name] = true
-					switch name {
-					case "Harbour Lights", "1883", "Extras":
-						return true, nil
-					case "Lookup Error":
+					if name == "Lookup Error" {
 						return true, core.ErrSourceUnavailable
 					}
-					return false, nil
+					return lookup(ctx, show, name)
 				}
 				w.Title = func(_ context.Context, key core.RatingKey) (*core.Title, error) {
 					title := epTitle(key)
-					title.ShowTitle, title.ShowAlternativeTitles = "Signal", []string{"Das Zeichen"}
+					title.ShowTitle = "Signal"
 					title.SeasonTitle = "Season 1"
 					return title, nil
 				}

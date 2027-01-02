@@ -99,11 +99,7 @@ func anotherShow(file string, t *core.Title, r core.Release, files []debrid.Keep
 	if name == "" {
 		return false
 	}
-	known := []string{releaseparse.Parse(r.Name).Title, debrid.KeepFileShow(r.Name), t.ShowTitle, t.ShowOriginalTitle, t.ShowEnglishTitle, t.SeasonTitle}
-	known = append(known, t.ShowAlternativeTitles...)
-	if r.Target != nil {
-		known = append(known, r.Target.ShowTitles...)
-	}
+	_, known := debrid.KeepShowNames(r, t)
 	is := func(name string) func(string) bool {
 		return func(title string) bool { return title != "" && releaseparse.TitlesMatch(name, title) }
 	}

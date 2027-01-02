@@ -464,3 +464,17 @@ func TestBetterEpisodes(t *testing.T) {
 		})
 	}
 }
+
+func TestBetterEpisodesFolders(t *testing.T) {
+	w := betterShow(t, 6)
+	w.OtherShow = folderCatalogue(t)
+	w.Title = signalTitle
+	const both = "Signal S01 + Harbour Lights S01/"
+	w.files[0] = file(both + "Signal/S01E01.mkv")
+	w.files[3] = file(both + "Harbour Lights/S01E04.mkv")
+	w.files[4] = file(both + "English/S01E05.mkv")
+	got := must(w.improve(6))
+	if got[4] != keep.FilledAbsent || got[5] != keep.FilledBound {
+		t.Fatalf("upgraded %v", got)
+	}
+}

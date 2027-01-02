@@ -51,21 +51,16 @@ func KeepFileShow(file string) string {
 	return strings.Join(words, " ")
 }
 
-// The show's own titles count even when they are just a number. A
-// release or a season may also give an alias, or just say "Season 1".
-func showNames(rel core.Release, t *core.Title) (listed, known []string) {
-	listed = append([]string{t.ShowTitle, t.ShowOriginalTitle, t.ShowEnglishTitle}, t.ShowAlternativeTitles...)
-	known = listed
-	aliases := []string{releaseparse.Parse(rel.Name).Title, t.SeasonTitle}
-	if rel.Target != nil {
-		aliases = append(aliases, rel.Target.ShowTitles...)
+// KeepShowNames returns the titles by which a sibling can be recognized
+// and all names that can protect a file. PackTitles are never evidence.
+func KeepShowNames(rel core.Release, t *core.Title) (titles, all []string) {
+	titles = []string{t.ShowTitle, t.ShowOriginalTitle, t.ShowEnglishTitle, t.SeasonTitle, releaseparse.Parse(rel.Name).Title, KeepFileShow(rel.Name)}
+	titles = append(titles, t.ShowAlternativeTitles...)
+	if rel.Target == nil {
+		return titles, titles
 	}
-	for _, name := range aliases {
-		if name != "" && !releaseparse.SaysNoTitle(name) {
-			known = append(known, name)
-		}
-	}
-	return listed, known
+	titles = append(titles, rel.Target.ShowTitles...)
+	return titles, append(titles, rel.Target.PackTitles...)
 }
 
 func titled(name string, titles []string) bool {
@@ -74,37 +69,67 @@ func titled(name string, titles []string) bool {
 	})
 }
 
+// Only a title can identify either side of the split. A language,
+// season label or number cannot, even when it is also a show's title.
+func folderTitle(folder string) string {
+	name := releaseparse.Parse(folder).Title
+	if releaseparse.SaysNoTitle(folder) || releaseparse.SaysNoTitle(name) ||
+		releaseparse.KnownLanguage(folder) || releaseparse.KnownLanguage(name) {
+		return ""
+	}
+	return name
+}
+
 // Where two video paths part, one folder must name the wanted show
-// and the chosen file's folder must name another show in the catalogue.
+// and the chosen file's folder must name another indexed show. Even
+// generic names of the wanted show or season protect the file below
+// the split. A shared parent protects only if it does not name both.
 func ofAnotherShow(file string, files []File, rel core.Release, t *core.Title, other OtherShow) bool {
 	own := foldersOf(file)
 	if len(own) == 0 || KeepFileShow(file) != "" {
 		return false
 	}
-	listed, known := showNames(rel, t)
-	matches := func(folder string, titles []string) bool {
-		return titled(folder, titles) || titled(releaseparse.Parse(folder).Title, titles)
+	titles, all := KeepShowNames(rel, t)
+	var wanted releaseparse.TitleNames
+	wanted.Add(all...)
+	protects := func(name string) bool {
+		return wanted.MayName(name) || titled(name, all) || titled(releaseparse.Parse(name).Title, all)
 	}
-	// A release may name both shows. Only the show's own titles settle
-	// whose folder a common parent is.
-	if slices.ContainsFunc(own, func(folder string) bool { return matches(folder, listed) }) {
+	if protects(path.Base(keepPath(file))) {
 		return false
 	}
-	wanted := func(folder string) bool { return matches(folder, known) }
+	proof := make(map[string]bool)
+	sibling := func(folder string) bool {
+		if ok, seen := proof[folder]; seen {
+			return ok
+		}
+		name := folderTitle(folder)
+		ok := name != "" && (titled(folder, titles) || titled(name, titles))
+		proof[folder] = ok
+		return ok
+	}
 	checked := make([]bool, len(own))
 	for _, f := range files {
 		beside, n := foldersOf(f.Path), 0
 		for n < min(len(own), len(beside)) && own[n] == beside[n] {
 			n++
 		}
-		if n == len(own) || n == len(beside) || checked[n] || !isVideo(f.Path) || !wanted(beside[n]) {
+		if n == len(own) || n == len(beside) || checked[n] || !isVideo(f.Path) || !sibling(beside[n]) {
 			continue
 		}
 		checked[n] = true
-		if slices.ContainsFunc(own[n:], wanted) {
+		name := folderTitle(own[n])
+		if name == "" || slices.ContainsFunc(own[n:], protects) {
 			continue
 		}
-		if name := releaseparse.Parse(own[n]).Title; name != "" && other(t.EpisodeShowKey(), name) {
+		var candidate releaseparse.TitleNames
+		candidate.Add(name)
+		if candidate.MayName(t.SeasonTitle) || slices.ContainsFunc(own[:n], func(parent string) bool {
+			return protects(parent) && !candidate.MayName(parent)
+		}) {
+			continue
+		}
+		if other(t.EpisodeShowKey(), name) {
 			return true
 		}
 	}

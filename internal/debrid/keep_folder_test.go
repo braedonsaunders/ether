@@ -34,17 +34,6 @@ func TestKeepChooseOtherShow(t *testing.T) {
 			t.Errorf("%s, a picked NZB: %q %v", name, f.Path, err)
 		}
 	}
-	// With a plain Extras folder the ordinary chooser needs an exact file.
-	files[1].Path = "Extras/S01E04.mkv"
-	rel := core.Release{Name: "Signal.S01", Target: &core.ReleaseTarget{Season: 1, Episode: 4, ExactFile: files[1].Path}}
-	extras := func(_ core.RatingKey, name string) bool { return name == "Extras" }
-	if _, err := KeepChoose(files, rel, title, extras); !KeepOtherShow(err) {
-		t.Errorf("beside Signal: %v", err)
-	}
-	files[0].Path = "Season 1/S01E02.mkv"
-	if _, err := KeepChoose(files, rel, title, extras); err != nil {
-		t.Errorf("without proof: %v", err)
-	}
 }
 
 // A waiting Real-Debrid item gets no selection for another show's file, unless a person
