@@ -167,13 +167,15 @@ func (s Sources) bindEpisodes(ctx context.Context, show int64, seen keep.SeasonS
 	var items []taken
 	read, there, worse := false, map[int64]bool{}, map[int64]bool{}
 	unjudged := map[int64]keep.Filled{} // since the files are being read
+	other := s.OtherShow.folders(ctx)
 	partly, unread := p.heldItems(debrid.WithKeepRequests(ctx, maxDetails), held, func(it heldItem) func() bool {
 		read = true
 		var here []*found
 		var rest []want
 		for _, w := range open {
 			f := &found{want: w}
-			if !f.addItem(w.title, w.row, it.on, it.id, it.files, now, keep.Marked{}, false) || namedOtherwise(f.binding.FilePath, w.title, w.row, it.files) {
+			choice := choose(w.title, w.row, it.files, other)
+			if !f.addItem(w.title, w.row, it.on, it.id, choice, now, keep.Marked{}) || namedOtherwise(f.binding.FilePath, w.title, w.row, it.files) {
 				rest = append(rest, w)
 				continue
 			}

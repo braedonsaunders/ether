@@ -49,7 +49,7 @@ func TestKeepFilesUnusable(t *testing.T) {
 				for _, target := range []*core.ReleaseTarget{nil, {ExactFile: files[0].Path}, {ExactFile: files[0].Path, AllowNonVideo: true}} {
 					rel := keepFilm()
 					rel.Target = target
-					if _, err := KeepChoose([]File{{Path: files[0].Path, Size: files[0].Size}}, rel, nil); (err == nil) != tc.use {
+					if _, err := KeepChoose([]File{{Path: files[0].Path, Size: files[0].Size}}, rel, nil, nil); (err == nil) != tc.use {
 						t.Errorf("%+v under target %+v can be chosen: %v", files, target, err)
 					}
 				}

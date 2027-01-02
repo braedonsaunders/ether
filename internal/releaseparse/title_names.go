@@ -267,8 +267,3 @@ func SaysNoTitle(name string) bool {
 var discWords = map[string]bool{"disc": true, "disk": true, "disque": true, "cd": true, "dvd": true,
 	"episode": true, "episodes": true, "part": true, "parts": true, "vol": true, "volume": true, "special": true, "specials": true, "ova": true, "oad": true,
 	"track": true, "title": true, "video": true, "file": true, "bonus": true, "extra": true, "extras": true}
-
-// countWords stand before the number of a season, a disc or a part, beside partWords and
-// discWords: short forms, plurals and other languages.
-var countWords = map[string]bool{"s": true, "t": true, "e": true, "ep": true, "d": true, "bd": true, "seasons": true, "cour": true, "arc": true,
-	"seizoen": true, "sezon": true, "sezona": true, "sæson": true, "säsong": true, "sesong": true, "kausi": true, "évad": true, "시즌": true, "сезон": true, "диск": true, "часть": true, "том": true}

@@ -57,8 +57,9 @@ func (a *App) initKeep(installID string) {
 	kept := a.keptCatalogue()
 	sources := func() match.Sources {
 		return match.Sources{
-			Usenet: a.keepUsenet(),
-			Title:  a.keptTitle, Search: a.resolver.SearchForKeep, Home: a.homeRules, Stored: a.resolver.StoredForKeep, Review: a.resolver.ReviewForKeep, NoSources: a.resolver.KeepNobodyServes, WithinLimits: a.resolver.KeepWithinLimits, Vault: a.vault,
+			OtherShow: a.catalog.OtherShowNamed,
+			Usenet:    a.keepUsenet(),
+			Title:     a.keptTitle, Search: a.resolver.SearchForKeep, Home: a.homeRules, Stored: a.resolver.StoredForKeep, Review: a.resolver.ReviewForKeep, NoSources: a.resolver.KeepNobodyServes, WithinLimits: a.resolver.KeepWithinLimits, Vault: a.vault,
 			Inventories: a.debrid.KeepInventories, Add: a.debrid.AcquireForKeep,
 			ResumeSelection: a.debrid.ResumeKeepSelection, StoredPrivate: a.storedPrivate, StoredPrivates: storedPrivates,
 			Claim: a.debrid.ReadKeepClaim, RemovalStarted: a.debrid.KeepAdoptionRemovalStarted,
@@ -288,7 +289,7 @@ func (a *App) keptFeeds() *keep.Feeds {
 		Anime: a.resolver.KeepAnimeNames, Load: a.resolver.LoadAnimeNames, Rank: a.resolver.RankFedForKeep, When: a.fedNow,
 	}
 	if a.vault != nil {
-		feeds.PackEpisodes = match.PackEpisodes(a.vault)
+		feeds.PackEpisodes = match.PackEpisodes(a.vault, a.catalog.OtherShowNamed)
 	}
 	return feeds
 }
@@ -572,7 +573,7 @@ func (a *App) keptService() *keep.Service {
 		return name, err
 	}
 	if a.vault != nil {
-		s.PackEpisodes = match.PackEpisodes(a.vault)
+		s.PackEpisodes = match.PackEpisodes(a.vault, a.catalog.OtherShowNamed)
 	}
 	if ts, ok := a.vault.(vault.BatchTrackStore); ok {
 		s.Tracks = ts.TracksMany

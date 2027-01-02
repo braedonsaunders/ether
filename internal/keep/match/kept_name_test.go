@@ -124,6 +124,6 @@ func readyRow(t *testing.T, s Sources, id int64) keep.TitleRow {
 // choice for the title is the bound file.
 func chosenUnder(row keep.TitleRow, title *core.Title, files ...debrid.KeepFile) bool {
 	list, _ := fileList(files)
-	got, err := debrid.KeepChoose(list, core.Release{Name: row.Hold.Name, Target: &core.ReleaseTarget{Season: title.Season, Episode: title.Episode}}, title)
+	got, err := debrid.KeepChoose(list, core.Release{Name: row.Hold.Name, Target: &core.ReleaseTarget{Season: title.Season, Episode: title.Episode}}, title, nil)
 	return err == nil && got.Path == row.FilePath
 }

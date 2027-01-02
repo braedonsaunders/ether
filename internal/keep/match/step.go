@@ -28,6 +28,7 @@ import (
 // and Download from the inverse of the server's cached-only setting. Without
 // Usenet nothing of an NZB is looked at, downloaded or checked.
 type Sources struct {
+	OtherShow       ShowLookup
 	Usenet          *Usenet
 	ResumeSelection func(context.Context, string, debrid.KeepResume) error
 	Add             func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error)
@@ -1328,6 +1329,7 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 	// another file. Where it is not there yet or cannot be read it is passed
 	// over; only an account that cannot be read at all counts against that.
 	wanted := p.marked.Allows(hash, "")
+	other := p.folders(ctx)
 	for _, a := range p.accounts {
 		// What keeps this account from being known keeps the title waiting,
 		// unless another account can take it and nobody waits for this one.
@@ -1412,7 +1414,8 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 				}
 				r = named
 			}
-			why, err := p.unfit(t, r, files)
+			choice := choose(t, r, files, other)
+			why, err := p.unfit(t, r, files, choice)
 			if err != nil {
 				return decision{}, "missing", err // nothing else is taken in its place
 			}
@@ -1423,7 +1426,7 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 				}
 				continue
 			}
-			if d.addItem(t, r, a, it.ID, files, now, p.marked, p.picked) && len(d.routes) == 1 {
+			if d.addItem(t, r, a, it.ID, choice, now, p.marked) && len(d.routes) == 1 {
 				payload = files
 			}
 		}
@@ -1474,12 +1477,8 @@ func (p *pass) owns(a debrid.KeepInventory, hash, id string) bool {
 	return p.own != nil && p.own.Owns(keep.Claim{}, item, queue) && p.own.ContentKey == hash && p.own.ProviderID == a.ProviderID && p.own.AccountFP == a.Fingerprint
 }
 
-func (d *decision) addItem(t *core.Title, r core.Release, a debrid.KeepInventory, id string, files []debrid.KeepFile, now time.Time, marked keep.Marked, picked bool) bool {
-	if len(files) == 0 {
-		return false
-	}
-	choice, selection, ok := choose(t, r, files, picked)
-	if !ok || !marked.Allows(r.TorrentInfoHash(), choice.Path) {
+func (d *decision) addItem(t *core.Title, r core.Release, a debrid.KeepInventory, id string, choice fileChoice, now time.Time, marked keep.Marked) bool {
+	if !choice.ok || !marked.Allows(r.TorrentInfoHash(), choice.Path) {
 		return false
 	}
 	if len(d.routes) == 0 {
@@ -1488,7 +1487,7 @@ func (d *decision) addItem(t *core.Title, r core.Release, a debrid.KeepInventory
 	if choice.Path != d.binding.FilePath || choice.Size != d.binding.FileSize {
 		return false
 	}
-	d.routes = append(d.routes, keep.Route{ProviderID: a.ProviderID, AccountFP: a.Fingerprint, ItemID: id, Origin: keep.OriginMatched, Status: keep.RoutePresent, Selection: selection, SeenAt: now})
+	d.routes = append(d.routes, keep.Route{ProviderID: a.ProviderID, AccountFP: a.Fingerprint, ItemID: id, Origin: keep.OriginMatched, Status: keep.RoutePresent, Selection: choice.selection, SeenAt: now})
 	return true
 }
 

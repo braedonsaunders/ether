@@ -28,29 +28,28 @@ import (
 // A repair takes the file that was lost, which its record names, or none. An import takes
 // the one that a server knows: that of its size, if there is one, and if only a name leads
 // to it no other (Finder).
-func (p *pass) another(t *core.Title, r core.Release, files []debrid.KeepFile) bool {
-	if !p.picked && ofAnotherShow(t, r, files) {
-		return true
+func (p *pass) another(t *core.Title, r core.Release, files []debrid.KeepFile, f fileChoice) bool {
+	if !f.ok {
+		return f.otherShow
 	}
 	_, fed := p.job.Fed()
 	if p.job.Kind != keep.JobSeason && !p.repairs && !fed && !p.imports && !p.job.Automatic() {
 		return false
 	}
-	f, _, ok := choose(t, r, files, p.picked)
 	if p.repairs {
-		return ok && p.repair.FileSize > 0 && f.Size != p.repair.FileSize
+		return p.repair.FileSize > 0 && f.Size != p.repair.FileSize
 	}
-	if ok && p.size > 0 && f.Size != p.size && (p.named || slices.ContainsFunc(files, func(f debrid.KeepFile) bool { return f.Size == p.size })) {
+	if p.size > 0 && f.Size != p.size && (p.named || slices.ContainsFunc(files, func(f debrid.KeepFile) bool { return f.Size == p.size })) {
 		return true
 	}
-	if ok && t.Type == core.TypeMovie {
+	if t.Type == core.TypeMovie {
 		if p.imports {
 			return false
 		}
 		name := path.Base(f.Path)
 		return fromCinema(t, core.Release{Name: strings.TrimSuffix(name, path.Ext(name))})
 	}
-	return ok && namedOtherwise(f.Path, t, r, files)
+	return namedOtherwise(f.Path, t, r, files)
 }
 
 var (
@@ -96,14 +95,14 @@ func anotherNumber(file string, t *core.Title, target *core.ReleaseTarget) bool 
 // has the show's under a name nobody listed. What the folders say of one whose name
 // says no show is the file choice's to judge (debrid.KeepChoose).
 func anotherShow(file string, t *core.Title, r core.Release, files []debrid.KeepFile) bool {
-	known := append([]string{t.ShowTitle, t.ShowOriginalTitle, t.ShowEnglishTitle, t.SeasonTitle}, t.ShowAlternativeTitles...)
-	if r.Target != nil {
-		known = append(known, r.Target.ShowTitles...)
-	}
-	known = append(known, releaseparse.Parse(r.Name).Title, debrid.KeepFileShow(r.Name))
 	name := debrid.KeepFileShow(file)
 	if name == "" {
 		return false
+	}
+	known := []string{releaseparse.Parse(r.Name).Title, debrid.KeepFileShow(r.Name), t.ShowTitle, t.ShowOriginalTitle, t.ShowEnglishTitle, t.SeasonTitle}
+	known = append(known, t.ShowAlternativeTitles...)
+	if r.Target != nil {
+		known = append(known, r.Target.ShowTitles...)
 	}
 	is := func(name string) func(string) bool {
 		return func(title string) bool { return title != "" && releaseparse.TitlesMatch(name, title) }

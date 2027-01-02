@@ -34,9 +34,9 @@ func TestChooseNumbering(t *testing.T) {
 				title.Season, title.Episode, title.AbsoluteEpisode = tc.target.Season, tc.target.Episode, tc.target.AbsoluteEpisode
 			}
 			fs := []debrid.KeepFile{file("[Group] One Piece - 748 (1080p).mkv"), file(tc.want), file("[Group] One Piece - 750 (1080p).mkv")}
-			got, _, ok := choose(&title, core.Release{Target: tc.target}, fs, false)
-			if !ok || got.Path != tc.want {
-				t.Fatal(got, ok)
+			got := choose(&title, core.Release{Target: tc.target}, fs, nil)
+			if !got.ok || got.Path != tc.want {
+				t.Fatal(got)
 			}
 		})
 	}
@@ -208,7 +208,7 @@ func TestBareEpisodeProof(t *testing.T) {
 	} {
 		r := pack
 		r.Name = tc.release
-		_, _, ok := choose(&episode, r, []debrid.KeepFile{file(tc.path)}, false)
+		ok := choose(&episode, r, []debrid.KeepFile{file(tc.path)}, nil).ok
 		if ok != tc.want {
 			t.Errorf("%s / %s: got %v want %v", tc.release, tc.path, ok, tc.want)
 		}

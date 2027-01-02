@@ -888,9 +888,8 @@ var errKeepNotChosen = fmt.Errorf("debrid: Keep's chooser does not take the file
 
 // KeepChoose is Keep's file choice on an item's complete file list: the
 // one rule a Keep add and its file selection choose by and Keep binds a file
-// with, so no add downloads what the binding then refuses. It is that of
-// KeepChoosePicked, and takes no episode from another show's folder
-// (ofAnotherShow). It chooses from the checked, normalized list
+// with, so no add downloads what the binding then refuses. With other set it refuses
+// episodes in another show's folder (ofAnotherShow). It chooses from the checked, normalized list
 // (keepList) and returns the file as given. A disc release's one image, as Play takes it
 // (chooseReleaseFileWith), else ChooseKeepFile's numbering rules (no
 // unnumbered single-video fallback) under the release's target, filled from
@@ -901,35 +900,20 @@ var errKeepNotChosen = fmt.Errorf("debrid: Keep's chooser does not take the file
 // Of rel it reads only the name and the target, which an add records: a
 // later pass that rebuilds the release from them chooses the same. t may be
 // nil.
-func KeepChoose(files []File, rel core.Release, t *core.Title) (File, error) {
-	f, err := KeepChoosePicked(files, rel, t)
-	if err == nil && t != nil && t.Type == core.TypeEpisode && ofAnotherShow(f.Path, files, rel, t) {
+func KeepChoose(files []File, rel core.Release, t *core.Title, other OtherShow) (File, error) {
+	f, err := keepChoose(files, rel, t, nil)
+	if err == nil && other != nil && t != nil && t.Type == core.TypeEpisode && ofAnotherShow(f.Path, files, rel, t, other) {
 		return f, errKeepOtherShow
 	}
 	return f, err
 }
 
-// KeepChoosePicked is the choice of a release that a person picked for t: whose it is
-// was theirs to say. A kept Play checks its binding by the same (heldChosen), for what is
-// bound was judged before.
-func KeepChoosePicked(files []File, rel core.Release, t *core.Title) (File, error) {
-	return keepChoose(files, rel, t, nil)
-}
-
-// keepChooser is the choice for a release that a person picked for the title, or not.
-func keepChooser(picked bool) func([]File, core.Release, *core.Title) (File, error) {
-	if picked {
-		return KeepChoosePicked
-	}
-	return KeepChoose
-}
-
-// KeepChooseNZB is that choice on the files of an NZB, picked by a person or not. A post often hides its
+// KeepChooseNZB is KeepChoose on the files of an NZB. A post often hides its
 // file's name, so of a release that is one episode it also takes the only
 // video there is, when neither its name nor a folder says a season or an
 // episode, and playback takes it too (ChooseFile).
-func KeepChooseNZB(files []File, rel core.Release, t *core.Title, picked bool) (File, error) {
-	f, err := keepChooser(picked)(files, rel, t)
+func KeepChooseNZB(files []File, rel core.Release, t *core.Title, other OtherShow) (File, error) {
+	f, err := KeepChoose(files, rel, t, other)
 	if err == nil || t == nil || t.Type != core.TypeEpisode || rel.UsenetEpisodePack() || rel.Target != nil && rel.Target.PackID != "" {
 		return f, err
 	}
@@ -957,7 +941,7 @@ func KeepChooseNZB(files []File, rel core.Release, t *core.Title, picked bool) (
 	return files[only], nil
 }
 
-// keepChoose is KeepChoosePicked. seasons, when set, count before the seasons of
+// keepChoose is KeepChoose before checking folders. seasons, when set, count before the seasons of
 // the release name (HeldChoice.Seasons).
 func keepChoose(files []File, rel core.Release, t *core.Title, seasons []int) (File, error) {
 	target := core.ReleaseTarget{}

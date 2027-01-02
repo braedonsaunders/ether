@@ -14,38 +14,53 @@ import (
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
+// ShowLookup is catalog.OtherShowNamed. A choice can visit the same folder
+// for many files and episodes. Remember misses and errors for that choice too.
+type ShowLookup func(context.Context, core.RatingKey, string) (bool, error)
+
+func (lookup ShowLookup) folders(ctx context.Context) debrid.OtherShow {
+	if lookup == nil {
+		return nil
+	}
+	type key struct {
+		show core.RatingKey
+		name string
+	}
+	seen := make(map[key]bool)
+	return func(show core.RatingKey, name string) bool {
+		k := key{show, name}
+		if found, ok := seen[k]; ok {
+			return found
+		}
+		found, err := lookup(ctx, show, name)
+		if err != nil {
+			slog.Warn("keep: could not look up a show's folder", "error", err)
+			found = false
+		}
+		seen[k] = found
+		return found
+	}
+}
+
+func (p *pass) folders(ctx context.Context) debrid.OtherShow {
+	if p.picked {
+		return nil
+	}
+	return p.OtherShow.folders(ctx)
+}
+
+type fileChoice struct {
+	debrid.File
+	selection     keep.Selection
+	ok, otherShow bool
+}
+
 // Choose from the actual list before testing selection. Filtering first
 // could turn a pack into a misleading single-file match or shift an index.
-func choose(t *core.Title, r core.Release, files []debrid.KeepFile, picked bool) (debrid.File, keep.Selection, bool) {
+func choose(t *core.Title, r core.Release, files []debrid.KeepFile, other debrid.OtherShow) fileChoice {
 	list, selection := fileList(files)
-	// Keep's one file rule: the add chose by it.
-	rule := debrid.KeepChoose
-	if picked {
-		rule = debrid.KeepChoosePicked
-	}
-	chosen, err := rule(list, r, t)
-	if err != nil || !selection.Covers(chosen.Path) {
-		return chosen, selection, false
-	}
-	return chosen, selection, true
-}
-
-// ofAnotherShow reports whether the choice for t refuses its file as another show's.
-func ofAnotherShow(t *core.Title, r core.Release, files []debrid.KeepFile) bool {
-	list, _ := fileList(files)
-	_, err := debrid.KeepChoose(list, r, t)
-	return debrid.KeepOtherShow(err)
-}
-
-// unusable reports a finished item whose non-empty file list Keep cannot
-// bind for the title: the file choice takes nothing, the chosen file is
-// not selected or the one the title was marked with, or the list is malformed.
-// Reconciliation asks to adopt
-// exactly such a list, so this is the one decision that ends what adoption
-// can never take.
-func unusable(t *core.Title, r core.Release, files []debrid.KeepFile, marked keep.Marked, picked bool) bool {
-	f, _, ok := choose(t, r, files, picked)
-	return len(files) > 0 && (!ok || !marked.Allows(r.TorrentInfoHash(), f.Path))
+	f, err := debrid.KeepChoose(list, r, t, other)
+	return fileChoice{File: f, selection: selection, ok: err == nil && selection.Covers(f.Path), otherShow: debrid.KeepOtherShow(err)}
 }
 
 // fileList is an item's files as Keep's file choice reads them, and the

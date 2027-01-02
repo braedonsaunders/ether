@@ -362,6 +362,8 @@ func TestSeasonFileNames(t *testing.T) {
 		{"[Grp] Signal - 04 [1080p].mkv", []string{"[Grp] Signal - 03 [1080p].mkv"}, false},
 		{"Das.Zeichen.S01E04.mkv", []string{"Signal.S01E03.mkv"}, false},
 		{"04.mkv", []string{"Signal.S01E03.mkv"}, false},
+		{"1883.S01E04.mkv", []string{"Signal.S01E03.mkv"}, false},
+		{"1080p.S01E04.mkv", []string{"Signal.S01E03.mkv"}, true},
 		{"04.S02E09.mkv", []string{"Signal.S01E03.mkv"}, true},
 		{"Signal.S02E04.mkv", []string{"Signal.S01E03.mkv"}, true},
 		{"Signal.S01E03E04.mkv", []string{"Signal.S01E05.mkv"}, false},

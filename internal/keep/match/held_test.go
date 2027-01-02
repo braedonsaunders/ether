@@ -663,8 +663,8 @@ func TestNamesEpisode(t *testing.T) {
 			continue
 		}
 		list := []debrid.KeepFile{file("Signal.S01E01.mkv"), file(name), file("Signal.S01E06.mkv")}
-		if got, _, ok := choose(&core.Title{Type: core.TypeEpisode, Season: 1, Episode: 3}, core.Release{Name: "Signal.S01.1080p", Target: &core.ReleaseTarget{Season: 1, Episode: 3}}, list, false); !ok || got.Path != name {
-			t.Errorf("%s: Keep chooses %q, %v", name, got.Path, ok)
+		if got := choose(&core.Title{Type: core.TypeEpisode, Season: 1, Episode: 3}, core.Release{Name: "Signal.S01.1080p", Target: &core.ReleaseTarget{Season: 1, Episode: 3}}, list, nil); !got.ok || got.Path != name {
+			t.Errorf("%s: Keep chooses %q, %v", name, got.Path, got.ok)
 		}
 	}
 	for _, tc := range []struct {

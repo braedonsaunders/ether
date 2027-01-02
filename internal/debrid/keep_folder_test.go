@@ -9,104 +9,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// A file whose name says no show is another show's when its folder says so, beside one
-// of the wanted show. Which names say one: TestFolderNames.
-func TestOfAnotherShow(t *testing.T) {
-	rel := core.Release{Name: "Signal.S01.1080p.WEB-DL-GRP", Target: &core.ReleaseTarget{Season: 1, Episode: 4}}
-	title := core.Title{Type: core.TypeEpisode, Season: 1, Episode: 4, AbsoluteEpisode: 17, ShowTitle: "Signal", ShowAlternativeTitles: []string{"Das Zeichen"}}
-	rows := []struct {
-		file    string
-		beside  []string
-		another bool
-	}{
-		{"Harbour Lights/S01E04.mkv", []string{"Signal/S01E03.mkv"}, true},
-		{"Harbour Lights/04.mkv", []string{"Signal/03.mkv"}, true},
-		{"Harbour Lights/[Grp] 04.mkv", []string{"Signal/[Grp] 03.mkv"}, true},
-		{"Harbour Lights/Season 1/S01E04.mkv", []string{"Signal/Season 1/S01E03.mkv"}, true},
-		{"Harbour Lights/\u0421\u0435\u0437\u043e\u043d 1/S01E04.mkv", []string{"Signal/\u0421\u0435\u0437\u043e\u043d 1/S01E03.mkv"}, true},
-		{"Harbour Lights/T01/S01E04.mkv", []string{"Signal/T01/S01E03.mkv"}, true},
-		{"Both/Harbour.Lights.S01.1080p.WEB-DL-GRP/S01E04.mkv", []string{"Both/Signal.S01.1080p.WEB-DL-GRP/S01E03.mkv"}, true},
-		{"Signal and Harbour Lights/Harbour Lights/S01E04.mkv", []string{"Signal and Harbour Lights/Signal/S01E03.mkv"}, true},
-		{`Harbour Lights\Season 1\S01E04.mkv`, []string{`Signal\Season 1\S01E03.mkv`}, true},
-		{"[Grp] Harbour Lights [BD 1080p]/Disc 1/04.mkv", []string{"[Grp] Das Zeichen [BD 1080p]/Disc 1/03.mkv"}, true},
-		{"Harbour Lights/S01E04.mkv", []string{"Signal Dubbed/S01E03.mkv"}, true},
-		{"Signal/Season 1/S01E04.mkv", []string{"Harbour Lights/Season 1/S01E03.mkv"}, false},
-		{"Das Zeichen (2019)/S01E04.mkv", []string{"Harbour Lights/S01E03.mkv"}, false},
-		{"Signal (2019)/S01E04.mkv", []string{"Signal (2019)/S01E03.mkv"}, false},
-		{"Harbour Lights/Signal.S01E04.mkv", []string{"Signal/S01E03.mkv"}, false}, // the file's own name goes first
-		{"Harbour.Lights.S01E04.mkv", []string{"Signal/S01E03.mkv"}, false},        // and is compared with names of files
-		{"Signal/Alt - 04.mkv", []string{"Signal/Specials/S00E01.mkv", "Signal/NCOP/01.mkv"}, false},
-		// Anything below the show's folder is the show's.
-		{"Signal/Harbour Lights/S01E04.mkv", []string{"Signal/S01E03.mkv"}, false},
-		{"Signal/The Harbour/04.mkv", []string{"Signal/The Tides/09.mkv", "Signal/Specials/S00E01.mkv", "Signal/Extras/01.mkv", "Signal/Subs/S01E04.srt"}, false},
-		{"Signal/The Harbour/04.mkv", []string{"Signal/Signal.S01E03.mkv"}, false},
-		{"Signal/The Harbour/04.mkv", []string{"Harbour Lights/S01E03.mkv", "Signal/S01E05.mkv"}, false},
-		{"Signal/The Complete First Season/S01E04.mkv", []string{"Signal/2nd Season/S02E04.mkv"}, false},
-		{"Signal/Disc 2/04.mkv", []string{"Signal/Disc 1/03.mkv", "Signal/Extras/interview.mkv"}, false},
-		{"Signal/Extended Cut/S01E04.mkv", []string{"Signal/S01E03.mkv"}, false},
-		{"Signal/Specials [1080p]/S01E04.mkv", []string{"Signal/Season 2/S02E01.mkv"}, false},
-		{"Signal/01/S01E04.mkv", []string{"Signal/Season 2/S02E01.mkv"}, false},
-		{"Signal.Complete.Series.S01-S03/S01E04.mkv", []string{"Signal.S01E03.mkv"}, false},
-		{"[Grp] Signal [BD 1080p] S01/S01E04.mkv", []string{"Signal.S01E03.mkv"}, false},
-		{"Signal.Staffel.1/S01E04.mkv", []string{"Signal.S01E03.mkv"}, false},
-		{"Signal Final Season/S01E04.mkv", []string{"Signal/S01E03.mkv"}, false},
-		{"Signal Specials/S01E04.mkv", []string{"Signal/S01E03.mkv"}, false},
-		{"Signal S01 1080p/S01E04.mkv", []string{"Signal S02 720p/S02E04.mkv"}, false},
-		{"Signal - Origins/S01E04.mkv", []string{"Signal/S01E03.mkv"}, false}, // not told apart
-		// Folders that say nothing.
-		{"S01E04.mkv", []string{"Signal/S01E03.mkv"}, false},
-		{"Season 1/S01E04.mkv", []string{"Season 2/S02E04.mkv", "Specials/S00E01.mkv", "Signal.S01E03.mkv"}, false},
-		{"BDMV/STREAM/00004.m2ts", []string{"BDMV/STREAM/00003.m2ts"}, false},
-		{"Signal - The Complete Series/Disc 1 (1080p)/04.mkv", []string{"Signal - The Complete Series/Disc 2 (1080p)/09.mkv"}, false},
-		{"Signal.S01.1080p.WEB-DL/Extended Cut/S01E04.mkv", []string{"Signal.S01.1080p.WEB-DL/Signal Specials/S00E01.mkv"}, false},
-		{"Pack/Harbour Lights/S01E04.mkv", []string{"Pack/Signal/S01E03.mkv", "sample.mkv"}, true},
-		{"Harbour Lights/S01E04.mkv", []string{"Signal/cover.jpg"}, false}, // no video
-		// The show in the name of a file beside the folder says nothing of the folder.
-		{"Harbour Lights/S01E04.mkv", []string{"Signal.S01E03.mkv"}, false},
-		{"Harbour Lights/S01E04.mkv", []string{"More/Signal.S01E03.mkv"}, false},
-		{"Harbour Lights/S01E04.mkv", []string{"Season 1/S01E03.mkv"}, false}, // nor does one that says no show
-		// Nothing is known to be the show's.
-		{"The Harbour/04.mkv", []string{"The Tides/09.mkv"}, false},
-		{"Harbour Lights/S01E04.mkv", []string{"Harbour Lights/S01E03.mkv"}, false},
-		{"Harbour Lights/Season 1/S01E04.mkv", []string{"Harbour Lights/Season 2/S02E04.mkv", "Harbour Lights/Extras/interview.mkv"}, false},
-		// Folders for the seasons below those of both shows.
-		{"Harbour Lights/Staffel 2/S01E04.mkv", []string{"Signal/Staffel 2/S01E03.mkv"}, true},
-		{"Harbour Lights/Specials/S01E04.mkv", []string{"Signal/Specials/S01E03.mkv"}, true},
-		{"Harbour Lights/Volume One/S01E04.mkv", []string{"Signal/Volume One/S01E03.mkv"}, true},
-		{"Harbour Lights/Disc 1/S01E04.mkv", []string{"Signal/Disc 1/S01E03.mkv"}, true},
-	}
-	// What the catalogue calls the season changes nothing of that: "Season 1" is no name of
-	// the show, and neither is what the release is called if that says none.
-	for _, season := range []string{"", "Season 1", "Staffel 2", "Specials", "Volume One", "Disc 1", "The Long Winter"} {
-		for name, alias := range map[string]string{rel.Name: "Signal", "Season 1 1080p WEB-DL-GRP": "Season 1", "Disc 1 1080p WEB-DL-GRP": "Disc 1"} {
-			rel, title := rel, title
-			rel.Name, title.SeasonTitle = name, season
-			rel.Target = &core.ReleaseTarget{Season: 1, Episode: 4, ShowTitles: []string{"Signal", alias}} // the search takes that from the release too
-			for _, tc := range rows {
-				files := []File{{Path: tc.file, Size: 1 << 30}}
-				for _, f := range tc.beside {
-					files = append(files, File{Path: f, Size: 1 << 30})
-				}
-				if got := ofAnotherShow(tc.file, files, rel, &title); got != tc.another {
-					t.Errorf("season %q, release %q: %s beside %q: %t", season, name, tc.file, tc.beside, got)
-				}
-			}
-		}
-	}
-	// One that has a name is known as the show's: its folder is, also where it lies in
-	// another show's, which is not told apart.
-	title.SeasonTitle = "The Long Winter"
-	for file, another := range map[string]bool{"The Long Winter/S01E04.mkv": false, "Harbour Lights/S01E04.mkv": true, "Harbour Lights/The Long Winter/S01E04.mkv": false} {
-		for _, own := range []string{"Signal/S01E03.mkv", "The Long Winter/S01E03.mkv"} {
-			if got := ofAnotherShow(file, []File{{Path: file, Size: 1 << 30}, {Path: own, Size: 1 << 30}}, rel, &title); got != another {
-				t.Errorf("%s beside %s: %t", file, own, got)
-			}
-		}
-	}
-}
+func harbourLights(_ core.RatingKey, title string) bool { return title == "Harbour Lights" }
 
-// The one choice refuses such a file, whatever its target says beside the number, and
-// says why. Not for a release that a person picked, and not without an episode.
+// An explicit target also goes through the folder check. A hand pick
+// and a choice without a title keep the original file.
 func TestKeepChooseOtherShow(t *testing.T) {
 	const theirs = "Harbour Lights/S01E04.mkv"
 	files := []File{{Path: "Signal/S01E02.mkv", Size: 1 << 30}, {Path: theirs, Size: 1 << 30}}
@@ -116,20 +22,28 @@ func TestKeepChooseOtherShow(t *testing.T) {
 		"none": nil, "number": {Season: 1, Episode: 4}, "file": {Season: 1, Episode: 4, ExactFile: theirs}, "place": {Season: 1, Episode: 4, FileIndex: &index},
 	} {
 		rel := core.Release{Name: "Signal.S01.1080p", Target: target}
-		_, err := KeepChoose(files, rel, title)
-		_, posted := KeepChooseNZB(files, rel, title, false)
+		_, err := KeepChoose(files, rel, title, harbourLights)
+		_, posted := KeepChooseNZB(files, rel, title, harbourLights)
 		if !KeepOtherShow(err) || !KeepOtherShow(posted) || !KeepContentRefused(err) || !KeepFileMissing(err) || !errors.Is(err, core.ErrWrongContent) {
 			t.Errorf("%s: %v, %v", name, err, posted)
 		}
-		if f, err := KeepChoosePicked(files, rel, title); err != nil || f.Path != theirs {
+		if f, err := KeepChoose(files, rel, title, nil); err != nil || f.Path != theirs {
 			t.Errorf("%s, picked: %q %v", name, f.Path, err)
 		}
-		if f, err := KeepChooseNZB(files, rel, title, true); err != nil || f.Path != theirs {
+		if f, err := KeepChooseNZB(files, rel, title, nil); err != nil || f.Path != theirs {
 			t.Errorf("%s, a picked NZB: %q %v", name, f.Path, err)
 		}
 	}
-	if f, err := KeepChoose(files, core.Release{Name: "Signal.S01.1080p", Target: &core.ReleaseTarget{Season: 1, Episode: 4}}, nil); err != nil || f.Path != theirs {
-		t.Errorf("without a title: %q %v", f.Path, err)
+	// With a plain Extras folder the ordinary chooser needs an exact file.
+	files[1].Path = "Extras/S01E04.mkv"
+	rel := core.Release{Name: "Signal.S01", Target: &core.ReleaseTarget{Season: 1, Episode: 4, ExactFile: files[1].Path}}
+	extras := func(_ core.RatingKey, name string) bool { return name == "Extras" }
+	if _, err := KeepChoose(files, rel, title, extras); !KeepOtherShow(err) {
+		t.Errorf("beside Signal: %v", err)
+	}
+	files[0].Path = "Season 1/S01E02.mkv"
+	if _, err := KeepChoose(files, rel, title, extras); err != nil {
+		t.Errorf("without proof: %v", err)
 	}
 }
 
@@ -137,6 +51,10 @@ func TestKeepChooseOtherShow(t *testing.T) {
 // picked its release.
 func TestResumeSelectionOtherShow(t *testing.T) {
 	for _, picked := range []bool{false, true} {
+		var other OtherShow
+		if !picked {
+			other = harbourLights
+		}
 		db := store.OpenTest(t)
 		a := newRDSelect(t, true, false, "/Show/S01E01.mkv", "/Harbour Lights/S01E02.mkv")
 		s := keepAll(a.f.service(db, nil))
@@ -146,7 +64,7 @@ func TestResumeSelectionOtherShow(t *testing.T) {
 			t.Fatal(err)
 		}
 		rel := core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Show.S01", Target: &core.ReleaseTarget{Season: 1, Episode: 2}}
-		err := s.ResumeKeepSelection(t.Context(), "account", KeepResume{ClaimID: "claim", CredentialFP: fp, ItemID: "77", Release: rel, Picked: picked,
+		err := s.ResumeKeepSelection(t.Context(), "account", KeepResume{ClaimID: "claim", CredentialFP: fp, ItemID: "77", Release: rel, OtherShow: other,
 			Title: &core.Title{Type: core.TypeEpisode, Season: 1, Episode: 2}, AllowDownload: func() bool { return true },
 			AuthorizeSelect: func(context.Context, KeepSelection) error { return nil }})
 		if picked != (err == nil) || picked != (len(a.selects()) == 1) || !picked && !KeepContentRefused(err) {

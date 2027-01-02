@@ -22,7 +22,7 @@ type KeepResume struct {
 	ClaimID, CredentialFP, ItemID string
 	Release                       core.Release
 	Title                         *core.Title // as KeepAdd.Title
-	Picked                        bool        // as KeepAdd.Picked
+	OtherShow                     OtherShow   // as KeepAdd.OtherShow
 	SelectCount                   int
 	Restore                       bool // the item is of an add that put a lost one back (KeepPurposeRestore)
 	AllowDownload                 func() bool
@@ -274,7 +274,7 @@ func (s *Service) ResumeKeepSelection(ctx context.Context, providerID string, q 
 		return errKeepSelectOwner
 	}
 	files := rdFiles(info)
-	choose := func(files []File) (File, error) { return keepChooser(q.Picked)(files, q.Release, q.Title) }
+	choose := func(files []File) (File, error) { return KeepChoose(files, q.Release, q.Title, q.OtherShow) }
 	if q.run != nil {
 		choose = t.chooseRestored(choose)
 	}

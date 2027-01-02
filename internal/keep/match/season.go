@@ -18,7 +18,7 @@ import (
 // where its names leave open what it has: when none says a season and an episode
 // (S01E02), or the file that is chosen for one of titles does not, for an add would
 // take that.
-func PackEpisodes(v vault.Store) func(ctx context.Context, rows []core.Release, titles []*core.Title) (has []bool, known bool, err error) {
+func PackEpisodes(v vault.Store, lookup ShowLookup) func(ctx context.Context, rows []core.Release, titles []*core.Title) (has []bool, known bool, err error) {
 	return func(ctx context.Context, rows []core.Release, titles []*core.Title) ([]bool, bool, error) {
 		if len(rows) == 0 || len(rows) != len(titles) || rows[0].TorrentInfoHash() == "" {
 			return nil, false, nil
@@ -38,12 +38,13 @@ func PackEpisodes(v vault.Store) func(ctx context.Context, rows []core.Release, 
 		if !told {
 			return nil, false, nil
 		}
+		other := lookup.folders(ctx)
 		has := make([]bool, len(titles))
 		for i, r := range rows {
 			if r.Target == nil {
 				continue
 			}
-			chosen, err := debrid.KeepChoose(files, r, titles[i])
+			chosen, err := debrid.KeepChoose(files, r, titles[i], other)
 			if err == nil && !says(chosen.Path) {
 				return nil, false, nil
 			}
