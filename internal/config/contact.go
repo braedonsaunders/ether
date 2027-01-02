@@ -15,6 +15,8 @@ const (
 	MaxURL    = 2048
 	MaxLabel  = 60
 	MaxNote   = 280
+	// MaxAnnouncement caps the owner's home-screen announcement.
+	MaxAnnouncement = 280
 )
 
 // ContactProblem is one invalid field, named by its JSON key.
@@ -224,4 +226,28 @@ func hasControl(s string, allowNewline bool) bool {
 		}
 	}
 	return false
+}
+
+// AnnouncementProblem says why an announcement can't be shown, or "" when it
+// can: at most MaxAnnouncement characters on one line, no control characters.
+func AnnouncementProblem(text string) string {
+	if utf8.RuneCountInString(text) > MaxAnnouncement {
+		return "must be at most 280 characters"
+	}
+	for _, r := range text {
+		if unicode.IsControl(r) {
+			return "must be one line of plain text"
+		}
+	}
+	return ""
+}
+
+// PublicAnnouncement is the announcement apps show, trimmed, or "" when it
+// is empty or invalid.
+func PublicAnnouncement(text string) string {
+	text = strings.TrimSpace(text)
+	if AnnouncementProblem(text) != "" {
+		return ""
+	}
+	return text
 }

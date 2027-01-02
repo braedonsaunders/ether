@@ -381,6 +381,7 @@
   "resolver.unavailableCooloff",
   "server",
   "server.allowRemoteConsole",
+  "server.announcement",
   "server.bindAddress",
   "server.clusterWeight",
   "server.consolePort",
