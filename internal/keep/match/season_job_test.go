@@ -349,7 +349,7 @@ func TestSeasonFileNames(t *testing.T) {
 	const release = "Signal.S01.1080p.WEB-DL-GRP"
 	title := epTitle(core.EpisodeKey(2, 1, 4))
 	title.AbsoluteEpisode = 17
-	target := &core.ReleaseTarget{Season: 1, Episode: 4, Aliases: []core.EpisodeNumber{{Season: 5, Episode: 2}}}
+	target := &core.ReleaseTarget{Season: 1, Episode: 4, PackTitles: []string{"Harbour Lights"}, Aliases: []core.EpisodeNumber{{Season: 5, Episode: 2}}}
 	title.ShowTitle, title.ShowAlternativeTitles = "Signal", []string{"Das Zeichen"}
 	for _, tc := range []struct {
 		file    string

@@ -51,16 +51,32 @@ func KeepFileShow(file string) string {
 	return strings.Join(words, " ")
 }
 
-// KeepShowNames returns the titles by which a sibling can be recognized
-// and all names that can protect a file. PackTitles are never evidence.
-func KeepShowNames(rel core.Release, t *core.Title) (titles, all []string) {
-	titles = []string{t.ShowTitle, t.ShowOriginalTitle, t.ShowEnglishTitle, t.SeasonTitle, releaseparse.Parse(rel.Name).Title, KeepFileShow(rel.Name)}
-	titles = append(titles, t.ShowAlternativeTitles...)
-	if rel.Target == nil {
-		return titles, titles
+// showNames builds the lists for a common parent, a sibling and the
+// chosen file's own folders. A season cannot claim the parent, and
+// PackTitles can only protect a file.
+func showNames(rel core.Release, t *core.Title) (show, sibling, own []string) {
+	add := func(names []string, titles ...string) []string {
+		for _, title := range titles {
+			if title == "" || folderTitle(title) == "" {
+				continue
+			}
+			names = append(names, title)
+			for _, alias := range releaseparse.TitleAliases(title) {
+				if folderTitle(alias) != "" {
+					names = append(names, alias)
+				}
+			}
+		}
+		return names
 	}
-	titles = append(titles, rel.Target.ShowTitles...)
-	return titles, append(titles, rel.Target.PackTitles...)
+	show = add(nil, t.ShowTitle, t.ShowOriginalTitle, t.ShowEnglishTitle)
+	show = add(show, t.ShowAlternativeTitles...)
+	sibling = add(show, t.SeasonTitle, releaseparse.Parse(rel.Name).Title)
+	if rel.Target == nil {
+		return show, sibling, sibling
+	}
+	sibling = add(sibling, rel.Target.ShowTitles...)
+	return show, sibling, add(sibling, rel.Target.PackTitles...)
 }
 
 func titled(name string, titles []string) bool {
@@ -81,20 +97,21 @@ func folderTitle(folder string) string {
 }
 
 // Where two video paths part, one folder must name the wanted show
-// and the chosen file's folder must name another indexed show. Even
-// generic names of the wanted show or season protect the file below
-// the split. A shared parent protects only if it does not name both.
+// and the chosen file's folder must name another indexed show. Compare
+// whole titles at and below the split. A common parent can name both.
 func ofAnotherShow(file string, files []File, rel core.Release, t *core.Title, other OtherShow) bool {
 	own := foldersOf(file)
 	if len(own) == 0 || KeepFileShow(file) != "" {
 		return false
 	}
-	titles, all := KeepShowNames(rel, t)
-	var wanted releaseparse.TitleNames
-	wanted.Add(all...)
-	protects := func(name string) bool {
-		return wanted.MayName(name) || titled(name, all) || titled(releaseparse.Parse(name).Title, all)
+	show, titles, all := showNames(rel, t)
+	var parentNames releaseparse.TitleNames
+	parentNames.Add(show...)
+	matches := func(folder string, names []string) bool {
+		name := folderTitle(folder)
+		return name != "" && (titled(folder, names) || titled(name, names))
 	}
+	protects := func(folder string) bool { return matches(folder, all) }
 	if protects(path.Base(keepPath(file))) {
 		return false
 	}
@@ -103,8 +120,7 @@ func ofAnotherShow(file string, files []File, rel core.Release, t *core.Title, o
 		if ok, seen := proof[folder]; seen {
 			return ok
 		}
-		name := folderTitle(folder)
-		ok := name != "" && (titled(folder, titles) || titled(name, titles))
+		ok := matches(folder, titles)
 		proof[folder] = ok
 		return ok
 	}
@@ -122,10 +138,14 @@ func ofAnotherShow(file string, files []File, rel core.Release, t *core.Title, o
 		if name == "" || slices.ContainsFunc(own[n:], protects) {
 			continue
 		}
+		// A season can be listed as "Show: Season Name".
+		if len(releaseparse.SubtitleAliases(t.SeasonTitle, []string{name})) != 0 {
+			continue
+		}
 		var candidate releaseparse.TitleNames
 		candidate.Add(name)
-		if candidate.MayName(t.SeasonTitle) || slices.ContainsFunc(own[:n], func(parent string) bool {
-			return protects(parent) && !candidate.MayName(parent)
+		if slices.ContainsFunc(own[:n], func(parent string) bool {
+			return parentNames.MayName(parent) && !candidate.MayName(parent)
 		}) {
 			continue
 		}

@@ -22,7 +22,7 @@ func signalTitle(_ context.Context, key core.RatingKey) (*core.Title, error) {
 func folderCatalogue(t *testing.T) ShowLookup {
 	t.Helper()
 	c := must(catalog.New(store.OpenTest(t), nil, config.Catalog{}, slog.New(slog.DiscardHandler)))
-	for i, name := range []string{"The Specials", "1984", "The English", "1883", "Hotel", "Harbour Lights", "Extras", "OVA", "Movies", "Doctor Who", "Signal USA", "Deutsch"} {
+	for i, name := range []string{"The Specials", "1984", "The English", "1883", "Hotel", "Harbour Lights", "Extras", "OVA", "Movies", "Doctor Who", "Signal USA", "Deutsch", "NCIS", "NCIS Los Angeles", "Star Trek", "Star Trek Discovery"} {
 		check(t, c.UpsertTitle(t.Context(), core.Title{Key: core.ShowKey(int64(100 + i)), Type: core.TypeShow, Title: name}, false))
 	}
 	return c.OtherShowNamed
@@ -50,6 +50,19 @@ func TestFolderNames(t *testing.T) {
 		ask                           string
 	}{
 		{beside: "Signal", folder: "Harbour Lights", beta: take, want: refuse, ask: "Harbour Lights"},
+		{beside: "Signal/Season 1", folder: "Harbour Lights/Season 1", season: "Season 1", beta: take, want: refuse, ask: "Harbour Lights"},
+		{beside: "Signal/Season 01", folder: "Harbour Lights/Season 01", season: "Season 1", beta: take, want: refuse, ask: "Harbour Lights"},
+		{beside: "Signal/S01", folder: "Harbour Lights/S01", season: "Season 1", beta: take, want: refuse, ask: "Harbour Lights"},
+		{beside: "Signal/Staffel 1", folder: "Harbour Lights/Staffel 1", season: "Season 1", beta: take, want: refuse, ask: "Harbour Lights"},
+		{beside: "Signal Season 1", folder: "Harbour Lights Season 1", season: "Season 1", beta: take, want: refuse, ask: "Harbour Lights"},
+		{beside: "Signal (2019) Season 1 1080p", folder: "Harbour Lights (2019) Season 1 1080p", season: "Season 1", beta: take, want: refuse, ask: "Harbour Lights"},
+		{beside: "Signal S01", folder: "Harbour Lights S01", season: "Season 1", beta: take, want: refuse, ask: "Harbour Lights"},
+		{beside: "Drama Pack Season 1/Signal", folder: "Drama Pack Season 1/Harbour Lights", season: "Season 1", beta: take, want: refuse, ask: "Harbour Lights"},
+		{beside: "Pack Season 1/Signal", folder: "Pack Season 1/Harbour Lights", season: "Season 1", beta: take, want: refuse, ask: "Harbour Lights"},
+		{beside: "NCIS", folder: "NCIS Los Angeles", show: "NCIS", beta: take, want: refuse, ask: "NCIS Los Angeles"},
+		{beside: "NCIS Los Angeles", folder: "NCIS", show: "NCIS Los Angeles", beta: take, want: refuse, ask: "NCIS"},
+		{beside: "Star Trek", folder: "Star Trek Discovery", show: "Star Trek", beta: take, want: refuse, ask: "Star Trek Discovery"},
+		{beside: "Star Trek Discovery", folder: "Star Trek", show: "Star Trek Discovery", beta: take, want: refuse, ask: "Star Trek"},
 		{beside: "Signal", folder: "01. Harbour Lights", beta: take, want: refuse, ask: "Harbour Lights"},
 		{beside: "Signal", folder: "Harbour Lights (2019)", beta: take, want: refuse, ask: "Harbour Lights"},
 		{beside: "Signal", folder: "[Grp] Harbour Lights [01-12][1080p]", beta: take, want: take, ask: "Harbour Lights 01-12"},
@@ -77,10 +90,10 @@ func TestFolderNames(t *testing.T) {
 		{beside: "Signal", folder: "English", beta: take, want: take},
 		{beside: "Signal", folder: "Deutsch", beta: take, want: take},
 		{beside: "1883", folder: "English", show: "1883", prefix: "1883.", beta: take, want: take},
-		{beside: "Signal", folder: "Harbour Lights", pack: "1883", prefix: "1883.", beta: take, want: take},
+		{beside: "Signal", folder: "Harbour Lights", pack: "1883", prefix: "1883.", beta: take, want: refuse, ask: "Harbour Lights"},
 		{beside: "Signal", folder: "1883 S01", beta: take, want: take},
 		{beside: "Signal", folder: "Extras S01", beta: take, want: take},
-		{beside: "Signal", folder: "Harbour Lights/Season 1", season: "Season 1", beta: take, want: take},
+		{beside: "Signal", folder: "Harbour Lights/Season 1", season: "Season 1", beta: take, want: refuse, ask: "Harbour Lights"},
 		{beside: "Signal", folder: "Harbour Lights", alias: "Harbour Lights", beta: take, want: take},
 		{beside: "Signal", folder: "Harbour Lights", target: "Harbour Lights", beta: take, want: take},
 		{beside: "Signal", folder: "Harbour Lights", pack: "Harbour Lights", beta: take, want: take},

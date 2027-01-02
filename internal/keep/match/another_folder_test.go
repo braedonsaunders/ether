@@ -95,7 +95,7 @@ func TestAnotherShowsFolder(t *testing.T) {
 			{"Signal", "Harbour Lights", true},
 			{"Signal S01 + Harbour Lights S01/Signal", "Signal S01 + Harbour Lights S01/Harbour Lights", true},
 			{"Signal", "English", false},
-			{"Signal", "Harbour Lights/Season 1", false},
+			{"Signal/Season 1", "Harbour Lights/Season 1", true},
 			{"Signal", "Lookup Error", false},
 		} {
 			t.Run(way.name+"/"+tc.beside+"/"+tc.folder, func(t *testing.T) {
